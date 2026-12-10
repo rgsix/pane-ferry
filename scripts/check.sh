@@ -37,6 +37,7 @@ TAURI_CONFIG='{"bundle":{"resources":[]}}' cargo test --locked --manifest-path a
 if [[ $(uname -s) == Darwin ]]; then
   (cd apps/mac-node && swift build)
   python3 tests/e2e/mac_publisher_boundaries.py
+  python3 tests/e2e/mac_screen_extension_smoke.py
   python3 tests/e2e/mac_encoder_generation.py
   (cd apps/mac-windowhost && swift build)
   # Report every independent AppKit regression in one run; any failure still

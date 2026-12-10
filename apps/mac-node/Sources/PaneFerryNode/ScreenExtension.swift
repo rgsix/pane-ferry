@@ -53,12 +53,16 @@ import ScreenCaptureKit
         guard offer.peer == peer, offer.id == id else { throw NodeError.session_expired }
         stop()
     }
-    func stop() {
+    func stop(reason: NodeError? = nil) {
         guard let offer = current else { return }
         current = nil
         offer.capture?.stop()
         offer.capture = nil
-        offer.client?.wire.send(["type":"session.exited"], session: offer.id)
+        if let reason {
+            offer.client?.wire.send(["type":"error", "code":reason.rawValue], session: offer.id)
+        } else {
+            offer.client?.wire.send(["type":"session.exited"], session: offer.id)
+        }
         offer.client = nil
         offer.display = nil
     }
@@ -110,7 +114,7 @@ import ScreenCaptureKit
             let capture = WindowCapture(wire: client.wire, session: id, windowID: 1, width: width,
                                         height: height, revision: 1, token: token, rate: client.rate, displayID: displayID) { [weak self] in
                 Task { @MainActor in
-                    if self?.current?.capture?.token == token { self?.stop() }
+                    if self?.current?.capture?.token == token { self?.stop(reason: .capture_failed) }
                 }
             }
             offer.capture = capture
@@ -122,7 +126,7 @@ import ScreenCaptureKit
             offer.ready = true
             offer.deadline = nil
         } catch {
-            if current === offer, offer.client === client { stop() }
+            if current === offer, offer.client === client { stop(reason: error as? NodeError ?? .capture_failed) }
             throw error
         }
     }

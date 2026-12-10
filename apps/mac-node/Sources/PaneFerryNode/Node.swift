@@ -187,7 +187,7 @@ final class Client {
         // Strict request schema. Protocol extensions are negotiated, not silently
         // treated as input or executable/path arguments.
         let schemas:[String:Set<String>] = [
-            "display.extension.local":["peer_id"], "display.extension.query":["peer_id"],
+            "display.extension.local":["peer_id"], "display.extension.query":["peer_id"], "display.extension.shutdown":[],
             "display.extension.offer":["peer_id"], "display.extension.stop":["peer_id","offer"],
             "display.extension.attach":["peer_id","offer"], "display.extension.release":["peer_id","offer"],
             "node.info":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":[],"session.list":[],
@@ -203,6 +203,12 @@ final class Client {
             guard type == "display.extension.release" else { throw NodeError.invalid_request }
         }
         if type.hasPrefix("display.extension.") {
+            if type == "display.extension.shutdown" {
+                guard client.local else { throw NodeError.invalid_request }
+                screenExtension.stop()
+                client.wire.send(["type":"display.extension.stopped"])
+                return
+            }
             guard let value = request["peer_id"] as? String, let peer = UUID(uuidString: value) else { throw NodeError.invalid_request }
             let localAction = ["display.extension.local","display.extension.offer","display.extension.stop"].contains(type)
             guard localAction == client.local else { throw NodeError.invalid_request }
