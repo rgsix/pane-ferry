@@ -20,12 +20,14 @@ private func validFeedbackFlag(_ value: Any?) -> Bool? {
 final class Client {
     let id=UUID(),wire:Wire,local:Bool
     let rate=VideoRateController()
+    var extensionOnly = false
     var session:PublishedSession?,captures=[UInt32:WindowCapture](),video=false,attaching=false
     init(_ wire:Wire,local:Bool) { self.wire=wire;self.local=local }
     func detach() { for capture in captures.values { capture.stop() };captures.removeAll();if let session=session,session.controller==id { session.release();session.controller=nil };session=nil }
 }
 @MainActor final class Node: NSObject, NSApplicationDelegate {
     let publisher:Publisher
+    let screenExtension = ScreenExtension()
     let instanceLock:Int32
     var clients=[UUID:Client](),timer:Timer?,discovering=false
     init(_ directory:URL) throws {
@@ -56,7 +58,9 @@ final class Client {
                 DispatchQueue.global().async {
                     do {
                         guard let hello=try wire.read(),hello["type"] as? String == "hello",hello.count==2 else { throw NodeError.invalid_request }
-                        wire.send(["type":"hello","capabilities":["native.h264","video.keyframe","video.qos","node.info","platform.macos","input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list","app.discovery","window.list"],"video_max_fps":90])
+                        var capabilities = ["native.h264","video.keyframe","video.qos","node.info","platform.macos","input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list","app.discovery","window.list"]
+                        if ScreenExtension.available { capabilities.append("display.extension.source.v1") }
+                        wire.send(["type":"hello","capabilities":capabilities,"video_max_fps":90])
                         while let request=try wire.read() {
                             let finished=DispatchSemaphore(value:0)
                             Task { @MainActor in
@@ -76,7 +80,7 @@ final class Client {
                         }
                     } catch { wire.send(["type":"error","code":"invalid_request"]) }
                     wire.finish()
-                    Task { @MainActor in client.detach();node.clients.removeValue(forKey:client.id) }
+                    Task { @MainActor in node.screenExtension.disconnected(client);client.detach();node.clients.removeValue(forKey:client.id) }
                 }
             }
         }
@@ -85,6 +89,7 @@ final class Client {
         publisher.sharing && session.controller==client.id && client.session===session && session.valid()
     }
     func checkSessions() {
+        screenExtension.maintain()
         for client in clients.values {
             guard let session=client.session else { continue }
             if !publisher.sharing || !session.valid() || desktopLocked() || !CGPreflightScreenCaptureAccess() {
@@ -182,6 +187,9 @@ final class Client {
         // Strict request schema. Protocol extensions are negotiated, not silently
         // treated as input or executable/path arguments.
         let schemas:[String:Set<String>] = [
+            "display.extension.local":["peer_id"], "display.extension.query":["peer_id"],
+            "display.extension.offer":["peer_id"], "display.extension.stop":["peer_id","offer"],
+            "display.extension.attach":["peer_id","offer"], "display.extension.release":["peer_id","offer"],
             "node.info":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":[],"session.list":[],
             "video.enable":["codec","max_fps","feedback"],"video.configure":["max_fps"],"video.feedback":["frame_id"],"video.keyframe":["window_id"],
             "app.launch":["app_id","request_id","backend","attach","scale_factor"],"session.resume":["session_id"],"session.detach":[],
@@ -190,8 +198,33 @@ final class Client {
             "input.text.commit":["window_id","text"],"clipboard.paste":["window_id","text"],"clipboard.copy":["window_id","request_id"],
             "clipboard.cut":["window_id","request_id"],"clipboard.inline.paste":["window_id","bundle"],"clipboard.inline.copy":["window_id","request_id","cut"]]
         guard let schema=schemas[type],Set(request.keys).subtracting(["type","version"]).isSubset(of:schema) else { throw NodeError.invalid_request }
+        if client.extensionOnly {
+            if type == "video.keyframe" { try screenExtension.keyframe(client, window: request["window_id"] as? UInt32); return }
+            guard type == "display.extension.release" else { throw NodeError.invalid_request }
+        }
+        if type.hasPrefix("display.extension.") {
+            guard let value = request["peer_id"] as? String, let peer = UUID(uuidString: value) else { throw NodeError.invalid_request }
+            let localAction = ["display.extension.local","display.extension.offer","display.extension.stop"].contains(type)
+            guard localAction == client.local else { throw NodeError.invalid_request }
+            switch type {
+            case "display.extension.offer": try screenExtension.offer(to: peer)
+            case "display.extension.attach":
+                try await screenExtension.attach(peer: peer, id: request["offer"] as? String ?? "", client: client)
+                return
+            case "display.extension.stop", "display.extension.release":
+                try screenExtension.stop(peer: peer, id: request["offer"] as? String ?? "")
+            default: break
+            }
+            var status = screenExtension.status(for: peer)
+            if !client.local { status.removeValue(forKey: "state") }
+            client.wire.send(status)
+            return
+        }
         switch type {
-        case "node.info":client.wire.send(publisher.info())
+        case "node.info":
+            var info = publisher.info()
+            info["display_extension_source"] = ScreenExtension.available
+            client.wire.send(info)
         case "permissions.request":
             guard client.local else { throw NodeError.invalid_request }
             _ = CGRequestScreenCaptureAccess()
@@ -200,6 +233,7 @@ final class Client {
         case "sharing.set":
             guard client.local,let enabled=request["enabled"] as? Bool else { throw NodeError.invalid_request }
             try savePrivate(["enabled":enabled],to:publisher.directory.appendingPathComponent("sharing.json"));publisher.sharing=enabled
+            if !enabled { screenExtension.stop() }
             checkSessions();client.wire.send(publisher.info())
         case "app.list":
             guard publisher.sharing else { throw NodeError.sharing_disabled }

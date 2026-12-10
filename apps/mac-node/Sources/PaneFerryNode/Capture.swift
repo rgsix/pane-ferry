@@ -25,13 +25,25 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let metadataLock = NSLock()
     private var revision: UInt64
     private var width: Int, height: Int
-    init(wire: Wire, session: String, windowID: UInt32, width: Int, height: Int, revision: UInt64, token: UUID, rate: VideoRateController, failed: @escaping () -> Void) {
+    private let displayID: CGDirectDisplayID?
+    init(wire: Wire, session: String, windowID: UInt32, width: Int, height: Int, revision: UInt64, token: UUID, rate: VideoRateController, displayID: CGDirectDisplayID? = nil, failed: @escaping () -> Void) {
         self.wire=wire; self.session=session; self.windowID=windowID; self.width=width; self.height=height; self.revision=revision
-        self.token=token; self.rate=rate; self.failed=failed
+        self.token=token; self.rate=rate; self.failed=failed; self.displayID=displayID
     }
     func start(_ window: SCWindow) async throws {
+        try await start(filter: SCContentFilter(desktopIndependentWindow: window))
+    }
+    func start(_ display: SCDisplay) async throws {
+        guard display.displayID == displayID, independentDisplay() else { throw NodeError.capture_failed }
+        try await start(filter: SCContentFilter(display: display, excludingWindows: []))
+    }
+    private func independentDisplay() -> Bool {
+        guard let displayID else { return true }
+        return CGDisplayIsActive(displayID) != 0 && CGDisplayIsInMirrorSet(displayID) == 0
+    }
+    private func start(filter: SCContentFilter) async throws {
         let configuration = config()
-        let stream = SCStream(filter: SCContentFilter(desktopIndependentWindow: window), configuration: configuration, delegate: self)
+        let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue.global(qos: .userInteractive))
         self.stream=stream
         try await stream.startCapture()
@@ -42,7 +54,7 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let result=SCStreamConfiguration(); result.width=w+w%2; result.height=h+h%2
         result.minimumFrameInterval=CMTime(value: 1, timescale: Int32(rate.desiredFPS()))
         result.queueDepth=3; result.pixelFormat=kCVPixelFormatType_32BGRA
-        result.showsCursor=false; result.capturesAudio=false
+        result.showsCursor=displayID != nil; result.capturesAudio=false
         if #available(macOS 14.0, *) { result.ignoreShadowsSingleWindow=true }
         return result
     }
@@ -72,6 +84,7 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         if report { failed() }
     }
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard independentDisplay() else { reportFailure(); return }
         guard type == .screen, sampleBuffer.isValid, let image=sampleBuffer.imageBuffer,
               let attachments=CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo:Any]],
               attachments.first?[.status] as? Int == SCFrameStatus.complete.rawValue else { return }

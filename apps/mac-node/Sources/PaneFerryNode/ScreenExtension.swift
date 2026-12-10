@@ -1,0 +1,129 @@
+import AppKit
+import DisplayHardware
+import ScreenCaptureKit
+
+/// A local offer grants one paired device access to a newly created output.
+/// The offer is kept outside the application/session catalogue.
+@MainActor final class ScreenExtension {
+    private final class Offer {
+        let id = UUID().uuidString.lowercased()
+        let peer: UUID
+        var deadline: TimeInterval?
+        var display: PFExtensionDisplay?
+        var client: Client?
+        var capture: WindowCapture?
+        var ready = false
+
+        init(peer: UUID) {
+            self.peer = peer
+            deadline = ProcessInfo.processInfo.systemUptime + 120
+        }
+    }
+    nonisolated static var available: Bool { PFExtensionDisplay.available }
+    private var current: Offer?
+    private let width = 1920, height = 1080
+
+    func status(for peer: UUID) -> [String: Any] {
+        var result: [String: Any] = ["type":"display.extension.status", "state":"idle", "offer":NSNull()]
+        guard let offer = current else { return result }
+        guard offer.peer == peer else { result["state"] = "busy"; return result }
+        result["offer"] = offer.id
+        if offer.ready { result["state"] = "active" }
+        else if offer.client != nil { result["state"] = "connecting" }
+        else { result["state"] = offer.display == nil ? "pending" : "reconnecting" }
+        return result
+    }
+    func offer(to peer: UUID, authorize: () throws -> Void = ScreenExtension.authorize) throws {
+        if let current {
+            guard current.peer == peer else { throw NodeError.session_controlled }
+            return
+        }
+        try authorize()
+        current = Offer(peer: peer)
+    }
+    nonisolated static func authorize() throws {
+        guard Self.available else { throw NodeError.display_extension_unavailable }
+        guard !desktopLocked() else { throw NodeError.desktop_locked }
+        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+            throw NodeError.screen_recording_required
+        }
+    }
+    func stop(peer: UUID, id: String) throws {
+        guard let offer = current else { return }
+        guard offer.peer == peer, offer.id == id else { throw NodeError.session_expired }
+        stop()
+    }
+    func stop() {
+        guard let offer = current else { return }
+        current = nil
+        offer.capture?.stop()
+        offer.capture = nil
+        offer.client?.wire.send(["type":"session.exited"], session: offer.id)
+        offer.client = nil
+        offer.display = nil
+    }
+    func disconnected(_ client: Client) {
+        guard let offer = current, offer.client === client else { return }
+        offer.capture?.stop()
+        offer.capture = nil
+        offer.ready = false
+        offer.client = nil
+        offer.deadline = ProcessInfo.processInfo.systemUptime + 20
+    }
+    func maintain() {
+        guard let offer = current else { return }
+        if let deadline = offer.deadline, ProcessInfo.processInfo.systemUptime >= deadline { stop(); return }
+        if desktopLocked() || !CGPreflightScreenCaptureAccess() { stop(); return }
+        if offer.ready, let display = offer.display,
+           CGDisplayIsActive(display.displayID) == 0 || CGDisplayIsInMirrorSet(display.displayID) != 0 { stop() }
+    }
+    func keyframe(_ client: Client, window: UInt32?) throws {
+        guard window == 1, let offer = current, offer.client === client else { throw NodeError.window_unavailable }
+        offer.capture?.requestKeyframe()
+    }
+    func attach(peer: UUID, id: String, client: Client) async throws {
+        guard let offer = current, offer.id == id, offer.peer == peer else { throw NodeError.session_expired }
+        guard offer.client == nil else { throw NodeError.session_controlled }
+        guard !client.local, client.session == nil, !client.extensionOnly, client.video else { throw NodeError.invalid_request }
+        guard !desktopLocked(), CGPreflightScreenCaptureAccess() else { throw NodeError.screen_recording_required }
+        offer.client = client
+        client.extensionOnly = true
+        offer.deadline = ProcessInfo.processInfo.systemUptime + 10
+        do {
+            if offer.display == nil {
+                offer.display = PFExtensionDisplay(width: UInt32(width), height: UInt32(height))
+            }
+            guard let displayID = offer.display?.displayID else { throw NodeError.display_extension_unavailable }
+            // WindowServer can publish the display a few turns after creation.
+            var target: SCDisplay?
+            for _ in 0..<24 {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard current === offer, offer.client === client else { throw NodeError.session_expired }
+                if CGDisplayIsActive(displayID) != 0 && CGDisplayIsInMirrorSet(displayID) == 0 {
+                    target = content.displays.first { $0.displayID == displayID }
+                }
+                if target != nil { break }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard let target, current === offer else { throw NodeError.display_extension_unavailable }
+            let token = UUID()
+            let capture = WindowCapture(wire: client.wire, session: id, windowID: 1, width: width,
+                                        height: height, revision: 1, token: token, rate: client.rate, displayID: displayID) { [weak self] in
+                Task { @MainActor in
+                    if self?.current?.capture?.token == token { self?.stop() }
+                }
+            }
+            offer.capture = capture
+            let window: [String:Any] = ["window_id":1, "title":"屏幕扩展", "role":"desktop", "surface_type":"desktop",
+                                        "width":width, "height":height, "geometry_revision":1, "visible":true, "parent_id":NSNull()]
+            client.wire.send(["type":"session.snapshot","mode":"extension","windows":[window]], session: id)
+            try await capture.start(target)
+            guard current === offer, offer.client === client else { capture.stop(); throw NodeError.session_expired }
+            offer.ready = true
+            offer.deadline = nil
+        } catch {
+            if current === offer, offer.client === client { stop() }
+            throw error
+        }
+    }
+}
