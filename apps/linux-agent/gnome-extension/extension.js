@@ -16,7 +16,7 @@ import {windowKind, preservesPopupFocus} from './windowPresentation.js';
 // No Eval, shell commands or desktop scaling. Leases
 // belong to the unique D-Bus sender, and die when that helper disconnects.
 const XML = `<node><interface name="io.paneferry.Windows1"><method name="Call"><arg type="s" direction="in"/><arg type="s" direction="out"/></method></interface></node>`;
-const bridgeVersion = 14;
+const bridgeVersion = 15;
 
 function exceedsCapture(info, width = info.width, height = info.height) {
     return width > info.max_width || height > info.max_height;
@@ -83,10 +83,12 @@ export default class PaneFerry extends Extension {
         this.ownerSignal = Gio.DBus.session.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged', '/org/freedesktop/DBus', null, Gio.DBusSignalFlags.NONE,
             (_c, _s, _p, _i, _n, params) => {
                 const [name, , owner] = params.deep_unpack();
+                if (!owner && this.receiverScreen?.owner === name) this.endReceiverScreen();
                 if (!owner) for (const [token, lease] of this.leases) if (lease.owner === name) this.release(token);
             });
     }
     disable() {
+        this.endReceiverScreen();
         if (this.idleTimer) GLib.source_remove(this.idleTimer);
         this.idleTimer = 0;
         this.textInput?.destroy();
@@ -112,6 +114,10 @@ export default class PaneFerry extends Extension {
         const closing = lease.scene ? lease.scene.close() : lease.output.close();
         lease.output = null;
         lease.scene = null;
+        if (lease.receiverPlacement) {
+            lease.scale = lease.receiverPlacement.scale;
+            lease.receiverPlacement = null;
+        }
         // The source is restored by close(). The next ordinary capture must
         // decide again using its current monitor, geometry and local focus.
         lease.onDesktop = lease.preferDesktop;
@@ -154,6 +160,7 @@ export default class PaneFerry extends Extension {
     prepareOutput(lease) {
         lease.lastUse = GLib.get_monotonic_time();
         if (lease.cancelled) throw new Error('window_unavailable');
+        if (lease.receiverPlacement && lease.opening) return lease.opening;
         // Awaiting even an already-resolved Promise yields to the shell's main
         // loop. Input and geometry queries need no such turn when this lease
         // has no Wayland output to provision, or its output is already ready.
@@ -162,9 +169,9 @@ export default class PaneFerry extends Extension {
             (lease.output && !lease.opening && !lease.suspending)) return null;
         return this.ensureOutput(lease);
     }
-    async ensureOutput(lease, beforeMove) {
+    async ensureOutput(lease, beforeMove, forReceiver = false) {
         lease.lastUse = GLib.get_monotonic_time();
-        if (!lease.canvas && lease.root.get_client_type() !== Meta.WindowClientType.WAYLAND) return;
+        if (!forReceiver && !lease.canvas && lease.root.get_client_type() !== Meta.WindowClientType.WAYLAND) return;
         if (lease.suspending) await lease.suspending;
         if (lease.cancelled) throw new Error('window_unavailable');
         if (lease.opening) { await lease.opening; return; }
@@ -285,6 +292,70 @@ export default class PaneFerry extends Extension {
         while (actor && !actor.meta_window) actor = actor.get_parent();
         return actor?.meta_window === w ? {point: {x, y}} : {blocked: true};
     }
+    async beginReceiverScreen(owner, xid) {
+        if (!Number.isInteger(xid) || xid <= 0 || xid > 0xffffffff) throw new Error('invalid_request');
+        const exported = this.object;
+        // Resolve the caller on the bus, never accept a claimed PID or select a
+        // monitor by name. Only the caller's own mapped XWayland surface counts.
+        const [pid] = await new Promise((resolve, reject) => Gio.DBus.session.call(
+            'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'GetConnectionUnixProcessID',
+            new GLib.Variant('(s)', [owner]), new GLib.VariantType('(u)'), Gio.DBusCallFlags.NONE, 1000, null,
+            (bus, response) => {
+                try { resolve(bus.call_finish(response).deep_unpack()); } catch (error) { reject(error); }
+            }));
+        const window = global.get_window_actors().map(a => a.meta_window).find(w => w &&
+            w.get_pid() === pid && w.get_client_type() === Meta.WindowClientType.X11 && w.xwindow === xid);
+        if (!exported || this.object !== exported || !window || window.get_monitor() < 0)
+            throw new Error('window_unavailable');
+        if (this.receiverScreen?.window === window && this.receiverScreen.owner === owner) return {};
+        if (this.receiverScreen) throw new Error('session_controlled');
+        this.receiverScreen = {owner, window, unmanaged: window.connect('unmanaged', () => this.endReceiverScreen())};
+        return {};
+    }
+    endReceiverScreen() {
+        const screen = this.receiverScreen;
+        if (!screen) return;
+        this.receiverScreen = null;
+        screen.window.disconnect(screen.unmanaged);
+        for (const lease of this.leases.values()) {
+            if (lease.receiverPlacement?.screen !== screen) continue;
+            const restore = () => {
+                if (!lease.cancelled && lease.receiverPlacement?.screen === screen && lease.output)
+                    this.suspendOutput(lease);
+            };
+            if (lease.opening) lease.opening.then(restore, () => {});
+            else restore();
+        }
+    }
+    async prepareReceiverInput(lease, discrete) {
+        const screen = this.receiverScreen;
+        if (!screen || discrete === null || lease.cancelled || lease.canvas) return;
+        if (lease.opening) await lease.opening;
+        if (lease.suspending) await lease.suspending;
+        if (this.receiverScreen !== screen || lease.cancelled || lease.output ||
+            screen.window.get_monitor() !== lease.root.get_monitor()) return;
+        if (lease.retiring || lease.prepared || lease.receiverPlacement) throw new Error('capture_pending');
+        // Only move an actively controlled app when the receiver covers its
+        // real monitor. The visible fullscreen surface remains input-opaque.
+        const placement = {screen, scale: lease.scale};
+        lease.receiverPlacement = placement;
+        const oldDesktop = lease.onDesktop;
+        lease.onDesktop = false;
+        lease.scale = lease.root.get_compositor_private()?.get_resource_scale() === 2 ? 2 : 1;
+        try {
+            await this.ensureOutput(lease, () => {
+                if (lease.cancelled || this.receiverScreen !== screen) throw new Error('window_unavailable');
+                this.requireIdleInput(discrete);
+            }, true);
+        } catch (error) {
+            if (lease.receiverPlacement === placement) {
+                lease.receiverPlacement = null;
+                lease.scale = placement.scale;
+                lease.onDesktop = oldDesktop;
+            }
+            throw error;
+        }
+    }
     setClipboardText(text) {
         if (typeof text !== 'string' || new TextEncoder().encode(text).length > 8192 || text.includes('\0')) throw new Error('invalid_text');
         St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
@@ -310,7 +381,12 @@ export default class PaneFerry extends Extension {
             const r = JSON.parse(encoded);
             const owner = invocation.get_sender();
             if (Main.sessionMode.isLocked || (Main.sessionMode.currentMode !== 'user' && Main.sessionMode.parentMode !== 'user')) throw new Error('desktop_locked');
-            if (r.op === 'list') result = global.display.sort_windows_by_stacking(this.windows()).slice(0, 128).map((w, order) => this.describe(w, order));
+            if (r.op === 'extension_display.begin') result = await this.beginReceiverScreen(owner, r.xid);
+            else if (r.op === 'extension_display.end') {
+                if (this.receiverScreen?.owner === owner) this.endReceiverScreen();
+                result = {};
+            }
+            else if (r.op === 'list') result = global.display.sort_windows_by_stacking(this.windows()).slice(0, 128).map((w, order) => this.describe(w, order));
             else if (r.op === 'activate_app') {
                 if (typeof r.desktop_id !== 'string' || r.desktop_id.length > 1024 ||
                     !r.desktop_id.endsWith('.desktop') || r.desktop_id.includes('/') ||
@@ -370,6 +446,10 @@ export default class PaneFerry extends Extension {
                     // A suppressed input must not reopen or move a private
                     // output. Check again if setup yielded to local input.
                     this.requireIdleInput(discrete);
+                    if (this.receiverScreen && discrete !== null) {
+                        await this.prepareReceiverInput(lease, discrete);
+                        this.requireIdleInput(discrete);
+                    }
                     if (lease.deferCapture && lease.suspending && (r.op === 'scope' || r.op === 'resize')) throw new Error('capture_pending');
                     const ready = r.op === 'check_input' ? null : this.prepareOutput(lease);
                     if (ready) { await ready; this.requireIdleInput(discrete); }

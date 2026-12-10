@@ -1675,7 +1675,8 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                             &mut out,
                             json!({"type":"node.info","device_id":st.device_id,"platform":"linux",
                             "name":std::env::var("HOSTNAME").unwrap_or_else(|_|"Ubuntu".into()),
-                            "publishing_supported":true,"receiving_supported":true,"sharing_enabled":st.sharing}),
+                            "publishing_supported":true,"receiving_supported":true,"sharing_enabled":st.sharing,
+                            "display_extension_receive":cfg!(target_os = "linux")}),
                             "",
                         )?;
                     }

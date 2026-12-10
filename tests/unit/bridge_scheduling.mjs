@@ -91,6 +91,68 @@ const c = f.call('focus'); await c.promise;
 assert.ok(c.replies[0].result); assert.equal(f.activations.length, 0);
 console.log('PASS: ready X11/Wayland bridge replies without a Promise turn; opening/cancelled output, ownership, desktop lock and popup rules retained');
 
+for (const native of [false, true]) {
+    let monitor = 1, opened = 0, restored = 0;
+    const f = fixture(native, class {
+        async open(scale, beforeMove) {
+            assert.equal(scale, 1);
+            beforeMove();
+            monitor = 2; opened++;
+        }
+        async close() { monitor = 1; restored++; }
+        contains() { return false; }
+    });
+    f.root.get_monitor = () => monitor;
+    f.lease.output = null;
+    f.lease.onDesktop = f.lease.preferDesktop = native;
+    f.lease.scale = native ? 1 : 2;
+    f.bridge.receiverScreen = {owner: ':receiver', window: {get_monitor: () => 1, disconnect() {}}, unmanaged: 1};
+    await f.call('scope').promise;
+    assert.equal(opened, 0, 'catalogue reads must not move a published app');
+    f.bridge.localPointer.localActive = () => true;
+    let request = f.call('focus'); await request.promise;
+    assert.equal(request.replies[0].error, 'local_input_active');
+    assert.equal(opened, 0);
+    f.bridge.localPointer.localActive = () => false;
+    request = f.call('focus'); await request.promise;
+    assert.ok(request.replies[0].result);
+    assert.equal(opened, 1);
+    assert.equal(monitor, 2, 'the active app receives input off the physical receiver screen');
+    assert.equal(f.display.focus_window, f.root);
+    await f.call('focus').promise;
+    assert.equal(opened, 1, 'reuse the output for subsequent input');
+    await f.call('extension_display.end', {}, ':other').promise;
+    assert.equal(restored, 0);
+    await f.call('extension_display.end', {}, ':receiver').promise;
+    assert.equal(restored, 1);
+    assert.equal(monitor, 1);
+    assert.equal(f.lease.scale, native ? 1 : 2);
+    assert.equal(f.lease.onDesktop, native);
+}
+console.log('PASS: accepted display preserves concurrent XWayland and Wayland app focus and restores their outputs');
+
+{
+    let resume, moves = 0;
+    const f = fixture(false, class {
+        async open(_scale, beforeMove) {
+            await new Promise(resolve => { resume = resolve; });
+            beforeMove(); moves++;
+        }
+        async close() {}
+    });
+    f.lease.scale = 1;
+    f.bridge.receiverScreen = {owner: ':receiver', window: {get_monitor: () => 1, disconnect() {}}};
+    const first = f.call('focus'), concurrent = f.call('check_input');
+    assert.equal(concurrent.replies.length, 0);
+    await f.call('extension_display.end', {}, ':receiver').promise;
+    resume();
+    await Promise.all([first.promise, concurrent.promise]);
+    assert.equal(first.replies[0].error, 'window_unavailable');
+    assert.equal(concurrent.replies[0].error, 'window_unavailable');
+    assert.equal(moves, 0);
+    assert.equal(f.lease.receiverPlacement, null);
+}
+
 // Run the actual lease acquisition and access checks on mixed-protocol trees.
 // X11 -> native dialog -> X11 child must belong to two disjoint capture scopes.
 for (const nativeFirst of [false, true]) {

@@ -21,6 +21,7 @@ import clipboard
 import clipboard_transfer
 clipboard_transfer.helper_binary=lambda _:root/'target/debug/paneferry-network'
 from windowhost import Gtk,Gdk,GLib,Gst,GdkPixbuf,Video,Viewer,check_sps,automatic_video_fps
+from screen_extension import ScreenReceiver
 
 path=Path(temporary.name)/'publisher.sock'
 pipeline=Gst.parse_launch('videotestsrc num-buffers=1 ! video/x-raw,format=I420,width=640,height=480,framerate=30/1 ! openh264enc ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=out sync=false')
@@ -46,17 +47,25 @@ class PublisherFixture:
             nonlocal seq
             seq+=1;body=dict(type=kind,version=1,session_id='fixture',seq=seq);body.update(fields)
             sock.sendall((json.dumps(body)+'\n').encode())
-        def frame(wid):
+        def frame(wid, session='fixture'):
             nonlocal frame_number
             frame_number+=1
             identity=dict(frame_id=frame_number) if self.qos else {}
-            send('frame',window_id=wid,width=640,height=480,encoded_width=640,encoded_height=480,geometry_revision=1,stream_id=stream,key_frame=True,codec='h264',data=base64.b64encode(raw).decode(),**identity)
+            send('frame',session_id=session,window_id=wid,width=640,height=480,encoded_width=640,encoded_height=480,geometry_revision=1,stream_id=stream,key_frame=True,codec='h264',data=base64.b64encode(raw).decode(),**identity)
         try:
             for line in wire:
                 event=json.loads(line);kind=event['type'];self.events.append(event)
-                if kind=='hello':send('hello',capabilities=['native.h264']+(['input.key','clipboard.copy','clipboard.bundle'] if self.legacy else ['input.key.logical'])+(['video.qos','video.activity'] if self.qos else [])+(['clipboard.remote-only'] if self.remote_only else []),**({'video_max_fps':75} if self.qos else {}))
+                if kind=='hello':send('hello',capabilities=['native.h264','display.extension.source.v1']+(['input.key','clipboard.copy','clipboard.bundle'] if self.legacy else ['input.key.logical'])+(['video.qos','video.activity'] if self.qos else [])+(['clipboard.remote-only'] if self.remote_only else []),**({'video_max_fps':75} if self.qos else {}))
                 elif kind=='node.info':send('node.info',sharing_enabled=True)
                 elif kind=='video.enable':send('video.ready',codec='h264')
+                elif kind=='display.extension.attach':
+                    assert event['peer_id'] == local['device_id']
+                    send('session.snapshot',session_id=event['offer'],mode='extension',
+                         windows=[dict(self.members[42],role='desktop')])
+                    frame(42,event['offer'])
+                elif kind=='display.extension.release':
+                    send('display.extension.status',offer=None)
+                    return
                 elif kind=='video.activity':send('video.activity.changed',state=event['state'],session_id='')
                 elif kind=='session.resume':
                     self.controller_socket=sock
@@ -98,6 +107,7 @@ for directory in directories:
     while not (directory/'control.sock').exists():
         assert time.monotonic()<deadline;time.sleep(.02)
 remote=manage(directories[1],op='status')
+local=manage(directories[0],op='status')
 manage(directories[0],op='pair',invitation=manage(directories[1],op='invite')['invitation'],address=remote['listen'])
 peer='quic:'+remote['device_id']
 remote_other=manage(directories[2],op='status')
@@ -137,6 +147,19 @@ try:
     finally:decoder.close()
     until(lambda:viewer.ready and viewer.pixels is not None)
     assert (viewer.pixels.get_width(),viewer.pixels.get_height())==(640,480)
+    offer = str(uuid.uuid4())
+    secondary = ScreenReceiver(peer[5:], offer)
+    threading.Thread(target=secondary.run, daemon=True).start()
+    try:
+        until(lambda: secondary.window.get_visible() and secondary.pixels is not None)
+        assert not secondary.window.get_accept_focus()
+        assert (secondary.pixels.get_width(),secondary.pixels.get_height())==(640,480)
+        viewer.send_key('F9',True); viewer.send_key('F9',False)
+        until(lambda:len([e for e in events if e.get('key')=='F9']) == 2)
+    finally:
+        secondary.close()
+    until(lambda:any(e['type']=='display.extension.release' and e['offer']==offer for e in events))
+    assert viewer.ready and not viewer.closed.is_set()
     assert viewer.qos_supported and viewer.max_fps==automatic_video_fps(viewer.refresh_millihz,75)
     until(lambda:any(e['type']=='video.feedback' and e['frame_id']==1 for e in events))
     assert any(e['type']=='video.enable' and e['max_fps']==viewer.max_fps and e['feedback'] is True for e in events)
@@ -260,8 +283,9 @@ try:
     child.send(type='clipboard.inline.copy',request_id='copy-error-legacy',cut=False)
     until(lambda:child.copy_request is None and viewer.copy_request is None)
     root_native,child_native=viewer.window,child.window
-    old=connections[-1];old.shutdown(socket.SHUT_RDWR)
-    until(lambda:len(connections)>=2 and viewer.ready and child.ready and child.pixels is not None,timeout=12)
+    previous_connections=len(connections)
+    fixture.controller_socket.shutdown(socket.SHUT_RDWR)
+    until(lambda:len(connections)>previous_connections and viewer.ready and child.ready and child.pixels is not None,timeout=12)
     assert viewer.window is root_native and viewer.members[43].window is child_native, 'reconnect replaced native windows'
     assert all(e['session_id']=='fixture' for e in events if e['type']=='session.resume')
     assert len([e for e in events if e['type']=='input.text.commit'])==2,'input replayed after reconnect'

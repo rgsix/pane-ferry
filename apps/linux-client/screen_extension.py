@@ -1,0 +1,219 @@
+"""A passive fullscreen surface for one explicitly accepted paired display offer."""
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from runtime import register_receiver
+from wire import Wire, request
+from display_stream import receive_display
+from windowhost import Gtk, Gdk, GLib, Video
+import gi
+gi.require_version('GdkX11', '3.0')
+from gi.repository import GdkX11, Gio
+
+
+class ScreenReceiver:
+    def __init__(self, peer, offer):
+        self.peer, self.offer = 'quic:' + peer, offer
+        self.stopped = threading.Event()
+        self.lock = threading.Lock()
+        self.wire = None
+        self.pending = self.pixels = None
+        self.paint_queued = False
+        self.received_picture = False
+        self.generation = 0
+        self.failed = False
+        self.exit_timeout = None
+        self.bus = None
+        self.registration_attempts = 0
+        # Keep the image above the published app without activating it.
+        # The entire surface consumes local clicks, including the exit button.
+        self.window = Gtk.Window(type=Gtk.WindowType.POPUP)
+        self.window.set_title('屏幕扩展 · 窗渡 PaneFerry')
+        self.window.set_accept_focus(False)
+        self.window.set_focus_on_map(False)
+        self.window.set_decorated(False)
+        screen = Gdk.Display.get_default()
+        self.monitor = screen.get_primary_monitor() or screen.get_monitor(0)
+        if not self.monitor:
+            raise ValueError('display_unavailable')
+        screen.connect('monitor-removed', self.monitor_removed)
+        self.monitor.connect('notify::geometry', lambda *_: self.place())
+        self.view = Gtk.DrawingArea()
+        self.view.connect('draw', self.draw)
+        overlay = Gtk.Overlay()
+        overlay.add(self.view)
+        self.exit_button = Gtk.Button(label='退出副屏')
+        self.exit_button.set_halign(Gtk.Align.END)
+        self.exit_button.set_valign(Gtk.Align.START)
+        self.exit_button.connect('clicked', self.close)
+        overlay.add_overlay(self.exit_button)
+        self.integration_notice = Gtk.Label(label='同时操作本机原桌面窗口需要启用窗渡 GNOME 扩展 v15。')
+        self.integration_notice.set_halign(Gtk.Align.CENTER)
+        self.integration_notice.set_valign(Gtk.Align.START)
+        self.integration_notice.set_no_show_all(True)
+        overlay.add_overlay(self.integration_notice)
+        self.reconnect_notice = Gtk.Label(label='连接中断，正在重连…')
+        self.reconnect_notice.set_valign(Gtk.Align.END)
+        self.reconnect_notice.set_no_show_all(True)
+        overlay.add_overlay(self.reconnect_notice)
+        self.window.add(overlay)
+        self.window.connect('delete-event', self.close)
+        self.window.connect('map', self.register_screen)
+        self.place()
+
+    def place(self):
+        area = self.monitor.get_geometry()
+        self.window.move(area.x, area.y)
+        self.window.set_size_request(area.width, area.height)
+        self.window.resize(area.width, area.height)
+
+    def monitor_removed(self, _display, monitor):
+        if monitor == self.monitor:
+            self.close()
+
+    def register_screen(self, *_):
+        if self.stopped.is_set() or os.environ.get('XDG_SESSION_TYPE') != 'wayland':
+            return False
+        try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            xid = GdkX11.X11Window.get_xid(self.window.get_window())
+            request = json.dumps(dict(op='extension_display.begin', xid=xid))
+            self.bus.call('io.paneferry.Windows', '/io/paneferry/Windows', 'io.paneferry.Windows1',
+                          'Call', GLib.Variant('(s)', (request,)), GLib.VariantType('(s)'),
+                          Gio.DBusCallFlags.NO_AUTO_START, 1500, None, self.registered)
+        except GLib.Error:
+            self.integration_notice.show()
+        return False
+
+    def registered(self, bus, response):
+        try:
+            value = json.loads(bus.call_finish(response).unpack()[0])
+            if value.get('error') == 'window_unavailable' and self.registration_attempts < 10:
+                self.registration_attempts += 1
+                GLib.timeout_add(150, self.register_screen)
+            elif 'result' not in value:
+                self.integration_notice.show()
+        except (GLib.Error, ValueError):
+            self.integration_notice.show()
+
+    def draw(self, widget, ctx):
+        ctx.set_source_rgb(0, 0, 0)
+        ctx.paint()
+        if self.pixels:
+            width, height = self.pixels.get_width(), self.pixels.get_height()
+            area = widget.get_allocation()
+            scale = min(area.width / width, area.height / height)
+            ctx.translate((area.width - width * scale) / 2, (area.height - height * scale) / 2)
+            ctx.scale(scale, scale)
+            Gdk.cairo_set_source_pixbuf(ctx, self.pixels, 0, 0)
+            ctx.paint()
+        return False
+
+    def image(self, pixels, generation):
+        with self.lock:
+            if self.stopped.is_set() or self.generation != generation:
+                return
+            self.pending = pixels
+            self.received_picture = True
+            if self.paint_queued:
+                return
+            self.paint_queued = True
+        GLib.idle_add(self.paint)
+
+    def paint(self):
+        with self.lock:
+            self.pixels, self.pending = self.pending, None
+            self.paint_queued = False
+        if self.pixels and not self.stopped.is_set():
+            self.reconnect_notice.hide()
+            if not self.window.get_visible():
+                self.window.show_all()
+            self.view.queue_draw()
+        return False
+
+    def run(self):
+        reconnect_until = None
+        while not self.stopped.is_set():
+            wire = None
+            try:
+                wire = Wire(self.peer)
+                self.wire = wire
+                if self.stopped.is_set():
+                    break
+                generation = self.generation
+                receive_display(wire, self.offer, self.stopped,
+                                lambda: Video(lambda pixels, _frame, epoch=generation: self.image(pixels, epoch)))
+                break
+            except (OSError, EOFError, ValueError, GLib.Error, KeyError, TypeError) as error:
+                if self.stopped.is_set():
+                    break
+                if isinstance(error, (OSError, EOFError)) or str(error) == 'session_controlled':
+                    if reconnect_until is None or self.received_picture:
+                        reconnect_until = time.monotonic() + 18
+                    if time.monotonic() < reconnect_until:
+                        self.received_picture = False
+                        GLib.idle_add(self.reconnect_notice.show)
+                        self.stopped.wait(1)
+                        continue
+                self.failed = True
+                break
+            finally:
+                self.wire = None
+                if wire:
+                    wire.close()
+                with self.lock:
+                    self.generation += 1
+                    self.pending = None
+        if not self.stopped.is_set():
+            GLib.idle_add(self.finish)
+
+    def finish(self):
+        self.stopped.set()
+        if self.exit_timeout:
+            GLib.source_remove(self.exit_timeout)
+            self.exit_timeout = None
+        self.window.hide()
+        if Gtk.main_level():
+            Gtk.main_quit()
+        return False
+
+    def close(self, *_):
+        if self.stopped.is_set():
+            return False
+        self.stopped.set()
+        self.window.hide()
+        wire = self.wire
+        if wire:
+            wire.close()
+        # A control socket closed immediately after writing can lose the
+        # release to EOF in the local router. Wait for a separate confirmed
+        # release, with a short bound if the device has disappeared.
+        def release():
+            try:
+                request(self.peer, 'display.extension.release', 'display.extension.status', offer=self.offer)
+            except (OSError, EOFError, ValueError):
+                pass
+            GLib.idle_add(self.finish)
+        self.exit_timeout = GLib.timeout_add(1800, self.finish)
+        threading.Thread(target=release, daemon=True).start()
+        return False
+
+    def start(self):
+        # The launcher owns the write end; its exit also detaches this receiver.
+        GLib.io_add_watch(0, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.close)
+        threading.Thread(target=self.run, daemon=True).start()
+        Gtk.main()
+        return 1 if self.failed else 0
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3 or any(str(uuid.UUID(value)) != value for value in sys.argv[1:]):
+        sys.exit(2)
+    register_receiver()
+    sys.exit(ScreenReceiver(*sys.argv[1:]).start())

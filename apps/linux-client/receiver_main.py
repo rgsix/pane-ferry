@@ -1,6 +1,5 @@
 """GTK receiving windows controlled by the shared Tauri management UI."""
 import argparse
-import atexit
 import concurrent.futures
 import json
 import os
@@ -13,7 +12,8 @@ import uuid
 # -I keeps user/site paths out; only this installed component directory is added.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from receiver_broker import Broker, valid_id
-from wire import STATE, private, save
+from wire import STATE
+from runtime import register_receiver
 from windowhost import Viewer, Gtk, GLib, GdkPixbuf
 from gi.repository import Gio
 
@@ -128,11 +128,7 @@ def parse_options(arguments):
 
 def main(arguments=None):
     options = parse_options(sys.argv[1:] if arguments is None else arguments)
-    private(STATE / 'receivers')
-    started = int(Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19])
-    registration = STATE / 'receivers' / f'{os.getpid()}.json'
-    save(registration, dict(pid=os.getpid(), started=started))
-    atexit.register(lambda: registration.unlink(missing_ok=True))
+    register_receiver()
     if options.icon_stdin:
         import base64
         try:

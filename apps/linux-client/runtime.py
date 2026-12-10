@@ -2,6 +2,17 @@
 import os
 from pathlib import Path
 import subprocess
+import atexit
+
+
+def register_receiver():
+    from wire import STATE, private, save
+    directory = STATE / 'receivers'
+    private(directory)
+    started = int(Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19])
+    registration = directory / f'{os.getpid()}.json'
+    save(registration, dict(pid=os.getpid(), started=started))
+    atexit.register(registration.unlink, missing_ok=True)
 
 
 def helper_binary(name):

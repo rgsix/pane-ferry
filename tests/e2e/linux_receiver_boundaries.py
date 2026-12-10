@@ -5,6 +5,9 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / 'apps/linux-client'))
 import wire, clipboard
+from display_stream import receive_display
+from threading import Event
+from unittest.mock import Mock
 source = ast.parse((root/'apps/linux-client/windowhost.py').read_text())
 namespace = {}
 exec(compile(ast.Module(body=[n for n in source.body if isinstance(n,ast.FunctionDef) and n.name in ('bounds','check_sps','parameter_sets')], type_ignores=[]), '<production>', 'exec'), namespace)
@@ -36,4 +39,21 @@ token=clipboard.begin_copy();board.changed(board,None)
 assert token != clipboard.generation, 'external owner change must invalidate a pending copy'
 text=(root/'crates/transport/src/lib.rs').read_text().split('pub fn retry_same_request')[1].split('_ => true')[0]
 assert wire.TERMINAL_LAUNCH_ERRORS == set(re.findall(r'"([a-z_]+)"',text))
+surface = dict(window_id=1, role='desktop', width=1920, height=1080, geometry_revision=1)
+snapshot = dict(session_id='offer', mode='extension', windows=[surface])
+frame = dict(type='frame', session_id='offer', codec='h264', key_frame=True, stream_id=1, **surface)
+for announcement, sample in [
+    (dict(snapshot, mode='desktop'), frame), (dict(snapshot, session_id='previous'), frame),
+    (dict(snapshot, windows=[surface, surface]), frame), (snapshot, dict(frame, session_id='previous')),
+    (snapshot, dict(frame, window_id=2)), (snapshot, dict(frame, geometry_revision=True)),
+]:
+    stream = Mock(capabilities=['display.extension.source.v1'])
+    stream.until.side_effect = [{'codec':'h264'}, announcement]
+    stream.read.side_effect = [sample, dict(type='session.exited', session_id='offer')]
+    decoder = Mock()
+    try: receive_display(stream, 'offer', Event(), lambda: decoder)
+    except ValueError: pass
+    else: raise AssertionError('accepted an unrelated display or surface')
+    decoder.push.assert_not_called()
 print('PASS coded size, DPB, absent SPS, external clipboard owner, shared terminal-error policy')
+print('PASS extension receiver rejects unrelated sessions, modes, extra surfaces and stale geometry')
