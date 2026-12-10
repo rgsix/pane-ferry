@@ -96,3 +96,11 @@ Windows 发布器继续使用 RWP/1 与 RWN/2，hello 声明 `platform.windows`�
 `frame.width/height` 和输入坐标始终描述可见原图；`encoded_width/height` 描述上述载体。载体增加平面不改变应用缩放、分辨率、帧率上限或码率预算。原始 NV12 输入可按 GStreamer 行对齐，wire 描述不包含原始行填充。v3 接收器同时保留 v1/v2 的逐行填充处理、Metal/CPU 解包和旧设备回退。
 
 静止去重有一个有限例外：软件输入在运动停止或码率降档后，可利用已有的受限 CPU 缓存做至多 16 张渐进修复 P 帧。至少稳定 300 ms、修复间隔至少 120 ms 且服从用户 FPS 上限；前台且前帧确认后才尝试，没有反馈时延后、5 秒过期。修复使用普通码率预算，不增加周期 IDR；完成后恢复去重。v3 x264 的质量目标仍受原 VBV/码率约束。这个阶段不是源应用重绘、不是新采集流，也不改变输入事件顺序。
+
+## 屏幕扩展
+
+角色按会话协商。RWP hello 的 `display.extension.source.v1` 表示能提供扩展桌面，`display.extension.receive.v1` 表示具备副屏接收组件。普通窗口共享与屏幕扩展分别使用自己的 QUIC 控制连接。未声明相应能力的旧设备只处理已有功能。
+
+源端用户在本机管理接口对选定配对设备发起 `display.extension.offer`。显示端以 `display.extension.query` 查询发给自己的邀请，用户接受后，先启用 H.264，再发 `display.extension.attach {offer}`。网络组件使用已经认证的设备身份填写本地 IPC 的 `peer_id`。源设备的本机管理接口负责发起和取消邀请，扩展会话独立于应用和整桌面目录。
+
+接入成功返回 `session.snapshot`，其 `mode` 为 `extension`，只包含该会话新建的一个显示输出。画面沿用可靠 QUIC 媒体流、几何版本及关键帧恢复。副屏会话只显示画面，由源端键鼠操作。显示端用 `display.extension.release {offer}` 结束，源端也可以从本机管理接口停止。过期邀请和恢复超时均释放资源。

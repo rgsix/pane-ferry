@@ -295,6 +295,11 @@ where
             .as_array()
             .is_some_and(|caps| caps.iter().any(|c| c == name))
     };
+    if body["type"] == "display.extension.query" && !supports("display.extension.source.v1") {
+        return Ok(
+            json!({"type":expected, "receive":supports("display.extension.receive.v1"), "offer":null}),
+        );
+    }
     if body.get("scene").is_some_and(|v| !v.is_null()) && !supports("application.scene") {
         return Err(Error::Remote("application_scene_unavailable".into()));
     }
@@ -312,8 +317,11 @@ where
         .map_err(|_| Error::Connection)?;
     input.flush().await.map_err(|_| Error::Connection)?;
     for _ in 0..64 {
-        let value = read_message(output).await?;
+        let mut value = read_message(output).await?;
         if value["type"] == expected {
+            if expected == "display.extension.status" {
+                value["receive"] = json!(supports("display.extension.receive.v1"));
+            }
             return Ok(value);
         }
     }
@@ -333,6 +341,27 @@ async fn request(endpoint: &Target, body: Value, expected: &str) -> Result<Value
     .await
     .map_err(|_| Error::Timeout)?
 }
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DisplayExtensionPeer {
+    pub receive: bool,
+    pub offer: Option<String>,
+}
+
+pub async fn display_extension_peer(endpoint: &Target) -> Result<DisplayExtensionPeer, Error> {
+    let response = request(
+        endpoint,
+        json!({"version":1,"type":"display.extension.query"}),
+        "display.extension.status",
+    )
+    .await?;
+    let peer: DisplayExtensionPeer =
+        serde_json::from_value(response).map_err(|_| Error::Protocol)?;
+    if let Some(offer) = &peer.offer {
+        validate_id(offer)?;
+    }
+    Ok(peer)
+}
+
 pub async fn catalog(endpoint: &Target) -> Result<AppCatalog, Error> {
     let value = request(endpoint, json!({"type":"app.list","version":1}), "app.list").await?;
     let mut apps: Vec<AppInfo> =

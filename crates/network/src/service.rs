@@ -586,7 +586,7 @@ impl Service {
                     let peer = id.clone();
                     let quota = self.state.lock().unwrap().quotas.entry(id.clone()).or_default().clone();
                     tasks.spawn(async move {
-                        if let Err(error) = service.clone().stream(conn,send,recv,quota).await {
+                        if let Err(error) = service.clone().stream(conn,send,recv,quota,&peer).await {
                             service.diagnostics.record("stream_ended", Some(&peer), Some(&format!("{error:#}")));
                         }
                     });
@@ -616,6 +616,7 @@ impl Service {
         mut send: SendStream,
         mut recv: RecvStream,
         quota: Arc<DeviceQuota>,
+        peer: &str,
     ) -> Result<()> {
         let head = tokio::time::timeout(TIMEOUT, Packet::read_header(&mut recv))
             .await??
@@ -625,8 +626,16 @@ impl Service {
                 let channel = head["channel"].as_str().context("missing channel")?;
                 uuid::Uuid::parse_str(channel)?;
                 let socket = UnixStream::connect(&self.config.publisher).await?;
-                self.publish(connection, send, recv, socket, channel.to_owned(), quota)
-                    .await
+                self.publish(
+                    connection,
+                    send,
+                    recv,
+                    socket,
+                    channel.to_owned(),
+                    quota,
+                    peer,
+                )
+                .await
             }
             Some("media") => {
                 let channel = head["channel"].as_str().context("missing channel")?;
@@ -799,6 +808,7 @@ impl Service {
         socket: UnixStream,
         channel: String,
         quota: Arc<DeviceQuota>,
+        peer: &str,
     ) -> Result<()> {
         send.set_priority(CONTROL_PRIORITY)?;
         let (read, mut write) = socket.into_split();
@@ -816,8 +826,9 @@ impl Service {
                 loop {
                     tokio::select! {
                         packet = &mut packet => {
-                            let packet = packet?;
+                            let mut packet = packet?;
                             ensure!(packet.payload.is_empty() && allowed_request(&packet.value), "request not allowed");
+                            bind_display_peer(&mut packet.value, peer)?;
                             tokio::time::timeout(TIMEOUT, framing::json(&mut write, &packet.value)).await??;
                             break;
                         }
@@ -1246,12 +1257,28 @@ impl Merge {
         value
     }
 }
+// The publisher socket is shared by paired devices. Only the network service
+// knows which authenticated connection owns a display offer.
+fn bind_display_peer(request: &mut Value, peer: &str) -> Result<()> {
+    if matches!(
+        request["type"].as_str(),
+        Some("display.extension.query" | "display.extension.attach" | "display.extension.release")
+    ) {
+        ensure!(request.get("peer_id").is_none(), "unexpected peer identity");
+        request["peer_id"] = json!(peer);
+    }
+    Ok(())
+}
+
 fn allowed_request(value: &Value) -> bool {
     value["version"] == 1
         && matches!(
             value["type"].as_str(),
             Some(
                 "hello"
+                    | "display.extension.query"
+                    | "display.extension.attach"
+                    | "display.extension.release"
                     | "audio.subscribe"
                     | "audio.ack"
                     | "node.info"
@@ -1336,6 +1363,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn display_extensions_bind_the_authenticated_peer_and_keep_offers_local() {
+        for kind in [
+            "display.extension.query",
+            "display.extension.attach",
+            "display.extension.release",
+        ] {
+            let mut request = json!({"version":1,"type":kind});
+            assert!(allowed_request(&request));
+            bind_display_peer(&mut request, "authenticated").unwrap();
+            assert_eq!(request["peer_id"], "authenticated");
+            assert!(bind_display_peer(&mut request, "another").is_err());
+        }
+        for kind in [
+            "display.extension.offer",
+            "display.extension.stop",
+            "display.extension.local",
+        ] {
+            assert!(!allowed_request(&json!({"version":1,"type":kind})));
+        }
+    }
+
+    #[test]
     fn retired_page_scale_is_not_forwarded() {
         assert!(!allowed_request(&json!({
             "version": 1, "type": "window.page-scale", "window_id": 7, "scale": 2
@@ -1400,6 +1449,7 @@ mod tests {
                     publisher,
                     "audio-test".into(),
                     Arc::new(DeviceQuota::default()),
+                    "test-peer",
                 )
                 .await
         });
@@ -1510,7 +1560,15 @@ mod tests {
             let quota = quota.clone();
             tokio::spawn(async move {
                 service
-                    .publish(server, send, recv, publisher, "test".into(), quota)
+                    .publish(
+                        server,
+                        send,
+                        recv,
+                        publisher,
+                        "test".into(),
+                        quota,
+                        "test-peer",
+                    )
                     .await
             })
         };

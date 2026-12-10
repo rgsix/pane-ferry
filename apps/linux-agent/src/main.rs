@@ -1463,6 +1463,8 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
         "node.info",
         "peer.reverse",
     ];
+    #[cfg(target_os = "linux")]
+    capabilities.push("display.extension.receive.v1");
     if video::available() {
         capabilities.push("native.h264");
         capabilities.push("video.qos");
