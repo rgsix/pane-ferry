@@ -10,6 +10,7 @@ import { isConnectionFailure, requestFailure } from "./request-failure";
 import type { Connection } from "./connections";
 import type { AppCatalog, AppInfo, DesktopMonitor, DesktopMonitors, DesktopWindow, DesktopWindows, Endpoint, LaunchMode, LaunchTarget, SessionInfo } from "./launcher-types";
 import AppIcon from "./AppIcon.vue";
+import ScreenExtension from "./ScreenExtension.vue";
 import { retireLegacyPreferences } from "./connection-preferences";
 import { SavedConnections } from "./saved-connections";
 import { AppShortcutStore } from "./app-shortcuts";
@@ -101,7 +102,7 @@ const savedConnectionError = ref(""), savedConnectionNotice = ref("");
 const switchingConnection = ref("");
 type StartingApp = { endpoint: string; appId: string; name: string; requestKey: string; missingReads: number; mode?: LaunchMode };
 const startingApps = ref<StartingApp[]>([]), launchingAppId = ref<string | null>(null);
-type LocalNode = {device_id:string; name:string; platform?:string; sharing_enabled:boolean; permissions?:{screen_recording:boolean; accessibility:boolean}; launcher_defaults?:{applicationScene:boolean}; legacy_saved_connections?:unknown};
+type LocalNode = {device_id:string; name:string; platform?:string; sharing_enabled:boolean; display_extension_source?:boolean; display_extension_receive?:boolean; permissions?:{screen_recording:boolean; accessibility:boolean}; launcher_defaults?:{applicationScene:boolean}; legacy_saved_connections?:unknown};
 let platformDefaultsApplied = false;
 const localNode = ref<LocalNode|null>(null), localWarning=ref(""), localBusy=ref(false);
 type NativePeer = {device_id:string; name:string; address:string; fingerprint:string; connected:boolean};
@@ -843,6 +844,9 @@ onUnmounted(() => {
         <div v-if="error" class="alert error" role="alert">{{ error }}</div>
         <div v-if="notice" class="alert notice" role="status">{{ notice }}</div>
         <div v-if="valid" class="workspace-actions">
+        <ScreenExtension v-if="localNode?.display_extension_source || localNode?.display_extension_receive"
+          :key="endpoint.peerId" :endpoint="endpoint" :can-provide="!!localNode.display_extension_source"
+          :can-receive="!!localNode.display_extension_receive" />
         <section class="quick-action desktop-action" aria-labelledby="desktop-title">
           <div class="quick-action-heading"><span class="action-symbol" aria-hidden="true">▣</span><div><h2 id="desktop-title">整桌面</h2><p class="hint">查看完整桌面和系统弹窗</p></div><button class="icon-action" :disabled="busy" aria-label="刷新显示器" title="刷新显示器" @click="refresh">↻</button></div>
           <p v-if="monitorWarning" class="hint" role="status">{{ monitorWarning }}</p>

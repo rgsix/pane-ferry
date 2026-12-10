@@ -15,6 +15,7 @@ const { descriptor } = parse(await readFile(source, "utf8"));
 const script = compileScript(descriptor, { id: "launcher-flow" }).content
   .replace(/import \{ invoke \} from "@tauri-apps\/api\/core";/, "const invoke = (...args) => globalThis.launcherTestInvoke(...args);")
   .replace(/import AppIcon from "\.\/AppIcon.vue";/, "const AppIcon = {};")
+  .replace(/import ScreenExtension from "\.\/ScreenExtension.vue";/, "const ScreenExtension = {};")
   .replace(/from ["']vue["']/g, `from ${JSON.stringify(import.meta.resolve("vue"))}`)
   .replace(/from "(\.\/[^".]+(?:-[^".]+)*)"/g, (_, relative) => `from ${JSON.stringify(new URL(`${relative}.ts`, source).href)}`);
 const scratch = await mkdtemp(join(tmpdir(), "paneferry-launcher-flow-"));

@@ -1,0 +1,251 @@
+use crate::network::{self, Device};
+use paneferry_transport as transport;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tauri::AppHandle;
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+use std::{
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::Mutex,
+};
+#[derive(Default)]
+pub struct Service {
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+    receiver: Mutex<Option<Receiver>>,
+}
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+struct Receiver {
+    peer: String,
+    offer: String,
+    process: Child,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Offer,
+    Stop,
+    Accept,
+    Detach,
+}
+
+fn offer_id(value: Option<&str>) -> Result<&str, String> {
+    value
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id))
+        .ok_or_else(|| "屏幕扩展邀请已失效，请刷新。".into())
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+impl Service {
+    fn current(&self) -> Result<std::sync::MutexGuard<'_, Option<Receiver>>, String> {
+        let mut current = self.receiver.lock().map_err(|_| "副屏状态读取失败。")?;
+        if let Some(r) = current.as_mut() {
+            if let Some(exit) = r.process.try_wait().map_err(|_| "副屏状态读取失败。")? {
+                *current = None;
+                if !exit.success() {
+                    return Err(
+                        "副屏连接失败，请检查图形桌面、视频解码器和源设备的录屏权限。".into(),
+                    );
+                }
+            }
+        }
+        Ok(current)
+    }
+    fn accept(&self, script: &Path, peer: &str, offer: &str) -> Result<(), String> {
+        let mut current = self.current()?;
+        if let Some(r) = current.as_ref() {
+            return if r.peer == peer && r.offer == offer {
+                Ok(())
+            } else {
+                Err("本机屏幕正在显示另一条扩展连接。".into())
+            };
+        }
+        let process = Command::new("/usr/bin/python3")
+            .arg("-I")
+            .arg(script)
+            .args([peer, offer])
+            .env("GDK_BACKEND", "x11")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "副屏接收器未能启动。")?;
+        *current = Some(Receiver {
+            peer: peer.into(),
+            offer: offer.into(),
+            process,
+        });
+        Ok(())
+    }
+    fn detach(&self, peer: &str, offer: &str) -> Result<(), String> {
+        let mut current = self.current()?;
+        if let Some(r) = current.as_mut() {
+            if r.peer != peer || r.offer != offer {
+                return Err("当前设备已切换，请刷新。".into());
+            }
+            drop(r.process.stdin.take());
+        }
+        Ok(())
+    }
+    fn forget(&self, peer: &str) {
+        if let Ok(mut current) = self.current() {
+            if let Some(r) = current.as_mut().filter(|r| r.peer == peer) {
+                drop(r.process.stdin.take());
+            }
+        }
+    }
+}
+
+pub fn forget(app: &AppHandle, peer: &str) {
+    #[cfg(target_os = "macos")]
+    if let Ok(status) = source(app, "local", peer, None) {
+        if let Some(id) = status["offer"].as_str() {
+            let _ = source(app, "stop", peer, Some(id));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use tauri::Manager;
+        app.state::<Service>().forget(peer);
+    }
+    #[cfg(windows)]
+    let _ = (app, peer);
+}
+
+#[cfg(target_os = "macos")]
+fn source(app: &AppHandle, action: &str, peer: &str, offer: Option<&str>) -> Result<Value, String> {
+    let mut body = json!({"type":format!("display.extension.{action}"),"peer_id":peer});
+    if let Some(offer) = offer {
+        body["offer"] = json!(offer);
+    }
+    crate::local_node::screen_extension(app, body)
+}
+
+async fn peer_status(
+    app: &AppHandle,
+    endpoint: &Device,
+) -> Result<transport::DisplayExtensionPeer, String> {
+    let target = network::target(app, endpoint).map_err(|e| e.to_string())?;
+    transport::display_extension_peer(&target)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn display_extension_status(
+    app: AppHandle,
+    endpoint: Device,
+    service: tauri::State<'_, Service>,
+) -> Result<Value, String> {
+    endpoint.validate().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    let local = source(&app, "local", &endpoint.peer_id, None).unwrap_or(Value::Null);
+    #[cfg(not(target_os = "macos"))]
+    let local = Value::Null;
+    #[cfg(target_os = "linux")]
+    let receiving = service
+        .current()?
+        .as_ref()
+        .filter(|r| r.peer == endpoint.peer_id)
+        .map(|r| r.offer.clone());
+    #[cfg(not(target_os = "linux"))]
+    let receiving: Option<String> = {
+        let _ = &service;
+        None
+    };
+    let remote = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        peer_status(&app, &endpoint),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    Ok(json!({"local":local, "remote":remote, "receiving":receiving}))
+}
+
+#[tauri::command]
+pub async fn display_extension_action(
+    app: AppHandle,
+    endpoint: Device,
+    action: Action,
+    offer: Option<String>,
+    service: tauri::State<'_, Service>,
+) -> Result<(), String> {
+    endpoint.validate().map_err(|e| e.to_string())?;
+    let _ = (&app, &offer, &service);
+    match action {
+        #[cfg(target_os = "macos")]
+        Action::Offer => {
+            if !peer_status(&app, &endpoint).await?.receive {
+                return Err("所选设备暂不支持接收扩展画面。".into());
+            }
+            source(&app, "offer", &endpoint.peer_id, None)?;
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Action::Stop => {
+            source(
+                &app,
+                "stop",
+                &endpoint.peer_id,
+                Some(offer_id(offer.as_deref())?),
+            )?;
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Action::Accept => {
+            let id = offer_id(offer.as_deref())?;
+            if peer_status(&app, &endpoint).await?.offer.as_deref() != Some(id) {
+                return Err("对方已结束这次扩展邀请。".into());
+            }
+            let installation = crate::linux::runtime::installation(&app)?;
+            let script = installation.receiver.with_file_name("screen_extension.py");
+            if !script.is_file() || std::env::var_os("DISPLAY").is_none() {
+                return Err("接收副屏需要本机图形桌面和 X11 或 XWayland。".into());
+            }
+            service.accept(&script, &endpoint.peer_id, id)
+        }
+        #[cfg(target_os = "linux")]
+        Action::Detach => service.detach(&endpoint.peer_id, offer_id(offer.as_deref())?),
+        _ => Err("本机暂不支持此屏幕扩展操作。".into()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    #[test]
+    fn receiver_is_owned_by_one_peer_and_offer_until_it_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fixture.py");
+        std::fs::write(&script, "import sys\nsys.stdin.buffer.read()\n").unwrap();
+        let service = Service::default();
+        service.accept(&script, "a", "one").unwrap();
+        let pid = service.current().unwrap().as_ref().unwrap().process.id();
+        service.accept(&script, "a", "one").unwrap();
+        assert_eq!(
+            service.current().unwrap().as_ref().unwrap().process.id(),
+            pid
+        );
+        assert!(service.accept(&script, "b", "one").is_err());
+        assert!(service.detach("a", "two").is_err());
+        service.forget("b");
+        assert!(service
+            .current()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .process
+            .stdin
+            .is_some());
+        service.detach("a", "one").unwrap();
+        service
+            .current()
+            .unwrap()
+            .as_mut()
+            .map(|r| r.process.wait().unwrap());
+        assert!(service.current().unwrap().is_none());
+    }
+}

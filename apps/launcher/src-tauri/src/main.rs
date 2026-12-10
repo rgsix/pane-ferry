@@ -14,6 +14,7 @@ mod linux;
 mod local_node;
 #[cfg_attr(windows, path = "windows/network.rs")]
 mod network;
+mod screen_extension;
 use network::Device;
 mod auto_connect;
 #[cfg(not(windows))]
@@ -58,6 +59,7 @@ async fn network_action(
             let result = network::manage(&app, body)?;
             if let Some(peer) = revoked {
                 app.state::<audio::Service>().forget(&peer);
+                screen_extension::forget(&app, &peer);
             }
             Ok(result)
         }
@@ -662,6 +664,7 @@ async fn start_desktop(
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
+            app.manage(screen_extension::Service::default());
             #[cfg(target_os = "linux")]
             if let Ok(home) = app.path().home_dir() {
                 if linux::migration::migrate(
@@ -707,6 +710,8 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            screen_extension::display_extension_status,
+            screen_extension::display_extension_action,
             audio::device_audio_status,
             audio::set_device_audio,
             display_settings::picture_mode,
@@ -739,6 +744,8 @@ fn main() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<audio::Service>().stop();
+                #[cfg(target_os = "macos")]
+                local_node::stop_screen_extension(app);
             }
             #[cfg(not(target_os = "macos"))]
             let _ = (app, event);

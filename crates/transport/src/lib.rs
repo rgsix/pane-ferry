@@ -113,6 +113,7 @@ pub enum Error {
 }
 pub fn remote_error_message(code: &str) -> String {
     match code {
+        "display_extension_unavailable" => "系统未能创建独立的扩展显示器。".into(),
         "application_scene_unavailable" => "此窗口当前无法使用应用会话画面。请刷新运行状态后重试，或在显示设置中关闭该模式。".into(),
         "session_mode_conflict" => "已有会话采用不同的显示方式，请先断开该会话。".into(),
         "sharing_disabled" => "对方已停止本机共享，应用仍在原设备运行。".into(),
@@ -297,7 +298,7 @@ where
     };
     if body["type"] == "display.extension.query" && !supports("display.extension.source.v1") {
         return Ok(
-            json!({"type":expected, "receive":supports("display.extension.receive.v1"), "offer":null}),
+            json!({"type":expected, "source":false, "receive":supports("display.extension.receive.v1"), "offer":null}),
         );
     }
     if body.get("scene").is_some_and(|v| !v.is_null()) && !supports("application.scene") {
@@ -320,6 +321,7 @@ where
         let mut value = read_message(output).await?;
         if value["type"] == expected {
             if expected == "display.extension.status" {
+                value["source"] = json!(true);
                 value["receive"] = json!(supports("display.extension.receive.v1"));
             }
             return Ok(value);
@@ -343,6 +345,7 @@ async fn request(endpoint: &Target, body: Value, expected: &str) -> Result<Value
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DisplayExtensionPeer {
+    pub source: bool,
     pub receive: bool,
     pub offer: Option<String>,
 }
@@ -357,7 +360,9 @@ pub async fn display_extension_peer(endpoint: &Target) -> Result<DisplayExtensio
     let peer: DisplayExtensionPeer =
         serde_json::from_value(response).map_err(|_| Error::Protocol)?;
     if let Some(offer) = &peer.offer {
-        validate_id(offer)?;
+        if !uuid::Uuid::parse_str(offer).is_ok_and(|id| id.to_string() == *offer) {
+            return Err(Error::Protocol);
+        }
     }
     Ok(peer)
 }
@@ -689,6 +694,43 @@ mod tests {
 #[cfg(test)]
 mod unified_transport_tests {
     use super::*;
+    #[tokio::test]
+    async fn display_roles_are_independent_and_legacy_peers_only_receive_hello() {
+        let offer = uuid::Uuid::new_v4().to_string();
+        for (source, receive) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut caps = Vec::new();
+            if source {
+                caps.push("display.extension.source.v1");
+            }
+            if receive {
+                caps.push("display.extension.receive.v1");
+            }
+            let hello = json!({"version":1, "type":"hello", "capabilities":caps});
+            let status = json!({"version":1, "type":"display.extension.status", "offer":offer});
+            let replies = format!("{hello}\n{status}\n");
+            let mut sent = Vec::new();
+            let result = exchange(
+                &mut replies.as_bytes(),
+                &mut sent,
+                json!({"type":"display.extension.query","version":1}),
+                "display.extension.status",
+            )
+            .await
+            .unwrap();
+            let peer: DisplayExtensionPeer = serde_json::from_value(result).unwrap();
+            assert_eq!((peer.source, peer.receive), (source, receive));
+            assert_eq!(peer.offer.as_deref(), source.then_some(offer.as_str()));
+            let requests: Vec<Value> = serde_json::Deserializer::from_slice(&sent)
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(requests.len(), if source { 2 } else { 1 });
+            assert_eq!(requests[0]["type"], "hello");
+            if source {
+                assert_eq!(requests[1]["type"], "display.extension.query");
+            }
+        }
+    }
     #[tokio::test]
     async fn window_catalog_preserves_source_scene_capability_and_defaults_legacy_to_false() {
         let (client, server) = tokio::io::duplex(4096);

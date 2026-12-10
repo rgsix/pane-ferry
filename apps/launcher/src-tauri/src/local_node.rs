@@ -67,6 +67,14 @@ fn exchange(path: &Path, body: Value) -> Result<Value, String> {
         .map_err(|_| "本机服务响应失败。")?;
     let result: Value = serde_json::from_str(&line).map_err(|_| "本机服务响应无效。")?;
     if result["type"] == "error" {
+        if body["type"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("display.extension."))
+        {
+            return Err(paneferry_transport::remote_error_message(
+                result["code"].as_str().unwrap_or("capture_failed"),
+            ));
+        }
         return Err("本机共享操作失败，请检查系统权限。".into());
     };
     Ok(result)
@@ -100,6 +108,17 @@ pub fn ensure(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 pub fn info(app: &tauri::AppHandle) -> Result<Value, String> {
     exchange(&ensure(app)?, json!({"type":"node.info"}))
+}
+pub fn screen_extension(app: &tauri::AppHandle, body: Value) -> Result<Value, String> {
+    exchange(&ensure(app)?, body)
+}
+pub fn stop_screen_extension(app: &tauri::AppHandle) {
+    if let Ok(directory) = directory(app) {
+        let _ = exchange(
+            &directory.join("management.sock"),
+            json!({"type":"display.extension.shutdown"}),
+        );
+    }
 }
 pub fn publisher(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(ensure(app)?.with_file_name("node.sock"))
