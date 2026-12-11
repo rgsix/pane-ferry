@@ -448,9 +448,9 @@ try:
                 verify(env,app.pid,state,Bridge,wait,None,delayed_paste=True)
                 wait(lambda:monitor_layout()==baseline_monitors)
                 im_state=t/'im-state.json'
-                im_app=start(['/usr/bin/python3',str(fixture),str(im_state),'--im'],dict(env,GDK_BACKEND='wayland',GTK_IM_MODULE='wayland'),log)
+                im_app=start(['/usr/bin/python3',str(fixture),str(im_state),'--im','--copy-button'],dict(env,GDK_BACKEND='wayland',GTK_IM_MODULE='wayland'),log)
                 wait(im_state.exists)
-                verify(env,im_app.pid,im_state,Bridge,wait,'text-input')
+                verify(env,im_app.pid,im_state,Bridge,wait,'text-input',copy_button=True)
                 wait(lambda:monitor_layout()==baseline_monitors)
                 before=state.read_text()
                 started=peer.request('app.launch','session.started',app_id=app_id,request_id='take-original',backend='native',attach=False)

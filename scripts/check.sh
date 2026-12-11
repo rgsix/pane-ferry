@@ -24,6 +24,7 @@ if command -v node >/dev/null; then
   node tests/unit/window_presentation.mjs
   node tests/unit/bridge_scheduling.mjs
   node tests/unit/text_input.mjs
+  node tests/unit/click_copy.mjs
 fi
 if command -v npm >/dev/null; then
   (cd apps/launcher && npm ci && npm test && npm run build)

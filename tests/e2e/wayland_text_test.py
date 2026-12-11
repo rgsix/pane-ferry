@@ -11,7 +11,7 @@ import time
 from gi.repository import Gio, GLib
 
 
-def verify(env, pid, state, Bridge, wait, expect_method, delayed_paste=False):
+def verify(env, pid, state, Bridge, wait, expect_method, delayed_paste=False, copy_button=False):
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     service = 'org.gnome.Mutter.RemoteDesktop'
     session = bus.call_sync(service, '/org/gnome/Mutter/RemoteDesktop', service, 'CreateSession',
@@ -120,6 +120,28 @@ def verify(env, pid, state, Bridge, wait, expect_method, delayed_paste=False):
         try: wait(lambda:json.loads(state.read_text())['text']==original,seconds=3)
         except AssertionError: raise AssertionError({'restore':original,'actual':json.loads(state.read_text())}) from None
         print('PASS:',expect_method,'three continuous Unicode/punctuation bursts, following Return ordering, untouched clipboard and scoped target',flush=True)
+        if copy_button:
+            # This private GTK button, like a browser's Copy link button,
+            # takes ownership on release without a copy shortcut.
+            for down in (True, False):
+                location = bridge.call(op='pointer_target', window_id=wid, button=1, focus=down,
+                                       **({} if down else {'copy_request_id':'fixture-click'}))['result']
+                if not down:
+                    assert location.get('click_armed'), location
+                eis.send({'type':'pointer','owner':1,'button':1,'pressed':down,
+                          'x':location['x'] + location['width']//2,
+                          'y':location['y'] + 3*location['height']//4})
+                eis.sync()
+            def take():
+                result = bridge.call(op='take_click_copy',window_id=wid,copy_request_id='fixture-click')['result']
+                if result.get('pending'):
+                    return False
+                assert result == {'text':'https://example.org/复制'}, result
+                return True
+            wait(take, seconds=2)
+            assert bridge.call(op='take_click_copy',window_id=wid,copy_request_id='fixture-click')['result'] == {}
+            assert bridge.call(op='get_text',window_id=wid)['result']['text'] == 'https://example.org/复制'
+            print('PASS: native button publishes exactly one new link and leaves it on the Ubuntu clipboard',flush=True)
     finally:
         bridge.close()
         if eis: eis.close()

@@ -23,7 +23,8 @@ Linux 用户安装的桌面入口及可选自定义配置是本地可信输入�
 - 固定 existing 入口由服务端配置 PID、可执行文件、显示号与 Xauthority。只转发经批准范围内的 X11 窗口；不向客户端暴露认证 cookie，不改变全局 XAUTHORITY 来切换连接。
 - 自动发现的窗口以 XRes 本地客户 PID、同 UID、进程启动时间和窗口 ID 注册；点击时再验证。仅选中窗口及其关联弹窗进入会话，同进程其他主窗口仍被拒绝。只读列表不截取内容或发送输入，已有外部进程不归 Agent 所有。旧显式 existing 配置继续按批准进程接入。
 - 远端图标在 Ubuntu 转为受限 PNG，客户端检查长度及格式头/尺寸；不直接插入远端 SVG、HTML 或文件 URL。
-- 剪贴板仅由主动复制/粘贴触发。用 XRes 核验请求方/selection owner 的 PID，只允许目标应用及经同 UID、可执行文件核验的 GNOME Shell、KWin Wayland 或 Weston 桥接进程。Xwayland 的桌面合成器属于剪贴板信任边界，并非目标应用与其他同用户程序间的强隔离。控制端只接收对应请求 ID、窗口和有效期的复制回包；不后台轮询或记录剪贴板正文。图片/文件的主动跨端传输使用私有缓存，容量、保留期、路径校验和原文件保护见[剪贴板说明](clipboard.md)；文本正文不写入缓存。
+- 剪贴板仅由主动复制/粘贴触发。X11 用 XRes 核验请求方/selection owner 的 PID，只允许目标应用及经同 UID、可执行文件核验的 GNOME Shell、KWin Wayland 或 Weston 桥接进程。Xwayland 的桌面合成器属于剪贴板信任边界，并非目标应用与其他同用户程序间的强隔离。控制端只接收对应请求 ID、窗口和有效期的复制回包，不后台轮询或记录剪贴板正文。图片/文件的主动跨端传输使用私有缓存，容量、保留期、路径校验和原文件保护见[剪贴板说明](clipboard.md)，文本正文不写入缓存。
+- 原生 Wayland 按钮复制依赖 [Mutter 对前台客户端的检查](https://github.com/GNOME/mutter/blob/50.1/src/wayland/meta-wayland-data-device.c#L1036-L1066) 和[选择源的活动状态](https://github.com/GNOME/mutter/blob/50.1/src/core/meta-selection.c#L103-L148)。仅在受控窗口的成对点击时短暂订阅 CLIPBOARD 所有者变更，只从新出现且仍活跃的 Wayland 数据源限量读取。拒绝 PRIMARY、拖放、合成器自身和 X11 数据源。失焦、锁屏、物理输入抢占或租约释放使结果失效。窗渡无法判断网页按钮的真实意图，网页在这次点击中主动写入的文本仍属于不可信输入。控制端不会因迟到的结果覆盖更新的本地复制。
 
 ## 限制
 

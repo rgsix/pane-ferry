@@ -3,6 +3,7 @@ import AppKit
 struct ClipboardOrderingSmoke {
     static func main() {
         _ = NSApplication.shared
+        verifyButtonCopy()
         let board = NSPasteboard.withUniqueName(); defer { board.releaseGlobally() }
         let app = AppDelegate(options: Options(app: nil, session: "fixture", native: NativeRoute(peer: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", state: "/tmp/fixture", helper: "/tmp/fixture/bridge")), clipboard: board)
         app.capabilities = ["clipboard.copy", "clipboard.cut", "clipboard.paste", "clipboard.bundle"]
@@ -47,5 +48,98 @@ struct ClipboardOrderingSmoke {
         precondition(board.string(forType:.string)=="copied locally later")
         host.closeLocally(); app.clipboardTimer?.invalidate()
         print("PASS: actual AppDelegate cut→paste ordering, unsolicited response rejection, failed-copy paste cancellation and newer local clipboard preservation")
+    }
+    static func verifyButtonCopy() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let app = AppDelegate(options: Options(app: nil, session: "fixture", native: NativeRoute(peer: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", state: "/tmp/fixture", helper: "/tmp/fixture/bridge")), clipboard: board)
+        app.capabilities = ["clipboard.paste", "clipboard.copy"]
+        let window: UInt32 = 42
+        let host = HostedWindow(id: window, width: 640, height: 480, revision: 1, scale: 1, popup: false, disconnect: {}) { _ in }
+        app.windows[window] = host
+        var sent: [[String:Any]] = []
+        app.wireSink = { sent.append($0) }
+        var seq = 0
+        func event(_ object: [String: Any]) {
+            var value = object
+            seq += 1
+            value["seq"] = seq
+            value["session_id"] = "fixture"
+            app.receive(Incoming(object: value, image: nil))
+        }
+        func set(_ text: String) { board.clearContents(); board.setString(text, forType: .string) }
+        func press() { app.send(["type":"input.pointer","window_id":window,"x":30,"y":20,"button":1,"pressed":true]) }
+        func release(_ clicked: Bool = true) -> String? {
+            app.send(["type":"input.pointer","window_id":window,"x":30,"y":20,"button":1,"pressed":false,"controller_click":clicked])
+            precondition(sent.last?["controller_click"] == nil)
+            return sent.last?["copy_request_id"] as? String
+        }
+        func click() -> String { press(); return release()! }
+        func reply(_ id: String, _ text: String, target: Int = 42) {
+            event(["type":"clipboard.click.result","request_id":id,"window_id":target,"text":text])
+        }
+        func paste() { app.send(["type":"controller.paste","window_id":window]) }
+        event(["type":"session.started"])
+        set("Mac A")
+        press(); precondition(release() == nil, "old peers never receive new fields")
+        event(["type":"session.started","clipboard_click":true])
+        precondition(release() == nil)
+        press(); precondition(release(false) == nil, "synthetic mouse-up must not grant access")
+        paste()
+        precondition(sent.last?["text"] as? String == "Mac A")
+        let url = "https://example.org/中文"
+        let button = click()
+        let n = sent.count
+        paste()
+        app.send(["type":"input.key","window_id":window,"keysym":UInt32(0xff0d),"pressed":true])
+        precondition(sent.count == n, "paste and the following key cannot race the button reply")
+        reply(button, url, target: 7)
+        reply("bogus", url)
+        reply(button, String(repeating: "x", count: 8193))
+        precondition(board.string(forType: .string) == "Mac A" && sent.count == n)
+        reply(button, url)
+        precondition(board.string(forType: .string) == url, "Mac apps must see the new link")
+        precondition(sent[n]["text"] as? String == url && sent[n+1]["type"] as? String == "input.key",
+                     "Ubuntu paste must use the same link before the next key")
+        reply(button, "duplicate")
+        precondition(board.string(forType: .string) == url)
+        let old = click()
+        set("new local")
+        reply(old, "too late")
+        paste()
+        precondition(sent.last?["text"] as? String == "new local")
+        press(); set("local during press"); precondition(release() == nil)
+        let first = click(), second = click()
+        reply(second, "second"); reply(first, "first")
+        precondition(board.string(forType: .string) == "second")
+        let a = click(), b = click()
+        reply(a, "first"); reply(b, "second again")
+        precondition(board.string(forType: .string) == "second again")
+        let superseded = click()
+        app.send(["type":"clipboard.copy","window_id":window,"request_id":"explicit"])
+        reply(superseded, "stale")
+        precondition(app.clipboardBusy && board.string(forType: .string) == "second again")
+        event(["type":"clipboard.data","request_id":"explicit","window_id":42,"text":"explicit text"])
+        let plain = click()
+        paste()
+        let queued = sent.count
+        RunLoop.current.run(until: Date().addingTimeInterval(0.45))
+        precondition(sent.count == queued, "elapsed time alone must never authorize stale paste")
+        event(["type":"clipboard.click.result","request_id":plain,"window_id":42,"text":NSNull()])
+        precondition(sent.last?["text"] as? String == "explicit text", "plain clicks leave paste working")
+        let delayed = click()
+        paste()
+        let beforeLate = sent.count
+        set("local after paste")
+        reply(delayed, "older")
+        RunLoop.current.run(until: Date().addingTimeInterval(1.1))
+        precondition(sent.count == beforeLate && board.string(forType: .string) == "local after paste")
+        reply(delayed, "expired")
+        let closed = click()
+        event(["type":"window.destroyed","window_id":42])
+        reply(closed, "gone")
+        precondition(board.string(forType: .string) == "local after paste")
+        host.closeLocally()
+        print("PASS: private Mac pasteboard, browser button → immediate Ubuntu paste, local wins, ordering, replay and close")
     }
 }

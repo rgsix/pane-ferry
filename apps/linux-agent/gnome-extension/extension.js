@@ -11,6 +11,7 @@ import {VirtualOutput, applicationOutputSize, delay} from './virtualOutput.js';
 import {ApplicationScene} from './applicationScene.js';
 import {LocalPointer} from './localPointer.js';
 import {TextInput} from './textInput.js';
+import {ClickCopy} from './clickCopy.js';
 import {windowKind, preservesPopupFocus} from './windowPresentation.js';
 
 // No Eval, shell commands or desktop scaling. Leases
@@ -105,6 +106,7 @@ export default class PaneFerry extends Extension {
         this.leases.delete(token);
         if (lease) {
             lease.cancelled = true;
+            lease.clickCopy?.destroy();
             this.discardPrepared(lease);
         }
         if (lease?.unmanaged) lease.root.disconnect(lease.unmanaged);
@@ -358,6 +360,7 @@ export default class PaneFerry extends Extension {
         }
     }
     setClipboardText(text) {
+        for (const lease of this.leases.values()) lease.clickCopy?.destroy();
         if (typeof text !== 'string' || new TextEncoder().encode(text).length > 8192 || text.includes('\0')) throw new Error('invalid_text');
         St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
         return {};
@@ -429,6 +432,11 @@ export default class PaneFerry extends Extension {
                 const lease = this.leases.get(r.token);
                 if (!lease || lease.owner !== owner) throw new Error('window_unavailable');
                 if (r.op === 'release') { this.release(r.token); result = {}; }
+                else if (r.op === 'take_click_copy' && !lease.desktop) {
+                    // Taking an existing result must never focus a window,
+                    // prepare an output or read the current clipboard.
+                    result = lease.clickCopy?.take(r.copy_request_id, r.window_id) ?? {};
+                }
                 else if (lease.desktop) {
                     if (r.op === 'set_text') result = this.setClipboardText(r.text);
                     else if (r.op === 'get_text') result = await this.readClipboardText();
@@ -473,6 +481,23 @@ export default class PaneFerry extends Extension {
                         } else {
                             if (r.focus) this.focusWindow(w, scope);
                             result = lease.onDesktop ? this.desktopPoint(w, r) : this.describe(w);
+                        }
+                        if (r.button === 1 && !r.focus && !result.blocked &&
+                            typeof r.copy_request_id === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(r.copy_request_id)) {
+                            lease.clickCopy?.destroy();
+                            const target = lease.scene ? global.display.focus_window : w;
+                            const valid = () => this.leases.get(r.token) === lease && !lease.cancelled &&
+                                !Main.sessionMode.isLocked && !global.stage.get_key_focus() &&
+                                !this.localPointer.localActive(true) && global.display.focus_window === target &&
+                                this.scope(lease.root, !!lease.canvas).includes(target);
+                            if (target?.get_client_type() === Meta.WindowClientType.WAYLAND && valid()) {
+                                // Clipboard integration is optional. Never prevent
+                                // a real pointer release if an API is unavailable.
+                                try {
+                                    lease.clickCopy = new ClickCopy(r.copy_request_id, r.window_id, valid);
+                                    result.click_armed = true;
+                                } catch { lease.clickCopy = null; }
+                            }
                         }
                     } else if (r.op === 'scope') {
                         const describeScope = windows => global.display.sort_windows_by_stacking(windows)

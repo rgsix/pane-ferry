@@ -4,7 +4,8 @@ import sys
 from pathlib import Path
 import gi
 gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, GLib
+gi.require_version('Gdk', '3.0')
+from gi.repository import Gdk, Gtk, GLib
 state = Path(sys.argv[1])
 x11 = '--x11' in sys.argv
 app = Gtk.Application(application_id='io.paneferry.X11Fixture' if x11 else
@@ -27,7 +28,17 @@ def activate(app):
             widget.stop_emission_by_name('paste-clipboard')
             GLib.timeout_add(150, lambda: (Gtk.Entry.do_paste_clipboard(widget), False)[1])
         entry.connect('paste-clipboard', paste)
-    win.add(entry)
+    if '--copy-button' in sys.argv:
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, homogeneous=True)
+        button = Gtk.Button(label='Copy test link')
+        def copy_link(_button):
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text('https://example.org/复制', -1)
+        button.connect('clicked', copy_link)
+        panel.add(entry)
+        panel.add(button)
+        win.add(panel)
+    else:
+        win.add(entry)
     win.show_all()
     if '--window-tree' in sys.argv:
         from window_tree_fixture import install

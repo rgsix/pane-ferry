@@ -1508,6 +1508,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
             break;
         }
         let mut text_pending = false;
+        let mut click_copy_delay = None;
         let mut capture_fd = None;
         let mut capture_completion_fd = None;
         let mut capture_prepare_delay = None;
@@ -1556,6 +1557,15 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                         Ok(None) => {}
                     }
                     text_pending = b.text_pending();
+                    if let Some(click) = b.pump_click_copy() {
+                        send(
+                            &mut out,
+                            json!({"type":"clipboard.click.result","window_id":click.window_id,
+                            "request_id":click.request_id,"text":click.text}),
+                            &sid,
+                        )?;
+                    }
+                    click_copy_delay = b.click_copy_delay();
                     // Drain readiness without copying pixels. Requests already
                     // queued (or waking poll) must run before preparing pixels.
                     b.pump_capture_events(false)?;
@@ -1628,6 +1638,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                 Duration::ZERO
             } else {
                 scan_delay
+                    .min(click_copy_delay.unwrap_or(Duration::MAX))
                     .min(frame_delay)
                     .min(capture_prepare_delay.unwrap_or(Duration::MAX))
             };
@@ -1949,7 +1960,8 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                             let s = session.lock().unwrap();
                             send(
                                 &mut out,
-                                json!({"type":"session.started","backend":"native","display":s.display,"scale_factor":s.scale_factor}),
+                                json!({"type":"session.started","backend":"native","display":s.display,"scale_factor":s.scale_factor,
+                                    "clipboard_click":s.backend.as_ref().is_some_and(|b| b.supports_click_copy())}),
                                 &s.id,
                             )?;
                         }
@@ -2009,6 +2021,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                             send(
                                 &mut out,
                                 json!({"type":"session.snapshot","windows":values,
+                                    "clipboard_click":s.backend.as_ref().is_some_and(|b| b.supports_click_copy()),
                                     "mode":if s.desktop_monitor.is_some() {"desktop"} else if s.scene.is_some() {"scene"} else {"app"}}),
                                 &s.id,
                             )?;
@@ -2053,7 +2066,8 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                                 y,
                                 button,
                                 pressed,
-                            } => b.pointer(window_id, x, y, button, pressed)?,
+                                copy_request_id,
+                            } => b.pointer(window_id, x, y, button, pressed, copy_request_id)?,
                             Request::Key {
                                 window_id,
                                 keysym,
@@ -2434,6 +2448,7 @@ mod tests {
             y: 10,
             button: 1,
             pressed: true,
+            copy_request_id: None,
         }));
         assert!(!triggers_fast_scan(&Request::Pointer {
             window_id: 1,
@@ -2441,6 +2456,7 @@ mod tests {
             y: 10,
             button: 0,
             pressed: false,
+            copy_request_id: None,
         }));
     }
     #[test]

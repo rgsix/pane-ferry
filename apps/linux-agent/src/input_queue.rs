@@ -103,6 +103,7 @@ pub fn coalesce(
                     y,
                     button: 0,
                     pressed: false,
+                    ..
                 },
                 Request::Pointer {
                     window_id: next_window,
@@ -110,6 +111,7 @@ pub fn coalesce(
                     y: next_y,
                     button: 0,
                     pressed: false,
+                    ..
                 },
             ) if *window_id == next_window => {
                 *x = next_x;
@@ -256,6 +258,7 @@ mod tests {
             y: 10,
             button: 0,
             pressed: false,
+            copy_request_id: None,
         }
     }
     #[test]
@@ -277,6 +280,7 @@ mod tests {
                 y: 10,
                 button: 1,
                 pressed: true,
+                copy_request_id: None,
             },
             Request::Pointer {
                 window_id: 1,
@@ -284,6 +288,7 @@ mod tests {
                 y: 10,
                 button: 1,
                 pressed: false,
+                copy_request_id: Some("click-1".into()),
             },
             Request::Pointer {
                 window_id: 1,
@@ -291,6 +296,7 @@ mod tests {
                 y: 10,
                 button: 4,
                 pressed: true,
+                copy_request_id: None,
             },
             Request::Pointer {
                 window_id: 1,
@@ -298,6 +304,7 @@ mod tests {
                 y: 10,
                 button: 4,
                 pressed: false,
+                copy_request_id: None,
             },
             Request::Text {
                 window_id: 1,

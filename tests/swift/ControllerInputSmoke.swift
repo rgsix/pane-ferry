@@ -76,6 +76,14 @@ struct ControllerInputSmoke {
         let center = NSEvent.mouseEvent(with: .leftMouseDown, location: CGPoint(x: 320, y: 240), modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 2, clickCount: 1, pressure: 1)!
         surface.mouseDown(with: center)
         precondition(messages.last?["x"] as? Int == 960 && messages.last?["y"] as? Int == 360, "pointer maps through the fitted image rectangle")
+        let up = NSEvent.mouseEvent(with: .leftMouseUp, location: center.locationInWindow, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 3, clickCount: 1, pressure: 0)!
+        surface.mouseUp(with: up)
+        precondition(messages.last?["controller_click"] as? Bool == true, "a matched click is eligible for button copy")
+        surface.mouseDown(with: center)
+        let drag = NSEvent.mouseEvent(with: .leftMouseDragged, location: CGPoint(x: 380, y: 240), modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 4, clickCount: 1, pressure: 1)!
+        surface.mouseDragged(with: drag)
+        surface.mouseUp(with: up)
+        precondition(messages.last?["controller_click"] == nil, "returning to the down point does not turn a drag into a click")
 
         var resizeMessages: [[String: Any]] = []
         var disconnects = 0
@@ -301,6 +309,7 @@ struct ControllerInputSmoke {
         precondition(sent.last?["pressed"] as? Bool == true)
         surface.remoteWidth = 100; surface.remoteHeight = 80
         surface.releaseInput()
+        precondition(sent.last?["controller_click"] == nil, "cleanup does not grant clipboard access")
         precondition(sent.last?["pressed"] as? Bool == false)
         precondition(sent.last?["x"] as? Int == 99 && sent.last?["y"] as? Int == 79,
                      "focus loss after shrink must release the held button inside current remote bounds")

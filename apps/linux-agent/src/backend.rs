@@ -6,6 +6,14 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 mod logical_x11;
 pub use logical_x11::LogicalX11;
 
+pub struct ClickResult {
+    pub window_id: u32,
+    pub request_id: String,
+    // None means the observation completed without a new offer. A failed
+    // observation must never authorize the controller to paste old contents.
+    pub text: Option<String>,
+}
+
 pub trait WindowBackend: Send {
     fn set_video_color(&mut self, _color: paneferry_protocol::ColorMode) -> Result<()> {
         Ok(())
@@ -78,7 +86,24 @@ pub trait WindowBackend: Send {
     fn configure(&self, id: u32, width: u32, height: u32) -> Result<()>;
     fn focus(&self, id: u32) -> Result<()>;
     fn close(&self, id: u32) -> Result<()>;
-    fn pointer(&self, id: u32, x: i32, y: i32, button: u8, pressed: bool) -> Result<()>;
+    fn pointer(
+        &self,
+        id: u32,
+        x: i32,
+        y: i32,
+        button: u8,
+        pressed: bool,
+        copy_request_id: Option<String>,
+    ) -> Result<()>;
+    fn supports_click_copy(&self) -> bool {
+        false
+    }
+    fn click_copy_delay(&self) -> Option<Duration> {
+        None
+    }
+    fn pump_click_copy(&mut self) -> Option<ClickResult> {
+        None
+    }
     fn key(&self, id: u32, keysym: u32, pressed: bool) -> Result<()>;
     fn release_all(&self);
     fn copy_text(&mut self, window: u32, id: String) -> Result<()>;
@@ -176,7 +201,15 @@ impl WindowBackend for X11 {
     fn close(&self, id: u32) -> Result<()> {
         X11::close(self, id)
     }
-    fn pointer(&self, id: u32, x: i32, y: i32, button: u8, pressed: bool) -> Result<()> {
+    fn pointer(
+        &self,
+        id: u32,
+        x: i32,
+        y: i32,
+        button: u8,
+        pressed: bool,
+        _: Option<String>,
+    ) -> Result<()> {
         X11::pointer(self, id, x, y, button, pressed)
     }
     fn key(&self, id: u32, keysym: u32, pressed: bool) -> Result<()> {

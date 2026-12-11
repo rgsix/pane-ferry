@@ -204,7 +204,15 @@ impl WindowBackend for LogicalX11 {
     fn close(&self, id: u32) -> Result<()> {
         self.source.close(id)
     }
-    fn pointer(&self, id: u32, x: i32, y: i32, button: u8, pressed: bool) -> Result<()> {
+    fn pointer(
+        &self,
+        id: u32,
+        x: i32,
+        y: i32,
+        button: u8,
+        pressed: bool,
+        _: Option<String>,
+    ) -> Result<()> {
         let logical = self.windows.get(&id).context("unknown window")?;
         if x < 0 || y < 0 || x >= logical.width as i32 || y >= logical.height as i32 {
             if button > 0 && !pressed {

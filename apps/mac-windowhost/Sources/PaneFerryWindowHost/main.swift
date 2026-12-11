@@ -381,6 +381,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var desktopInputNotice: String?
     private func writeWire(_ message: [String: Any]) { if let sink = wireSink { sink(message) } else { transport.send(message) } }
     var clipboardCopyGate = ClipboardCopyGate()
+    private var clickCopyEnabled = false
+    private var clickGate = ClipboardClickGate()
+    private var clickPasteTimer: Timer?
+    private var clickPasteCount = 0
+    private var clickPasteQueue: [[String: Any]] = []
     var clipboardBusy = false
     var clipboardReading = false
     var clipboardDeferred: [[String: Any]] = []
@@ -645,6 +650,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
     static func reconnectDelay(_ attempt: Int) -> TimeInterval { [1, 2, 4, 8, 15][min(max(0, attempt), 4)] }
     func pauseConnection() {
+        clickCopyEnabled = false
+        resetClickCopy()
         videoActivityTimer?.invalidate(); videoActivityTimer = nil
         connected = false; ready = false; transport.disconnect()
         handshakeTimer?.invalidate(); handshakeTimer = nil
@@ -708,6 +715,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private func clipboardFailed() {
         cancelClipboard(); NSSound.beep(); statusItem?.button?.title = "PaneFerry · 剪贴板操作失败"
     }
+    private func resetClickCopy() {
+        clickPasteTimer?.invalidate(); clickPasteTimer = nil
+        clickPasteQueue.removeAll()
+        clickGate = ClipboardClickGate()
+    }
+    private func finishClickPaste(confirmed: Bool) {
+        guard clickPasteTimer != nil else { return }
+        let queued = clickPasteQueue
+        resetClickCopy()
+        // A local copy made *after* the paste gesture is not permission to
+        // send the new contents. Still release queued keys and buttons.
+        let current = confirmed && controllerClipboard.changeCount == clickPasteCount
+        if !confirmed { NSSound.beep() }
+        for message in queued {
+            if message["type"] as? String == "controller.paste" && !current { continue }
+            if let id = message["window_id"] as? UInt32, windows[id] == nil { continue }
+            send(message)
+        }
+    }
     private func pasteController(_ window: UInt32) {
         do {
             guard capabilities.contains("clipboard.paste") else { throw ClipboardFailure.unsupported }
@@ -735,6 +761,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard connected else { return }
         let type = message["type"] as? String ?? ""
         if recovering && !["video.enable", "session.resume", "app.launch"].contains(type) { return }
+        if type == "session.detach" { resetClickCopy() }
+        if clickPasteTimer != nil && (type.hasPrefix("input.") || type.hasPrefix("clipboard.") ||
+                                    type == "controller.paste" || type == "window.focus" || type.hasPrefix("window.close")) {
+            if type == "input.pointer", message["button"] as? Int == 0,
+               clickPasteQueue.last?["button"] as? Int == 0,
+               clickPasteQueue.last?["window_id"] as? UInt32 == message["window_id"] as? UInt32 {
+                clickPasteQueue.removeLast()
+            }
+            clickPasteQueue.append(message)
+            if clickPasteQueue.count >= 64 { finishClickPaste(confirmed: false) }
+            return
+        }
         if type == "input.pointer", message["pressed"] as? Bool == true, (message["button"] as? Int ?? 0) > 0,
            let window = message["window_id"] as? UInt32 {
             windows[window]?.inputNotice = desktopInputNotice
@@ -749,8 +787,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 cancelClipboard()
             }
         }
-        if type == "controller.paste", let window = message["window_id"] as? UInt32 { pasteController(window); return }
+        if type == "controller.paste", let window = message["window_id"] as? UInt32 {
+            let count = controllerClipboard.changeCount
+            let delay = clickGate.pasteDelay(count: count)
+            if delay > 0 {
+                // A fast Command-V must not overwrite a link that is still
+                // on its way back. Regular clicks never block host input.
+                clickPasteCount = count
+                clickPasteQueue = [message]
+                clickPasteTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+                    self?.finishClickPaste(confirmed: false)
+                }
+                return
+            }
+            resetClickCopy()
+            pasteController(window)
+            return
+        }
         var wire = message
+        let clicked = wire.removeValue(forKey: "controller_click") as? Bool == true
+        if type == "input.pointer", clickCopyEnabled, message["button"] as? Int == 1,
+           let window = message["window_id"] as? UInt32, windows[window] != nil,
+           let pressed = message["pressed"] as? Bool {
+            let count = controllerClipboard.changeCount
+            if pressed {
+                clickGate.press(window: window, count: count)
+            } else if let id = clickGate.release(window: window, clicked: clicked, count: count) {
+                wire["copy_request_id"] = id
+            }
+        }
+        if type.hasPrefix("clipboard.") { resetClickCopy() }
         if ["input.text.commit", "clipboard.paste", "clipboard.copy", "clipboard.cut"].contains(type) {
             guard capabilities.contains(type) else { NSSound.beep(); return }
             if ["clipboard.copy", "clipboard.cut"].contains(type), let id = message["request_id"] as? String,
@@ -898,6 +964,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 lastVideoSequence.removeValue(forKey: UInt32(number))
             }
         }
+        if type == "session.started" || type == "session.snapshot" {
+            resetClickCopy()
+            clickCopyEnabled = object["clipboard_click"] as? Bool == true
+        }
         if type == "input.authorization" {
             let state = object["state"] as? String ?? "unavailable"
             switch state {
@@ -909,6 +979,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             }
             for host in windows.values { host.inputNotice = desktopInputNotice }
             statusItem?.button?.title = desktopInputNotice == nil ? "PaneFerry · 已连接" : "PaneFerry · 等待 Ubuntu 授权"
+            return
+        }
+        if type == "clipboard.click.result" {
+            guard clickCopyEnabled, let id = object["request_id"] as? String,
+                  let number = unsignedInteger(object["window_id"]), number <= UInt32.max,
+                  windows[UInt32(number)] != nil, object["text"] is String || object["text"] is NSNull else { return }
+            if clickGate.resolve(id: id, window: UInt32(number), text: object["text"] as? String,
+                                 count: controllerClipboard.changeCount, write: { [controllerClipboard] value in
+                controllerClipboard.clearContents()
+                controllerClipboard.setString(value, forType: .string)
+                return controllerClipboard.changeCount
+            }) {
+                clickPasteCount = controllerClipboard.changeCount
+                if clickGate.pasteDelay(count: clickPasteCount) == 0 { finishClickPaste(confirmed: true) }
+            }
             return
         }
         if type == "clipboard.data" {
@@ -974,6 +1059,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case "window.created": updateWindow(object, create: true); attachParents()
         case "window.metadata": updateWindow(object, create: false); attachParents()
         case "window.destroyed":
+            clickGate.close(window: id)
+            if clickPasteQueue.first?["window_id"] as? UInt32 == id { resetClickCopy() }
             if clipboardWindow == id { cancelClipboard() }
             windows.removeValue(forKey: id)?.closeLocally(); parents.removeValue(forKey: id)
             attachParents()

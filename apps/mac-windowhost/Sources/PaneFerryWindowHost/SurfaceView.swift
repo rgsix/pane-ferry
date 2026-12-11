@@ -36,6 +36,7 @@ final class SurfaceView: NSView, NSTextInputClient {
     private var keys: [UInt16: UInt32] = [:]
     private var heldModifiers: Set<UInt32> = []
     private var heldButtons: Set<Int> = []
+    private var primaryDown: (x: Int, y: Int)?
     private var lastPointer = (x: 0, y: 0)
     private var preciseScrollRemainder = CGPoint.zero
     private var tracking: NSTrackingArea?
@@ -153,8 +154,17 @@ final class SurfaceView: NSView, NSTextInputClient {
         let x = max(0, min(remoteWidth - 1, Int((point.x - rect.minX) / max(rect.width, 1) * CGFloat(remoteWidth))))
         let y = max(0, min(remoteHeight - 1, Int((point.y - rect.minY) / max(rect.height, 1) * CGFloat(remoteHeight))))
         lastPointer = (x, y)
+        if button == 1 && pressed { primaryDown = (x, y) }
+        if let start = primaryDown, abs(x - start.x) > 6 || abs(y - start.y) > 6 { primaryDown = nil }
+        var message: [String: Any] = ["type": "input.pointer", "window_id": remoteID, "x": x, "y": y, "button": button, "pressed": pressed]
+        if button == 1 && !pressed {
+            // Internal marker only. Synthetic releases (focus loss, resize,
+            // detach) must not request clipboard data.
+            if primaryDown != nil && heldButtons.contains(1) && rect.contains(point) { message["controller_click"] = true }
+            primaryDown = nil
+        }
         if button > 0 { if pressed { heldButtons.insert(button) } else { heldButtons.remove(button) } }
-        transmit?(["type": "input.pointer", "window_id": remoteID, "x": x, "y": y, "button": button, "pressed": pressed])
+        transmit?(message)
     }
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)

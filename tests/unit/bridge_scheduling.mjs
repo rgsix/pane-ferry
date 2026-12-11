@@ -7,7 +7,7 @@ const source = readFileSync(new URL('../../apps/linux-agent/gnome-extension/exte
     .replace(/^import .*;\n/gm, '').replace('export default class', 'class');
 const types = {NORMAL: 0, POPUP_MENU: 1, DESKTOP: 2, DOCK: 3};
 let now = 1;
-function fixture(native = false, VirtualOutput) {
+function fixture(native = false, VirtualOutput, ClickCopy) {
     const root = {get_client_type: () => native ? 1 : 2, get_pid: () => 123,
         get_id: () => 7, get_stable_sequence: () => 7, get_window_type: () => types.NORMAL,
         connect: () => 1, disconnect: () => {},
@@ -22,7 +22,7 @@ function fixture(native = false, VirtualOutput) {
         activations.push(w); display.focus_window = w;
     }};
     const activations = [], windows = [root];
-    const stage = {get_actor_at_pos: () => ({meta_window: root})};
+    const stage = {get_actor_at_pos: () => ({meta_window: root}), get_key_focus: () => null};
     const display = {focus_window: null, sort_windows_by_stacking: value => value};
     const ShellBridge = vm.runInNewContext(source + '\nPaneFerry;', {
         Extension: class {}, Gio: {}, GLib: {get_monotonic_time: () => ++now, uuid_string_random: () => `token-${++now}`,
@@ -30,7 +30,7 @@ function fixture(native = false, VirtualOutput) {
         Meta: {WindowClientType: {WAYLAND: 1, X11: 2}, WindowType: types},
         Clutter: {PickMode: {REACTIVE: 1}}, TextEncoder,
         Main: main, global: {get_window_actors: () => windows.map(meta_window => ({meta_window})), display, stage},
-        windowKind, preservesPopupFocus, VirtualOutput, applicationOutputSize: [4352, 2432], console,
+        windowKind, preservesPopupFocus, VirtualOutput, ClickCopy, applicationOutputSize: [4352, 2432], console,
     });
     const bridge = new ShellBridge();
     bridge.localPointer = {localActive: () => false};
@@ -248,6 +248,42 @@ console.log('PASS: pointer priority and scoped geometry share a synchronous call
     assert.equal(f.activations.length, 0);
 }
 console.log('PASS: ordinary Wayland stays on its monitor; covered coordinates and an active local pointer block injection');
+
+{
+    let active = false, armed = 0, cancelled = 0;
+    class Click {
+        constructor(id, window, valid) {
+            armed++; this.id = id; this.window = window; this.valid = valid;
+        }
+        take(id, window) { return this.id === id && this.window === window && this.valid() ? {text: 'link'} : {}; }
+        destroy() { cancelled++; }
+    }
+    const f = fixture(true, null, Click);
+    f.lease.onDesktop = true;
+    f.lease.output = null;
+    f.display.focus_window = f.root;
+    f.bridge.localPointer = {localActive: () => active};
+    const point = {x: 8, y: 30, width: 800, height: 600, button: 1, focus: false, copy_request_id: 'click'};
+    const take = (extra = {}, who) => f.call('take_click_copy', {copy_request_id: 'click', ...extra}, who).replies[0];
+    assert.deepEqual(take(), {result: {}});
+    assert.equal(f.call('pointer_target', point).replies[0].result.click_armed, true);
+    assert.deepEqual(take({}, ':foreign'), {error: 'window_unavailable'});
+    assert.deepEqual(take({window_id: 9}), {result: {}});
+    assert.deepEqual(take({copy_request_id: 'wrong'}), {result: {}});
+    assert.deepEqual(take(), {result: {text: 'link'}});
+    f.stage.get_key_focus = () => ({});
+    assert.deepEqual(take(), {result: {}});
+    f.stage.get_key_focus = () => null;
+    active = true;
+    assert.deepEqual(take(), {result: {}});
+    active = false;
+    f.stage.get_actor_at_pos = () => ({meta_window: {}});
+    assert.deepEqual(f.call('pointer_target', point).replies, [{result: {blocked: true}}]);
+    assert.equal(armed, 1);
+    f.bridge.release('token');
+    assert.equal(cancelled, 1);
+}
+console.log('PASS: click-copy result requires the matching active native lease, focused window and idle local seat');
 
 {
     const f = fixture(true);

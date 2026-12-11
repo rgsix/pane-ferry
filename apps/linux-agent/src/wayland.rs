@@ -313,6 +313,8 @@ pub fn x11_scene_target(
         })
         .context("application_scene_unavailable")
 }
+#[path = "wayland_click.rs"]
+mod click;
 #[path = "wayland_keyboard.rs"]
 mod keyboard;
 #[path = "wayland_rpc.rs"]
@@ -338,6 +340,7 @@ pub struct Backend {
     pending_pull: bool,
     waiting_for_output: bool,
     copied: Option<(u32, String, Instant)>,
+    clicks: RefCell<click::Clicks>,
     scene: Option<paneferry_protocol::SceneSize>,
     scene_node: Option<u32>,
     scene_members: std::collections::HashSet<u32>,
@@ -429,6 +432,7 @@ impl Backend {
             pending_pull: false,
             waiting_for_output: false,
             copied: None,
+            clicks: Default::default(),
             scene,
             scene_node: None,
             scene_members: Default::default(),
@@ -1043,7 +1047,32 @@ impl WindowBackend for Backend {
         self.call("close", id)?;
         Ok(())
     }
-    fn pointer(&self, id: u32, x: i32, y: i32, button: u8, pressed: bool) -> Result<()> {
+    fn supports_click_copy(&self) -> bool {
+        self.target.info.native && self.target.info.bridge_version >= 16
+    }
+    fn click_copy_delay(&self) -> Option<Duration> {
+        self.clicks.borrow().delay()
+    }
+    fn pump_click_copy(&mut self) -> Option<crate::backend::ClickResult> {
+        self.clicks.get_mut().take(Instant::now(), |window, id| {
+            self.rpc
+                .get_mut()
+                .call(json!({"op":"take_click_copy","window_id":window,"copy_request_id":id}))
+        })
+    }
+    fn pointer(
+        &self,
+        id: u32,
+        x: i32,
+        y: i32,
+        button: u8,
+        pressed: bool,
+        copy_request_id: Option<String>,
+    ) -> Result<()> {
+        let copy_id = self
+            .clicks
+            .borrow_mut()
+            .before(id, x, y, button, pressed, copy_request_id);
         let info = self.known(id)?;
         let window = &self.windows[&id];
         if x < 0 || y < 0 || x >= window.width as i32 || y >= window.height as i32 {
@@ -1063,7 +1092,8 @@ impl WindowBackend for Backend {
             self.rpc
                 .borrow_mut()
                 .call(json!({"op":"pointer_target", "window_id":id,
-                "x":x,"y":y,"width":window.width,"height":window.height,"button":button,"focus":focus}))
+                "x":x,"y":y,"width":window.width,"height":window.height,"button":button,"focus":focus,
+                "copy_request_id":copy_id}))
         } else {
             if focus {
                 self.focus(id)?;
@@ -1099,10 +1129,20 @@ impl WindowBackend for Backend {
             }
             return Ok(());
         }
+        let armed = position["click_armed"] == true;
+        let deliver = |px, py| {
+            self.input.pointer(px, py, button, pressed)?;
+            if button == 1 && pressed && self.supports_click_copy() {
+                self.clicks.borrow_mut().pressed(id, x, y);
+            } else if let Some(request) = copy_id.filter(|_| armed) {
+                self.clicks.borrow_mut().armed(id, request);
+            }
+            Ok(())
+        };
         if let Some(point) = position.get("point").or(scene.then_some(&position)) {
             let x = i32::try_from(point["x"].as_i64().context("wayland_bridge_failed")?)?;
             let y = i32::try_from(point["y"].as_i64().context("wayland_bridge_failed")?)?;
-            return self.input.pointer(x, y, button, pressed);
+            return deliver(x, y);
         }
         // Use geometry from the compositor immediately before injecting input.
         let actual: Info = if guarded {
@@ -1125,11 +1165,9 @@ impl WindowBackend for Backend {
             }
             bail!("unknown window")
         }
-        self.input.pointer(
+        deliver(
             actual.x + (f64::from(x) * f64::from(actual.width) / f64::from(window.width)) as i32,
             actual.y + (f64::from(y) * f64::from(actual.height) / f64::from(window.height)) as i32,
-            button,
-            pressed,
         )
     }
     fn key(&self, id: u32, keysym: u32, pressed: bool) -> Result<()> {
@@ -1141,6 +1179,7 @@ impl WindowBackend for Backend {
         self.input.key(self.keymap.keycode(keysym)?, pressed)
     }
     fn release_all(&self) {
+        self.clicks.replace(Default::default());
         self.input.release_all();
     }
     fn text_pending(&self) -> bool {
@@ -1148,6 +1187,7 @@ impl WindowBackend for Backend {
     }
     fn cancel_text(&mut self) {
         self.copied = None;
+        *self.clicks.get_mut() = Default::default();
     }
     fn pump_text(&mut self) -> Result<()> {
         Ok(())
@@ -1190,6 +1230,7 @@ impl WindowBackend for Backend {
         Ok(())
     }
     fn paste_text(&mut self, window: u32, text: String) -> Result<()> {
+        *self.clicks.get_mut() = Default::default();
         paneferry_protocol::validate_text(&text)?;
         self.known(window)?;
         self.ready()?;
@@ -1206,6 +1247,7 @@ impl WindowBackend for Backend {
         self.copy_bundle(window, id, true)
     }
     fn copy_bundle(&mut self, window: u32, id: String, cut: bool) -> Result<()> {
+        *self.clicks.get_mut() = Default::default();
         self.known(window)?;
         // A native cut needs an owner-verified, bounded copy before deletion.
         // GNOME's text bridge cannot yet provide that guarantee. Reject before

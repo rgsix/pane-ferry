@@ -140,6 +140,8 @@ pub enum Request {
         y: i32,
         button: u8,
         pressed: bool,
+        #[serde(default)]
+        copy_request_id: Option<String>,
     },
     #[serde(rename = "input.key")]
     Key {
@@ -227,6 +229,18 @@ pub fn parse_request(data: &[u8]) -> Result<Request> {
     }
     if let Request::Text { text, .. } | Request::Paste { text, .. } = &request {
         validate_text(text)?;
+    }
+    if let Request::Pointer {
+        window_id,
+        button,
+        pressed,
+        copy_request_id: Some(id),
+        ..
+    } = &request
+    {
+        if *window_id == 0 || *button != 1 || *pressed || !identifier(id) {
+            bail!("invalid click copy request")
+        }
     }
     if let Request::Copy { request_id, .. }
     | Request::Cut { request_id, .. }
@@ -323,6 +337,33 @@ pub fn read_line_limit<R: BufRead>(reader: &mut R, max: usize) -> Result<Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_primary_release_can_request_a_click_copy() {
+        let mut msg = serde_json::json!({"type":"input.pointer","version":1,"window_id":4,"button":1,
+            "x":3,"y":4,"pressed":false});
+        let parse = |msg: &serde_json::Value| parse_request(msg.to_string().as_bytes());
+        assert!(parse(&msg).is_ok());
+        msg["copy_request_id"] = "click-1".into();
+        assert!(matches!(
+            parse(&msg).unwrap(),
+            Request::Pointer {
+                copy_request_id: Some(_),
+                ..
+            }
+        ));
+        for (key, value) in [
+            ("pressed", true.into()),
+            ("button", 0.into()),
+            ("button", 3.into()),
+            ("window_id", 0.into()),
+            ("copy_request_id", "!".into()),
+        ] {
+            let mut invalid = msg.clone();
+            invalid[key] = value;
+            assert!(parse(&invalid).is_err());
+        }
+    }
     #[test]
     fn video_activity_is_explicit_and_rejects_unknown_states_or_fields() {
         for state in ["foreground", "background", "suspended"] {

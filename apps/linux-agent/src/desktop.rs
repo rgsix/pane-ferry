@@ -381,7 +381,15 @@ impl WindowBackend for Backend {
     fn close(&self, _id: u32) -> Result<()> {
         bail!("desktop_close_unavailable")
     }
-    fn pointer(&self, id: u32, x: i32, y: i32, button: u8, pressed: bool) -> Result<()> {
+    fn pointer(
+        &self,
+        id: u32,
+        x: i32,
+        y: i32,
+        button: u8,
+        pressed: bool,
+        _: Option<String>,
+    ) -> Result<()> {
         self.known(id)?;
         let window = &self.windows[&WINDOW_ID];
         let point = pointer_on_monitor(&self.monitor, window, x, y);
