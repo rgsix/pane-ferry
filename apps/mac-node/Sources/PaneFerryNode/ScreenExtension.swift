@@ -85,6 +85,12 @@ import ScreenCaptureKit
         guard window == 1, let offer = current, offer.client === client else { throw NodeError.window_unavailable }
         offer.capture?.requestKeyframe()
     }
+    func feedback(_ client: Client, frame: UInt64) throws {
+        guard let offer = current, offer.client === client else { throw NodeError.session_expired }
+        // The display encoder paces its newest raw frame. Reconfiguring
+        // ScreenCaptureKit at every rate change would interrupt capture.
+        client.rate.acknowledge(frame)
+    }
     func attach(peer: UUID, id: String, client: Client) async throws {
         guard let offer = current, offer.id == id, offer.peer == peer else { throw NodeError.session_expired }
         guard offer.client == nil else { throw NodeError.session_controlled }

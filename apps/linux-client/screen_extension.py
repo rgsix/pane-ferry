@@ -24,6 +24,7 @@ class ScreenReceiver:
         self.lock = threading.Lock()
         self.wire = None
         self.pending = self.pixels = None
+        self.presentation = None
         self.paint_queued = False
         self.received_picture = False
         self.generation = 0
@@ -113,13 +114,17 @@ class ScreenReceiver:
             ctx.scale(scale, scale)
             Gdk.cairo_set_source_pixbuf(ctx, self.pixels, 0, 0)
             ctx.paint()
+            if self.presentation is not None:
+                feedback, frame_id = self.presentation
+                self.presentation = None
+                feedback.painted(frame_id)
         return False
 
-    def image(self, pixels, generation):
+    def image(self, pixels, generation, feedback=None, frame_id=None):
         with self.lock:
             if self.stopped.is_set() or self.generation != generation:
                 return
-            self.pending = pixels
+            self.pending = (pixels, feedback, frame_id)
             self.received_picture = True
             if self.paint_queued:
                 return
@@ -128,9 +133,11 @@ class ScreenReceiver:
 
     def paint(self):
         with self.lock:
-            self.pixels, self.pending = self.pending, None
+            pending, self.pending = self.pending, None
             self.paint_queued = False
-        if self.pixels and not self.stopped.is_set():
+        if pending is not None and not self.stopped.is_set():
+            self.pixels, feedback, frame_id = pending
+            self.presentation = (feedback, frame_id) if feedback and frame_id is not None else None
             self.reconnect_notice.hide()
             if not self.window.get_visible():
                 self.window.show_all()
@@ -148,7 +155,8 @@ class ScreenReceiver:
                     break
                 generation = self.generation
                 receive_display(wire, self.offer, self.stopped,
-                                lambda: Video(lambda pixels, _frame, epoch=generation: self.image(pixels, epoch)))
+                                lambda feedback: Video(lambda pixels, frame, epoch=generation:
+                                                       self.image(pixels, epoch, feedback, frame)))
                 break
             except (OSError, EOFError, ValueError, GLib.Error, KeyError, TypeError) as error:
                 if self.stopped.is_set():

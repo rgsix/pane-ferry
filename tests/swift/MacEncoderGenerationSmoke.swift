@@ -26,5 +26,24 @@ import Darwin
         precondition((third["stream_id"] as! NSNumber) == (second["stream_id"] as! NSNumber))
         capture.stop(); writer.finish(); reader.finish()
         print("PASS actual VideoToolbox IDR generation across odd/even equal padded dimensions")
+
+        precondition(socketpair(AF_UNIX,SOCK_STREAM,0,&sockets)==0)
+        let source=Wire(sockets[0]), sink=Wire(sockets[1])
+        let displayRate=VideoRateController()
+        displayRate.configure(cap: 5, feedback: true)
+        let display=WindowCapture(wire:source,session:"display",windowID:1,width:640,height:480,
+                                  revision:1,token:UUID(),rate:displayRate,displayID:1) { fatalError("display failure") }
+        var timeout = timeval(tv_sec: 4, tv_usec: 0)
+        setsockopt(sockets[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
+        display.enqueue(image!, revision:1)
+        let initial = try sink.read()!
+        precondition(initial["frame_id"] as? Int == 1)
+        // A burst ending just after a refresh must produce one final update
+        // without requiring another capture callback to kick the queue.
+        for _ in 0..<12 { display.enqueue(image!, revision:1) }
+        let last = try sink.read()!
+        precondition(last["frame_id"] as? Int == 2)
+        display.stop(); source.finish(); sink.finish()
+        print("PASS: coalesced display burst presents the final update after motion stops")
     }
 }

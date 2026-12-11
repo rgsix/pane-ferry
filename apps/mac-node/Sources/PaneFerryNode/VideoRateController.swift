@@ -39,10 +39,24 @@ final class VideoRateController {
             return 1.0 / Double(target)
         }
     }
+    /// Pause before encoding, never after generating a dependent H.264 frame.
+    /// Slow down immediately when several submitted frames are still unpainted,
+    /// even if the receiver is too busy to deliver its first acknowledgement.
+    func displayDelay(since last: TimeInterval, now: TimeInterval) -> TimeInterval {
+        lock.withLock {
+            checkStall(now)
+            let fps = feedback && pending.count >= 5 ? min(target, 15) : target
+            // Allow a little scheduling jitter around the display refresh.
+            return last == 0 ? 0 : max(0, 0.95 / Double(fps) - (now - last))
+        }
+    }
     func sent(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> UInt64? {
         lock.withLock {
             guard feedback else { return nil }
             checkStall(now)
+            // A static desktop may not produce a frame for minutes. Start
+            // the feedback timeout with the first outstanding frame.
+            if pending.isEmpty { lastFeedback = now }
             let id = nextID
             nextID = nextID &+ 1
             if nextID == 0 { nextID = 1 }

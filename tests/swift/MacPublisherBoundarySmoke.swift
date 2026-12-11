@@ -115,6 +115,18 @@ import Darwin
         precondition(rate.desiredFPS(now:2.1)==33, "feedback stall must reduce capture rate")
         rate.configure(cap:60,feedback:false,now:3)
         precondition(rate.sent(now:3.1)==nil && rate.desiredFPS(now:3.1)==60)
+        rate.configure(cap:60,feedback:true,now:4)
+        let afterIdle = rate.sent(now:25)!
+        precondition(rate.desiredFPS(now:25.02)==60, "idle desktop must not trigger a stall")
+        precondition(!rate.acknowledge(afterIdle,now:25.03))
+        let outstanding = (0..<5).map { rate.sent(now:25.1+Double($0)/60)! }
+        precondition(rate.displayDelay(since:25.17,now:25.19) > 0.04)
+        precondition(!rate.acknowledge(outstanding.last!+1,now:25.19))
+        precondition(rate.displayDelay(since:25.17,now:25.19) > 0.04, "unknown frames cannot retire work")
+        _ = rate.acknowledge(outstanding.last!,now:25.20)
+        precondition(rate.displayDelay(since:25.17,now:25.20)==0, "painted frame clears older work")
+        precondition(!rate.acknowledge(outstanding.first!,now:25.21))
+        print("PASS: display pacing, feedback after idle and stale IDs")
         print("PASS: Mac publisher exclusion, identifiers, frame and image budgets")
     }
 }

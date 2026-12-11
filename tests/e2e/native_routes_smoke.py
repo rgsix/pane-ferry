@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix='rwn-routes-', dir='/tmp') as temporary:
         previous = signal.signal(signal.SIGALRM, timeout)
         try:
             signal.alarm(15)
-            receive_display(display_wire, offer, threading.Event(), FrameSink)
+            receive_display(display_wire, offer, threading.Event(), lambda _: FrameSink())
         finally:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, previous)

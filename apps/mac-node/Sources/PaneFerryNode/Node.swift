@@ -59,7 +59,9 @@ final class Client {
                     do {
                         guard let hello=try wire.read(),hello["type"] as? String == "hello",hello.count==2 else { throw NodeError.invalid_request }
                         var capabilities = ["native.h264","video.keyframe","video.qos","node.info","platform.macos","input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list","app.discovery","window.list"]
-                        if ScreenExtension.available { capabilities.append("display.extension.source.v1") }
+                        if ScreenExtension.available {
+                            capabilities += ["display.extension.source.v1", "display.extension.feedback.v1"]
+                        }
                         wire.send(["type":"hello","capabilities":capabilities,"video_max_fps":90])
                         while let request=try wire.read() {
                             let finished=DispatchSemaphore(value:0)
@@ -200,6 +202,11 @@ final class Client {
         guard let schema=schemas[type],Set(request.keys).subtracting(["type","version"]).isSubset(of:schema) else { throw NodeError.invalid_request }
         if client.extensionOnly {
             if type == "video.keyframe" { try screenExtension.keyframe(client, window: request["window_id"] as? UInt32); return }
+            if type == "video.feedback" {
+                guard let frame = validFrameID(request["frame_id"]) else { throw NodeError.invalid_request }
+                try screenExtension.feedback(client, frame: frame)
+                return
+            }
             guard type == "display.extension.release" else { throw NodeError.invalid_request }
         }
         if type.hasPrefix("display.extension.") {

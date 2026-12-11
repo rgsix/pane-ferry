@@ -1,11 +1,53 @@
 """Receive one paired extended display using the existing H.264 decoder."""
+import threading
+
 from video_color import carrier_size
+
+
+class DisplayFeedback:
+    """One writer per attachment. A blocked socket must never stall GTK."""
+    def __init__(self, wire):
+        self.wire = wire
+        self.condition = threading.Condition()
+        self.latest = None
+        self.closed = False
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def painted(self, frame_id):
+        with self.condition:
+            if not self.closed:
+                # Acknowledging a later picture also retires older frames.
+                self.latest = frame_id
+                self.condition.notify()
+
+    def close(self):
+        with self.condition:
+            self.closed = True
+            self.latest = None
+            self.condition.notify()
+
+    def run(self):
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.closed or self.latest is not None)
+                if self.closed:
+                    return
+                frame_id, self.latest = self.latest, None
+            try:
+                self.wire.send(type='video.feedback', frame_id=frame_id)
+            except (OSError, ValueError):
+                self.close()
+                return
 
 
 def receive_display(wire, offer, stopped, open_video):
     if 'display.extension.source.v1' not in wire.capabilities:
         raise ValueError('display_extension_unavailable')
-    wire.send(type='video.enable', codec='h264', max_fps=60)
+    # Earlier sources advertised video.qos for application windows only.
+    feedback_enabled = ('video.qos' in wire.capabilities and
+                        'display.extension.feedback.v1' in wire.capabilities)
+    wire.send(type='video.enable', codec='h264', max_fps=60,
+              **({'feedback': True} if feedback_enabled else {}))
     if wire.until('video.ready').get('codec') != 'h264':
         raise ValueError('invalid_extension_codec')
     if stopped.is_set():
@@ -22,8 +64,10 @@ def receive_display(wire, offer, stopped, open_video):
             or type(surface.get('geometry_revision')) is not int or surface['geometry_revision'] < 1):
         raise ValueError('invalid_extension')
     carrier_size(surface.get('width'), surface.get('height'))
-    video = open_video()
+    feedback = DisplayFeedback(wire) if feedback_enabled else None
+    video = None
     try:
+        video = open_video(feedback)
         while not stopped.is_set():
             event = wire.read()
             if event.get('session_id') != offer:
@@ -41,4 +85,7 @@ def receive_display(wire, offer, stopped, open_video):
                 raise ValueError('invalid_extension_frame')
             video.push(event)
     finally:
-        video.close()
+        if feedback is not None:
+            feedback.close()
+        if video is not None:
+            video.close()

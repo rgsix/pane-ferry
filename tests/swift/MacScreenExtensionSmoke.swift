@@ -17,6 +17,11 @@ private func expectError(_ expected: NodeError, _ perform: () throws -> Void) th
     precondition(source.status(for: peer)["offer"] as? String == id)
     try expectError(.session_controlled) { try source.offer(to: other, authorize: {}) }
     try expectError(.session_expired) { try source.stop(peer: other, id: id) }
+    var sockets = [Int32](repeating: -1, count: 2)
+    precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+    defer { close(sockets[1]) }
+    let unrelated = Client(Wire(sockets[0]), local: false)
+    try expectError(.session_expired) { try source.feedback(unrelated, frame: 1) }
     try source.stop(peer: peer, id: id)
     try source.offer(to: peer, authorize: {})
     try expectError(.session_expired) { try source.stop(peer: peer, id: id) }
@@ -63,6 +68,7 @@ private func expectError(_ expected: NodeError, _ perform: () throws -> Void) th
     precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
     let client = Client(Wire(sockets[0]), local: false), reader = sockets[1]
     client.video = true
+    client.rate.configure(cap: 60, feedback: true)
     defer { close(reader) }
     let source = ScreenExtension(), peer = UUID()
     try source.offer(to: peer)
@@ -85,7 +91,7 @@ private func expectError(_ expected: NodeError, _ perform: () throws -> Void) th
                 } else if object?["type"] as? String == "frame" {
                     return snapshot && object?["codec"] as? String == "h264" &&
                         object?["width"] as? Int == 1920 && object?["height"] as? Int == 1080 &&
-                        object?["key_frame"] as? Bool == true
+                        object?["key_frame"] as? Bool == true && object?["frame_id"] as? Int == 1
                 }
             }
         }
@@ -95,7 +101,9 @@ private func expectError(_ expected: NodeError, _ perform: () throws -> Void) th
     catch { shutdown(reader, SHUT_RDWR); _ = try? await frame.value; throw error }
     let received = try await frame.value
     precondition(received)
+    try source.feedback(client, frame: 1)
     source.disconnected(client)
+    try expectError(.session_expired) { try source.feedback(client, frame: 1) }
     precondition(source.status(for: peer)["state"] as? String == "reconnecting")
     try source.stop(peer: peer, id: id)
     precondition(source.status(for: peer)["state"] as? String == "idle")

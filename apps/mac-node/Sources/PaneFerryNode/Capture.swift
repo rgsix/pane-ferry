@@ -88,21 +88,39 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard type == .screen, sampleBuffer.isValid, let image=sampleBuffer.imageBuffer,
               let attachments=CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo:Any]],
               attachments.first?[.status] as? Int == SCFrameStatus.complete.rawValue else { return }
-        let capturedRevision=metadataLock.withLock { revision }
+        enqueue(image, revision: metadataLock.withLock { revision })
+    }
+    func enqueue(_ image: CVPixelBuffer, revision capturedRevision: UInt64) {
         rawLock.lock()
         guard !stopped && !reconfiguring else { rawLock.unlock(); return }
-        let now=ProcessInfo.processInfo.systemUptime
-        if lastCaptureAt > 0 && now-lastCaptureAt < rate.interval(now:now)*0.9 { rawLock.unlock(); return }
-        lastCaptureAt=now
+        if displayID == nil {
+            let now=ProcessInfo.processInfo.systemUptime
+            if lastCaptureAt > 0 && now-lastCaptureAt < rate.interval(now:now)*0.9 { rawLock.unlock(); return }
+            lastCaptureAt=now
+        }
         newest=(image,capturedRevision); latest=newest
         let schedule = !scheduled; scheduled=true; rawLock.unlock()
         if schedule { queue.async { [self] in drain() } }
     }
     private func drain() {
         while true {
-            rawLock.lock(); let image=newest; newest=nil
-            if image == nil || stopped { scheduled=false; rawLock.unlock(); return }; rawLock.unlock()
-            encode(image!.0, expectedRevision:image!.1)
+            rawLock.lock()
+            guard let image = newest, !stopped else { scheduled=false; rawLock.unlock(); return }
+            if displayID != nil {
+                let now = ProcessInfo.processInfo.systemUptime
+                let delay = rate.displayDelay(since: lastCaptureAt, now: now)
+                if delay > 0 {
+                    // Keep exactly one pending image, including the last update
+                    // before an idle period. Callbacks can replace it while we wait.
+                    rawLock.unlock()
+                    queue.asyncAfter(deadline: .now() + delay) { [self] in drain() }
+                    return
+                }
+                lastCaptureAt = now
+            }
+            newest = nil
+            rawLock.unlock()
+            encode(image.0, expectedRevision:image.1)
         }
     }
     func encode(_ image: CVPixelBuffer, expectedRevision: UInt64? = nil) {
