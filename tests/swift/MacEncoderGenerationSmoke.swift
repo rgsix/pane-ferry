@@ -4,7 +4,13 @@ import CoreMedia
 import Darwin
 @main struct MacEncoderGenerationSmoke {
     static func main() async throws {
+        precondition(WindowCapture.displayFPS(reported: 0, configured: 120) == 120)
+        precondition(WindowCapture.displayFPS(reported: nil, configured: 60) == 60)
+        precondition(WindowCapture.displayFPS(reported: 59.94, configured: 120) == 60)
+        precondition(WindowCapture.displayFPS(reported: 119.88, configured: 120) == 120)
         precondition(WindowCapture.captureInterval(fps:60, nativeFPS:60) == .zero)
+        precondition(WindowCapture.captureInterval(fps:60, nativeFPS:120) == .zero)
+        precondition(WindowCapture.captureInterval(fps:30, nativeFPS:120) == CMTime(value:1,timescale:30))
         precondition(WindowCapture.captureInterval(fps:60, nativeFPS:nil) == CMTime(value:1,timescale:60))
         precondition(WindowCapture.captureInterval(fps:30, nativeFPS:60) == CMTime(value:1,timescale:30))
         var sockets=[Int32](repeating:0,count:2)

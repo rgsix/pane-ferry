@@ -40,12 +40,17 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func start(_ window: SCWindow) async throws {
         try await start(filter: SCContentFilter(desktopIndependentWindow: window))
     }
-    func start(_ display: SCDisplay) async throws {
+    func start(_ display: SCDisplay, configuredRefreshRate: Double) async throws {
         guard display.displayID == displayID, independentDisplay() else { throw NodeError.capture_failed }
-        if let hz = CGDisplayCopyDisplayMode(display.displayID)?.refreshRate, hz > 0, hz <= 240 {
-            nativeFPS = Int(hz.rounded(.up))
-        }
+        nativeFPS = Self.displayFPS(reported: CGDisplayCopyDisplayMode(display.displayID)?.refreshRate,
+                                    configured: configuredRefreshRate)
         try await start(filter: SCContentFilter(display: display, excludingWindows: []))
+    }
+    static func displayFPS(reported: Double?, configured: Double) -> Int? {
+        // WindowServer can already list the virtual output while its mode
+        // still reports 0 Hz. Only the mode we successfully applied is known.
+        let hz = reported.flatMap { $0 > 0 && $0 <= 240 ? $0 : nil } ?? configured
+        return hz > 0 && hz <= 240 ? Int(hz.rounded(.up)) : nil
     }
     private func independentDisplay() -> Bool {
         guard let displayID else { return true }
@@ -73,7 +78,9 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         return result
     }
     static func captureInterval(fps: Int, nativeFPS: Int?) -> CMTime {
-        if let nativeFPS, fps >= nativeFPS { return .zero }
+        // When we have two refreshes per output slot, let both reach the
+        // latest-frame queue. Throttling SCK too would discard the spare one.
+        if let nativeFPS, fps >= nativeFPS || (fps == 60 && nativeFPS == 120) { return .zero }
         return CMTime(value: 1, timescale: Int32(fps))
     }
     func update(width: Int, height: Int, revision: UInt64) async throws {
@@ -142,10 +149,10 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         while true {
             rawLock.lock()
             guard let image = newest, !stopped else { scheduled=false; rawLock.unlock(); return }
+            let began = ProcessInfo.processInfo.systemUptime
             if displayID != nil {
-                let now = ProcessInfo.processInfo.systemUptime
-                let delay = rate.displayDelay(since: lastCaptureAt, now: now, sourceFPS: nativeFPS)
-                if delay > 0 {
+                let slot = rate.displaySchedule(since: lastCaptureAt, now: began, sourceFPS: nativeFPS)
+                if slot.delay > 0 {
                     // Keep exactly one pending image, including the last update
                     // before an idle period. Callbacks can replace it while we wait.
                     rawLock.unlock()
@@ -154,15 +161,15 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                         self?.drain()
                     }
                     delayedDrain = wait
-                    queue.asyncAfter(deadline: .now() + delay, execute: wait)
+                    queue.asyncAfter(deadline: .now() + slot.delay, execute: wait)
                     return
                 }
-                lastCaptureAt = now
+                lastCaptureAt = slot.anchor
             }
             newest = nil
             rawLock.unlock()
             encode(image.0, expectedRevision:image.1)
-            timing?.encoded(since: lastCaptureAt, target: rate.desiredFPS())
+            timing?.encoded(since: began, target: rate.desiredFPS(), source: nativeFPS)
         }
     }
     func encode(_ image: CVPixelBuffer, expectedRevision: UInt64? = nil) {
@@ -267,13 +274,13 @@ private final class DisplayTiming {
             submitTime += ProcessInfo.processInfo.systemUptime - sending
         }
     }
-    func encoded(since began: TimeInterval, target: Int) {
+    func encoded(since began: TimeInterval, target: Int, source: Int?) {
         let now = ProcessInfo.processInfo.systemUptime
         lock.withLock {
             encodeTime += now - began
             if now - began > 1.0/60 { slowEncodes += 1 }
             guard now - start >= 5 else { return }
-            let summary = "ms=\(Int((now-start)*1000)) target=\(target) complete=\(captured) submitted=\(submitted) " +
+            let summary = "ms=\(Int((now-start)*1000)) source_hz=\(source ?? 0) target=\(target) complete=\(captured) submitted=\(submitted) " +
                 "check_us=\(Int(checkTime*1e6)/max(1,captured)) encode_incl_submit_us=\(Int(encodeTime*1e6)/max(1,submitted)) " +
                 "submit_us=\(Int(submitTime*1e6)/max(1,submitted)) slow_checks=\(slowChecks) slow_encodes=\(slowEncodes)"
             Self.logger.notice("display \(summary, privacy: .public)")

@@ -115,24 +115,39 @@ import Darwin
         precondition(rate.desiredFPS(now:2.1)==33, "feedback stall must reduce capture rate")
         rate.configure(cap:60,feedback:false,now:3)
         precondition(rate.sent(now:3.1)==nil && rate.desiredFPS(now:3.1)==60)
+        // 120 Hz capture should tolerate a skipped source refresh and late
+        // wakeups without accumulating drift or sending duplicate frames.
+        var slot = rate.displaySchedule(since: 0, now: 3.2, sourceFPS: 120)
+        precondition(slot.delay == 0 && slot.anchor == 3.2)
+        for index in 1...30 {
+            let deadline = 3.2 + Double(index) / 60
+            let early = rate.displaySchedule(since: slot.anchor, now: deadline - 0.005, sourceFPS: 120)
+            precondition(abs(early.delay - 0.005) < 1e-9)
+            slot = rate.displaySchedule(since: slot.anchor, now: deadline + 0.003, sourceFPS: 120)
+            precondition(slot.delay == 0 && abs(slot.anchor - deadline) < 1e-9)
+        }
+        let resumed = rate.displaySchedule(since: slot.anchor, now: 3.95, sourceFPS: 120)
+        precondition(resumed.delay == 0 && resumed.anchor == 3.95)
+        precondition(rate.displaySchedule(since: resumed.anchor, now: 3.96, sourceFPS: 120).delay > 0)
         rate.configure(cap:60,feedback:true,now:4)
         let afterIdle = rate.sent(now:25)!
         precondition(rate.desiredFPS(now:25.02)==60, "idle desktop must not trigger a stall")
         precondition(!rate.acknowledge(afterIdle,now:25.03))
         let outstanding = (0..<5).map { rate.sent(now:25.1+Double($0)/60)! }
-        precondition(rate.displayDelay(since:25.18,now:25.19,sourceFPS:60) == 0,
+        precondition(rate.displaySchedule(since:25.18,now:25.19,sourceFPS:60).delay == 0,
                      "a native refresh arriving early must not arm another 60 Hz timer")
-        precondition(rate.displayDelay(since:25.18,now:25.19,sourceFPS:120) > 0)
-        precondition(rate.displayDelay(since:25.18,now:25.19) > 0)
-        precondition(rate.displayDelay(since:25.17,now:25.19) == 0)
-        let growing = rate.displayDelay(since:25.28,now:25.30)
+        precondition(rate.displaySchedule(since:25.18,now:25.19,sourceFPS:120).delay > 0)
+        precondition(rate.displaySchedule(since:25.18,now:25.19).delay > 0)
+        precondition(rate.displaySchedule(since:25.17,now:25.19).delay == 0)
+        let growing = rate.displaySchedule(since:25.28,now:25.30).delay
         precondition(growing > 0 && growing < 0.04)
-        precondition(rate.displayDelay(since:25.28,now:25.30,sourceFPS:60) == growing,
+        precondition(rate.displaySchedule(since:25.28,now:25.30,sourceFPS:60).delay == growing,
                      "native refresh still backs off for real receiver pressure")
+        precondition(rate.displaySchedule(since:25.28,now:25.30,sourceFPS:120).delay == growing)
         precondition(!rate.acknowledgeDisplay(outstanding.last!+1,now:25.31))
-        precondition(rate.displayDelay(since:25.40,now:25.42) > 0.04, "unknown frames cannot retire work")
+        precondition(rate.displaySchedule(since:25.40,now:25.42).delay > 0.04, "unknown frames cannot retire work")
         precondition(rate.acknowledgeDisplay(outstanding.last!,now:25.421))
-        precondition(rate.displayDelay(since:25.40,now:25.421)==0, "painted frame clears older work")
+        precondition(rate.displaySchedule(since:25.40,now:25.421).delay==0, "painted frame clears older work")
         precondition(!rate.acknowledgeDisplay(outstanding.first!,now:25.43))
         for latency in [0.083, 0.084, 0.085, 0.100] {
             rate.configure(cap:60,feedback:true,now:0)
@@ -143,14 +158,15 @@ import Darwin
                     precondition(rate.acknowledgeDisplay(first.id, now:first.time))
                     arrivals.removeFirst()
                 }
-                precondition(rate.displayDelay(since:now - 1.0/60,now:now)==0,
+                precondition(rate.displaySchedule(since:now - 1.0/60,now:now).delay==0,
                              "constant paint latency must not cause a 15 Hz pause")
                 arrivals.append((now + latency, rate.sent(now:now)!))
             }
             precondition(rate.desiredFPS(now:5)==60)
         }
         precondition(rate.desiredFPS(now:6.1)==30, "missing display feedback must still back off")
-        precondition(rate.displayDelay(since:6.1,now:6.12,sourceFPS:60) > 0)
+        precondition(rate.displaySchedule(since:6.1,now:6.12,sourceFPS:60).delay > 0)
+        precondition(rate.displaySchedule(since:6.1,now:6.12,sourceFPS:120).delay > 0)
         for step in 0..<4 {
             let now = 6.7 + Double(step) * 0.04
             precondition(rate.acknowledgeDisplay(rate.sent(now:now)!, now:now+0.02))

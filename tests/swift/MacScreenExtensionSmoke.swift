@@ -37,11 +37,14 @@ private func expectError(_ expected: NodeError, _ perform: () throws -> Void) th
     }
     let before = active()
     precondition(!before.isEmpty && PFExtensionDisplay.available)
-    var device = PFExtensionDisplay(width: 1920, height: 1080)
+    var device = ScreenExtension.makeDisplay(width: 1920, height: 1080, fps: 60)
     let id = device!.displayID
     for _ in 0..<50 where !active().contains(id) { try await Task.sleep(nanoseconds: 50_000_000) }
     precondition(active() == before.union([id]) && CGDisplayIsInMirrorSet(id) == 0)
     precondition(CGDisplayPixelsWide(id) == 1920 && CGDisplayPixelsHigh(id) == 1080)
+    let hz = WindowCapture.displayFPS(reported: CGDisplayCopyDisplayMode(id)?.refreshRate,
+                                      configured: device!.configuredRefreshRate)
+    precondition(hz == 60 || hz == 120)
     func virtualScreen() -> NSScreen? {
         NSScreen.screens.first {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
@@ -59,7 +62,7 @@ private func expectError(_ expected: NodeError, _ perform: () throws -> Void) th
     device = nil
     for _ in 0..<50 where active().contains(id) { try await Task.sleep(nanoseconds: 50_000_000) }
     precondition(active() == before)
-    print("PASS independent WindowServer display, window placement and removal")
+    print("PASS independent WindowServer display at \(hz!) Hz, window placement and removal")
 }
 
 // Exercise the real virtual-output capture without saving any pixels.

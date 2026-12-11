@@ -37,7 +37,7 @@
            [NSClassFromString(@"CGVirtualDisplayMode") instancesRespondToSelector:@selector(initWithWidth:height:refreshRate:)] &&
            [NSClassFromString(@"CGVirtualDisplaySettings") instancesRespondToSelector:@selector(setModes:)];
 }
-- (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height {
+- (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height refreshRate:(double)refreshRate {
     if (!(self = [super init]) || !PFExtensionDisplay.available) return nil;
     @try {
         id<PFDescriptor> descriptor = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
@@ -50,12 +50,13 @@
         descriptor.maxPixelsHigh = height;
         descriptor.sizeInMillimeters = CGSizeMake(width * 0.2646, height * 0.2646);
         id mode = [(id<PFDisplayMode>)[NSClassFromString(@"CGVirtualDisplayMode") alloc]
-                   initWithWidth:width height:height refreshRate:60.0];
+                   initWithWidth:width height:height refreshRate:refreshRate];
         if (!mode) return nil;
         id<PFSettings> settings = [NSClassFromString(@"CGVirtualDisplaySettings") new];
         settings.modes = @[mode];
         _display = [(id<PFDisplay>)[NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:descriptor];
         if (![_display applySettings:settings] || ![_display displayID]) return nil;
+        _configuredRefreshRate = refreshRate;
     } @catch (NSException *exception) {
         return nil;
     }

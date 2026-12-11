@@ -23,6 +23,16 @@ import ScreenCaptureKit
     private var current: Offer?
     private let width = 1920, height = 1080
 
+    /// Give a 60 fps receiver two opportunities to get a fresh surface per
+    /// frame. Keep the same display through reconnects, including on systems
+    /// where WindowServer only accepts the original 60 Hz mode.
+    nonisolated static func makeDisplay(width: UInt32, height: UInt32, fps: Int) -> PFExtensionDisplay? {
+        if fps == 60, let display = PFExtensionDisplay(width: width, height: height, refreshRate: 120) {
+            return display
+        }
+        return PFExtensionDisplay(width: width, height: height, refreshRate: 60)
+    }
+
     func status(for peer: UUID) -> [String: Any] {
         var result: [String: Any] = ["type":"display.extension.status", "state":"idle", "offer":NSNull()]
         guard let offer = current else { return result }
@@ -101,9 +111,11 @@ import ScreenCaptureKit
         offer.deadline = ProcessInfo.processInfo.systemUptime + 10
         do {
             if offer.display == nil {
-                offer.display = PFExtensionDisplay(width: UInt32(width), height: UInt32(height))
+                offer.display = Self.makeDisplay(width: UInt32(width), height: UInt32(height), fps: client.rate.maximum())
             }
-            guard let displayID = offer.display?.displayID else { throw NodeError.display_extension_unavailable }
+            guard let displayID = offer.display?.displayID, let refresh = offer.display?.configuredRefreshRate else {
+                throw NodeError.display_extension_unavailable
+            }
             // WindowServer can publish the display a few turns after creation.
             var target: SCDisplay?
             for _ in 0..<24 {
@@ -127,7 +139,7 @@ import ScreenCaptureKit
             let window: [String:Any] = ["window_id":1, "title":"屏幕扩展", "role":"desktop", "surface_type":"desktop",
                                         "width":width, "height":height, "geometry_revision":1, "visible":true, "parent_id":NSNull()]
             client.wire.send(["type":"session.snapshot","mode":"extension","windows":[window]], session: id)
-            try await capture.start(target)
+            try await capture.start(target, configuredRefreshRate: refresh)
             guard current === offer, offer.client === client else { capture.stop(); throw NodeError.session_expired }
             offer.ready = true
             offer.deadline = nil

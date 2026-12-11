@@ -42,7 +42,8 @@ final class VideoRateController {
     /// Pause before encoding, never after generating a dependent H.264 frame.
     /// At 60 Hz, five outstanding frames can simply be a steady 85 ms paint
     /// latency. Ramp up the interval only as the oldest frame falls behind.
-    func displayDelay(since last: TimeInterval, now: TimeInterval, sourceFPS: Int? = nil) -> TimeInterval {
+    func displaySchedule(since last: TimeInterval, now: TimeInterval, sourceFPS: Int? = nil)
+        -> (delay: TimeInterval, anchor: TimeInterval) {
         lock.withLock {
             checkStall(now)
             var interval = 1.0 / Double(target)
@@ -56,9 +57,17 @@ final class VideoRateController {
             }
             // A native display already has a clock. Callback jitter is not
             // evidence of overload; another timer would miss a refresh.
-            if let sourceFPS, target >= sourceFPS, pressure == 0 { return 0 }
+            if last == 0 { return (0, now) }
+            if let sourceFPS, target >= sourceFPS, pressure == 0 { return (0, now) }
+            if sourceFPS == 120, target == 60, pressure == 0 {
+                // A late timer must not shift every subsequent deadline. After
+                // missing more than one source refresh, restart from this frame
+                // so idle time cannot generate a burst of catch-up frames.
+                let due = last + interval
+                return (max(0, due - now), now > due + interval / 2 ? now : due)
+            }
             // Allow a little scheduling jitter around the display refresh.
-            return last == 0 ? 0 : max(0, 0.95 * interval - (now - last))
+            return (max(0, 0.95 * interval - (now - last)), now)
         }
     }
     func sent(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> UInt64? {
