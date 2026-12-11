@@ -2,6 +2,7 @@ import Foundation
 import ScreenCaptureKit
 import VideoToolbox
 import CoreMedia
+import OSLog
 
 /// SCK delivers only the approved window. Coalesce raw frames before encoding;
 /// encoded access units remain ordered, with a fresh IDR on every attachment.
@@ -15,6 +16,9 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var reconfiguring = false
     private var newest: (CVPixelBuffer, UInt64)?, scheduled = false, stopped = false, reportedFailure = false
     private var lastCaptureAt: TimeInterval = 0
+    private var lastDisplayPTS: CMTime?
+    private var nativeFPS: Int?
+    private let timing: DisplayTiming?
     private var encoder: VTCompressionSession?
     private var encodedSize = CGSize.zero
     private var encoderCap = 0
@@ -31,12 +35,16 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     init(wire: Wire, session: String, windowID: UInt32, width: Int, height: Int, revision: UInt64, token: UUID, rate: VideoRateController, displayID: CGDirectDisplayID? = nil, failed: @escaping () -> Void) {
         self.wire=wire; self.session=session; self.windowID=windowID; self.width=width; self.height=height; self.revision=revision
         self.token=token; self.rate=rate; self.failed=failed; self.displayID=displayID
+        timing = displayID == nil ? nil : DisplayTiming()
     }
     func start(_ window: SCWindow) async throws {
         try await start(filter: SCContentFilter(desktopIndependentWindow: window))
     }
     func start(_ display: SCDisplay) async throws {
         guard display.displayID == displayID, independentDisplay() else { throw NodeError.capture_failed }
+        if let hz = CGDisplayCopyDisplayMode(display.displayID)?.refreshRate, hz > 0, hz <= 240 {
+            nativeFPS = Int(hz.rounded(.up))
+        }
         try await start(filter: SCContentFilter(display: display, excludingWindows: []))
     }
     private func independentDisplay() -> Bool {
@@ -54,11 +62,19 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private func config() -> SCStreamConfiguration {
         metadataLock.lock(); let w=width, h=height; metadataLock.unlock()
         let result=SCStreamConfiguration(); result.width=w+w%2; result.height=h+h%2
-        result.minimumFrameInterval=CMTime(value: 1, timescale: Int32(rate.desiredFPS()))
-        result.queueDepth=3; result.pixelFormat=kCVPixelFormatType_32BGRA
+        let fps = rate.desiredFPS()
+        result.minimumFrameInterval = Self.captureInterval(fps: fps, nativeFPS: nativeFPS)
+        // NV12 goes directly to the H.264 encoder. Five such surfaces still
+        // need less memory than the three BGRA surfaces used for windows.
+        result.queueDepth = displayID == nil ? 3 : 5
+        result.pixelFormat = displayID == nil ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         result.showsCursor=displayID != nil; result.capturesAudio=false
         if #available(macOS 14.0, *) { result.ignoreShadowsSingleWindow=true }
         return result
+    }
+    static func captureInterval(fps: Int, nativeFPS: Int?) -> CMTime {
+        if let nativeFPS, fps >= nativeFPS { return .zero }
+        return CMTime(value: 1, timescale: Int32(fps))
     }
     func update(width: Int, height: Int, revision: UInt64) async throws {
         rawLock.withLock { reconfiguring=true; newest=nil; latest=nil }
@@ -89,19 +105,26 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         if report { failed() }
     }
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard independentDisplay() else { reportFailure(); return }
         guard type == .screen, sampleBuffer.isValid, let image=sampleBuffer.imageBuffer,
               let attachments=CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo:Any]],
               attachments.first?[.status] as? Int == SCFrameStatus.complete.rawValue else { return }
-        enqueue(image, revision: metadataLock.withLock { revision })
+        let received = ProcessInfo.processInfo.systemUptime
+        guard independentDisplay() else { reportFailure(); return }
+        timing?.captured(since: received)
+        enqueue(image, revision: metadataLock.withLock { revision }, pts: sampleBuffer.presentationTimeStamp)
     }
-    func enqueue(_ image: CVPixelBuffer, revision capturedRevision: UInt64) {
+    func enqueue(_ image: CVPixelBuffer, revision capturedRevision: UInt64, pts: CMTime = .invalid) {
         rawLock.lock()
         guard !stopped && !reconfiguring else { rawLock.unlock(); return }
         if displayID == nil {
             let now=ProcessInfo.processInfo.systemUptime
             if lastCaptureAt > 0 && now-lastCaptureAt < rate.interval(now:now)*0.9 { rawLock.unlock(); return }
             lastCaptureAt=now
+        } else if pts.isNumeric {
+            // Concurrent callbacks can finish checking display state out of
+            // order. A late callback must not replace a more recent picture.
+            if let lastDisplayPTS, pts <= lastDisplayPTS { rawLock.unlock(); return }
+            lastDisplayPTS = pts
         }
         newest=(image,capturedRevision); latest=newest
         let schedule = !scheduled; scheduled=true; rawLock.unlock()
@@ -121,7 +144,7 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let image = newest, !stopped else { scheduled=false; rawLock.unlock(); return }
             if displayID != nil {
                 let now = ProcessInfo.processInfo.systemUptime
-                let delay = rate.displayDelay(since: lastCaptureAt, now: now)
+                let delay = rate.displayDelay(since: lastCaptureAt, now: now, sourceFPS: nativeFPS)
                 if delay > 0 {
                     // Keep exactly one pending image, including the last update
                     // before an idle period. Callbacks can replace it while we wait.
@@ -139,6 +162,7 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             newest = nil
             rawLock.unlock()
             encode(image.0, expectedRevision:image.1)
+            timing?.encoded(since: lastCaptureAt, target: rate.desiredFPS())
         }
     }
     func encode(_ image: CVPixelBuffer, expectedRevision: UInt64? = nil) {
@@ -212,10 +236,50 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard offset==length else { reportFailure();return }
         // Stop and destruction must precede any future frame for this member.
         rawLock.lock(); defer { rawLock.unlock() }; guard !stopped else { return }
+        let sending = ProcessInfo.processInfo.systemUptime
         var frame: [String:Any] = ["type":"frame","window_id":windowID,"geometry_revision":info.revision,"codec":"h264",
             "width":info.width,"height":info.height,"encoded_width":info.width+info.width%2,"encoded_height":info.height+info.height%2,
             "stream_id":info.stream,"key_frame":keyframe,"data":result.base64EncodedString()]
         if let id=rate.sent() { frame["frame_id"]=id }
-        wire.send(frame,session:session)
+        if wire.send(frame,session:session) { timing?.submitted(since: sending) }
+    }
+}
+
+/// Aggregate durations only. No frame data, device or session identifiers.
+private final class DisplayTiming {
+    private static let logger = Logger(subsystem: "io.lanremoteapp.node", category: "DisplayTiming")
+    private let lock = NSLock()
+    private var start = ProcessInfo.processInfo.systemUptime
+    private var captured = 0, submitted = 0, slowChecks = 0, slowEncodes = 0
+    private var checkTime = 0.0, encodeTime = 0.0, submitTime = 0.0
+
+    func captured(since received: TimeInterval) {
+        let elapsed = ProcessInfo.processInfo.systemUptime - received
+        lock.withLock {
+            captured += 1
+            checkTime += elapsed
+            if elapsed > 1.0/60 { slowChecks += 1 }
+        }
+    }
+    func submitted(since sending: TimeInterval) {
+        lock.withLock {
+            submitted += 1
+            submitTime += ProcessInfo.processInfo.systemUptime - sending
+        }
+    }
+    func encoded(since began: TimeInterval, target: Int) {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.withLock {
+            encodeTime += now - began
+            if now - began > 1.0/60 { slowEncodes += 1 }
+            guard now - start >= 5 else { return }
+            let summary = "ms=\(Int((now-start)*1000)) target=\(target) complete=\(captured) submitted=\(submitted) " +
+                "check_us=\(Int(checkTime*1e6)/max(1,captured)) encode_incl_submit_us=\(Int(encodeTime*1e6)/max(1,submitted)) " +
+                "submit_us=\(Int(submitTime*1e6)/max(1,submitted)) slow_checks=\(slowChecks) slow_encodes=\(slowEncodes)"
+            Self.logger.notice("display \(summary, privacy: .public)")
+            start = now
+            captured = 0; submitted = 0; slowChecks = 0; slowEncodes = 0
+            checkTime = 0; encodeTime = 0; submitTime = 0
+        }
     }
 }

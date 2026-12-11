@@ -1,8 +1,12 @@
 import Foundation
 import CoreVideo
+import CoreMedia
 import Darwin
 @main struct MacEncoderGenerationSmoke {
     static func main() async throws {
+        precondition(WindowCapture.captureInterval(fps:60, nativeFPS:60) == .zero)
+        precondition(WindowCapture.captureInterval(fps:60, nativeFPS:nil) == CMTime(value:1,timescale:60))
+        precondition(WindowCapture.captureInterval(fps:30, nativeFPS:60) == CMTime(value:1,timescale:30))
         var sockets=[Int32](repeating:0,count:2)
         precondition(socketpair(AF_UNIX,SOCK_STREAM,0,&sockets)==0)
         let writer=Wire(sockets[0]), reader=Wire(sockets[1])
@@ -35,15 +39,22 @@ import Darwin
                                   revision:1,token:UUID(),rate:displayRate,displayID:1) { fatalError("display failure") }
         var timeout = timeval(tv_sec: 4, tv_usec: 0)
         setsockopt(sockets[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
-        display.enqueue(image!, revision:1)
+        var nv12: CVPixelBuffer?
+        precondition(CVPixelBufferCreate(nil,640,480,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            [kCVPixelBufferIOSurfacePropertiesKey:[:]] as CFDictionary,&nv12)==kCVReturnSuccess)
+        display.enqueue(nv12!, revision:1, pts:CMTime(value:1,timescale:60))
         let initial = try sink.read()!
         precondition(initial["frame_id"] as? Int == 1)
         // A burst ending just after a refresh must produce one final update
         // without requiring another capture callback to kick the queue.
-        for _ in 0..<12 { display.enqueue(image!, revision:1) }
+        for i in 2...13 { display.enqueue(nv12!, revision:1, pts:CMTime(value:Int64(i),timescale:60)) }
+        // An old or duplicate callback must not overwrite the last valid
+        // frame. The stale revision would otherwise make encode discard it.
+        display.enqueue(nv12!, revision:0, pts:CMTime(value:12,timescale:60))
+        display.enqueue(nv12!, revision:0, pts:CMTime(value:13,timescale:60))
         let last = try sink.read()!
         precondition(last["frame_id"] as? Int == 2)
         display.stop(); source.finish(); sink.finish()
-        print("PASS: coalesced display burst presents the final update after motion stops")
+        print("PASS: native refresh, NV12 display, reordered callbacks and final update after motion stops")
     }
 }

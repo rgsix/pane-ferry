@@ -42,17 +42,21 @@ final class VideoRateController {
     /// Pause before encoding, never after generating a dependent H.264 frame.
     /// At 60 Hz, five outstanding frames can simply be a steady 85 ms paint
     /// latency. Ramp up the interval only as the oldest frame falls behind.
-    func displayDelay(since last: TimeInterval, now: TimeInterval) -> TimeInterval {
+    func displayDelay(since last: TimeInterval, now: TimeInterval, sourceFPS: Int? = nil) -> TimeInterval {
         lock.withLock {
             checkStall(now)
             var interval = 1.0 / Double(target)
+            var pressure = 0.0
             if feedback, let oldest = pending.first {
                 // Allow refresh jitter above the recent latency floor. Bound
                 // that allowance so a persistently stuck sink still backs off.
                 let budget = min(0.20, max(0.12, (delays.min() ?? 0) + 0.06))
-                let pressure = min(1, max(0, (now - oldest.sent - budget) / 0.18))
+                pressure = min(1, max(0, (now - oldest.sent - budget) / 0.18))
                 interval += pressure * (1.0 / Double(min(target, 15)) - interval)
             }
+            // A native display already has a clock. Callback jitter is not
+            // evidence of overload; another timer would miss a refresh.
+            if let sourceFPS, target >= sourceFPS, pressure == 0 { return 0 }
             // Allow a little scheduling jitter around the display refresh.
             return last == 0 ? 0 : max(0, 0.95 * interval - (now - last))
         }

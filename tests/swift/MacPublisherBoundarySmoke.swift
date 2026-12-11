@@ -120,9 +120,15 @@ import Darwin
         precondition(rate.desiredFPS(now:25.02)==60, "idle desktop must not trigger a stall")
         precondition(!rate.acknowledge(afterIdle,now:25.03))
         let outstanding = (0..<5).map { rate.sent(now:25.1+Double($0)/60)! }
+        precondition(rate.displayDelay(since:25.18,now:25.19,sourceFPS:60) == 0,
+                     "a native refresh arriving early must not arm another 60 Hz timer")
+        precondition(rate.displayDelay(since:25.18,now:25.19,sourceFPS:120) > 0)
+        precondition(rate.displayDelay(since:25.18,now:25.19) > 0)
         precondition(rate.displayDelay(since:25.17,now:25.19) == 0)
         let growing = rate.displayDelay(since:25.28,now:25.30)
         precondition(growing > 0 && growing < 0.04)
+        precondition(rate.displayDelay(since:25.28,now:25.30,sourceFPS:60) == growing,
+                     "native refresh still backs off for real receiver pressure")
         precondition(!rate.acknowledgeDisplay(outstanding.last!+1,now:25.31))
         precondition(rate.displayDelay(since:25.40,now:25.42) > 0.04, "unknown frames cannot retire work")
         precondition(rate.acknowledgeDisplay(outstanding.last!,now:25.421))
@@ -144,6 +150,7 @@ import Darwin
             precondition(rate.desiredFPS(now:5)==60)
         }
         precondition(rate.desiredFPS(now:6.1)==30, "missing display feedback must still back off")
+        precondition(rate.displayDelay(since:6.1,now:6.12,sourceFPS:60) > 0)
         for step in 0..<4 {
             let now = 6.7 + Double(step) * 0.04
             precondition(rate.acknowledgeDisplay(rate.sent(now:now)!, now:now+0.02))
