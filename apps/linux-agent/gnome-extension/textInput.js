@@ -34,8 +34,8 @@ export class TextInput {
         this.closed = false;
     }
 
-    commit(window, text, valid) {
-        const job = this.pending.then(() => this.deliver(window, text, valid));
+    commit(window, text, valid, allowKeyboard = false) {
+        const job = this.pending.then(() => this.deliver(window, text, valid, allowKeyboard));
         this.pending = job.catch(() => {});
         return job;
     }
@@ -45,7 +45,7 @@ export class TextInput {
             throw new Error('window_unavailable');
     }
 
-    async deliver(window, text, valid) {
+    async deliver(window, text, valid, allowKeyboard) {
         await stageDrained();
         await drained();
         this.focused(window, valid);
@@ -57,10 +57,9 @@ export class TextInput {
             await drained();
             return 'text-input';
         }
-        // A virtual key only works for characters already in the current XKB
-        // layout; notify_keyval silently drops unsupported Unicode. Do not
-        // claim success or fall back to racing per-character clipboard writes.
-        // The caller can explicitly paste a whole string instead.
+        // Only this pre-delivery branch can authorize a keyboard alternative.
+        // A timeout or exception after commit must never replay the text.
+        if (allowKeyboard) return 'keyboard';
         throw new Error('wayland_text_unavailable');
     }
 

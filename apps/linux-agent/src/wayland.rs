@@ -313,6 +313,8 @@ pub fn x11_scene_target(
         })
         .context("application_scene_unavailable")
 }
+#[path = "wayland_keyboard.rs"]
+mod keyboard;
 #[path = "wayland_rpc.rs"]
 mod metadata_rpc;
 use metadata_rpc::AsyncRpc;
@@ -1158,9 +1160,33 @@ impl WindowBackend for Backend {
         // keys/clicks (e.g. Ctrl+L/Ctrl+A) before committing on the Wayland socket.
         self.input.sync()?;
         self.focus(window)?;
-        self.rpc
-            .borrow_mut()
-            .call(json!({"op":"commit_text","window_id":window,"text":text}))?;
+        let response = self.rpc.borrow_mut().call(json!({
+            "op":"commit_text","window_id":window,"text":text,"allow_keyboard":true
+        }))?;
+        // Never convert a failed or ambiguous commit into a second attempt.
+        if response["method"] == "keyboard" {
+            let pid = response["pid"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n != 0)
+                .context("window_unavailable")?;
+            let id = response["window_id"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n != 0)
+                .context("window_unavailable")?;
+            if self.scene.is_none() && (id != window || self.known(window)?.pid != pid) {
+                bail!("window_unavailable")
+            }
+            keyboard::commit(self.input.as_ref(), &self.keymap, pid, &text, || {
+                self.ready()?;
+                let target = self.rpc.borrow_mut().call(json!({
+                    "op":"keyboard_target","window_id":id,"pid":pid
+                }))?;
+                anyhow::ensure!(target["ready"] == true, "window_unavailable");
+                Ok(())
+            })?;
+        }
         Ok(())
     }
     fn paste_text(&mut self, window: u32, text: String) -> Result<()> {

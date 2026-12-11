@@ -16,7 +16,7 @@ import {windowKind, preservesPopupFocus} from './windowPresentation.js';
 // No Eval, shell commands or desktop scaling. Leases
 // belong to the unique D-Bus sender, and die when that helper disconnects.
 const XML = `<node><interface name="io.paneferry.Windows1"><method name="Call"><arg type="s" direction="in"/><arg type="s" direction="out"/></method></interface></node>`;
-const bridgeVersion = 15;
+const bridgeVersion = 16;
 
 function exceedsCapture(info, width = info.width, height = info.height) {
     return width > info.max_width || height > info.max_height;
@@ -45,6 +45,7 @@ function discreteInput(request) {
         return request.motion !== true;
     case 'focus':
     case 'commit_text':
+    case 'keyboard_target':
     case 'set_text':
     case 'get_text':
         return true;
@@ -583,8 +584,19 @@ export default class PaneFerry extends Extension {
                                 this.requireIdleInput(true);
                                 return this.leases.get(r.token) === lease && !Main.sessionMode.isLocked &&
                                     this.scope(lease.root, !!lease.canvas).includes(w);
-                            });
-                            result = {method};
+                            }, r.allow_keyboard === true);
+                            result = method === 'keyboard'
+                                ? {method, window_id: w.get_stable_sequence(), pid: w.get_pid()} : {method};
+                        } else if (r.op === 'keyboard_target') {
+                            // Recheck without activating a window. A local focus change
+                            // while preparing a key sequence must abort delivery.
+                            this.textInput.focused(w, () => w.get_pid() === r.pid);
+                            const modifiers = global.get_pointer()[2];
+                            const mask = Clutter.ModifierType;
+                            if (Main.inputMethod.currentFocus || modifiers & (mask.CONTROL_MASK | mask.MOD1_MASK |
+                                mask.SUPER_MASK | mask.SHIFT_MASK | mask.LOCK_MASK))
+                                throw new Error('wayland_text_unavailable');
+                            result = {ready: true};
                         } else if (r.op === 'set_text') {
                             result = this.setClipboardText(r.text);
                         } else if (r.op === 'get_text') {
