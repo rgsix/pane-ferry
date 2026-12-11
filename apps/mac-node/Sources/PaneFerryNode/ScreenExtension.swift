@@ -89,7 +89,7 @@ import ScreenCaptureKit
         guard let offer = current, offer.client === client else { throw NodeError.session_expired }
         // The display encoder paces its newest raw frame. Reconfiguring
         // ScreenCaptureKit at every rate change would interrupt capture.
-        client.rate.acknowledge(frame)
+        offer.capture?.acknowledgeDisplay(frame)
     }
     func attach(peer: UUID, id: String, client: Client) async throws {
         guard let offer = current, offer.id == id, offer.peer == peer else { throw NodeError.session_expired }

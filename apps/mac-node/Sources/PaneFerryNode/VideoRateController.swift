@@ -40,14 +40,21 @@ final class VideoRateController {
         }
     }
     /// Pause before encoding, never after generating a dependent H.264 frame.
-    /// Slow down immediately when several submitted frames are still unpainted,
-    /// even if the receiver is too busy to deliver its first acknowledgement.
+    /// At 60 Hz, five outstanding frames can simply be a steady 85 ms paint
+    /// latency. Ramp up the interval only as the oldest frame falls behind.
     func displayDelay(since last: TimeInterval, now: TimeInterval) -> TimeInterval {
         lock.withLock {
             checkStall(now)
-            let fps = feedback && pending.count >= 5 ? min(target, 15) : target
+            var interval = 1.0 / Double(target)
+            if feedback, let oldest = pending.first {
+                // Allow refresh jitter above the recent latency floor. Bound
+                // that allowance so a persistently stuck sink still backs off.
+                let budget = min(0.20, max(0.12, (delays.min() ?? 0) + 0.06))
+                let pressure = min(1, max(0, (now - oldest.sent - budget) / 0.18))
+                interval += pressure * (1.0 / Double(min(target, 15)) - interval)
+            }
             // Allow a little scheduling jitter around the display refresh.
-            return last == 0 ? 0 : max(0, 0.95 / Double(fps) - (now - last))
+            return last == 0 ? 0 : max(0, 0.95 * interval - (now - last))
         }
     }
     func sent(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> UInt64? {
@@ -66,31 +73,40 @@ final class VideoRateController {
         }
     }
     @discardableResult func acknowledge(_ id: UInt64, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        record(id, now: now, display: false).changed
+    }
+    /// A valid cumulative acknowledgement can release a delayed display frame
+    /// without changing the long-term target or reconfiguring ScreenCaptureKit.
+    func acknowledgeDisplay(_ id: UInt64, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        record(id, now: now, display: true).accepted
+    }
+    private func record(_ id: UInt64, now: TimeInterval, display: Bool) -> (accepted: Bool, changed: Bool) {
         lock.withLock {
-            guard feedback, let index = pending.firstIndex(where: { $0.id == id }) else { return false }
+            guard feedback, let index = pending.firstIndex(where: { $0.id == id }) else { return (false, false) }
             lastFeedback = now
             let delay = max(0, now - pending[index].sent)
             pending.removeFirst(index + 1)
             delays.append(delay)
             if delays.count > 24 { delays.removeFirst() }
             let excess = max(0, delay - (delays.min() ?? delay))
-            if excess > 0.1 || pending.count > 4 {
+            if excess > 0.1 || (!display && pending.count > 4) {
                 good = 0; bad += 1
                 if bad >= 2 && now - lastChange >= 0.5 {
-                    target = max(min(15, cap), target * 3 / 4)
+                    let previous = target
+                    target = max(min(15, cap), display ? target * 9 / 10 : target * 3 / 4)
                     lastChange = now; bad = 0
-                    return true
+                    return (true, target != previous)
                 }
-            } else if excess < 0.035 && pending.count <= 2 {
+            } else if excess < 0.035 && (display || pending.count <= 2) {
                 bad = 0; good += 1
                 if good >= 4 && now - lastChange >= 0.5 {
                     let previous = target
                     target = min(cap, target + 5)
                     lastChange = now; good = 0
-                    return target != previous
+                    return (true, target != previous)
                 }
             } else { good = 0; bad = 0 }
-            return false
+            return (true, false)
         }
     }
     private func checkStall(_ now: TimeInterval) {

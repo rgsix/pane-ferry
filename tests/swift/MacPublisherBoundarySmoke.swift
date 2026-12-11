@@ -120,12 +120,35 @@ import Darwin
         precondition(rate.desiredFPS(now:25.02)==60, "idle desktop must not trigger a stall")
         precondition(!rate.acknowledge(afterIdle,now:25.03))
         let outstanding = (0..<5).map { rate.sent(now:25.1+Double($0)/60)! }
-        precondition(rate.displayDelay(since:25.17,now:25.19) > 0.04)
-        precondition(!rate.acknowledge(outstanding.last!+1,now:25.19))
-        precondition(rate.displayDelay(since:25.17,now:25.19) > 0.04, "unknown frames cannot retire work")
-        _ = rate.acknowledge(outstanding.last!,now:25.20)
-        precondition(rate.displayDelay(since:25.17,now:25.20)==0, "painted frame clears older work")
-        precondition(!rate.acknowledge(outstanding.first!,now:25.21))
+        precondition(rate.displayDelay(since:25.17,now:25.19) == 0)
+        let growing = rate.displayDelay(since:25.28,now:25.30)
+        precondition(growing > 0 && growing < 0.04)
+        precondition(!rate.acknowledgeDisplay(outstanding.last!+1,now:25.31))
+        precondition(rate.displayDelay(since:25.40,now:25.42) > 0.04, "unknown frames cannot retire work")
+        precondition(rate.acknowledgeDisplay(outstanding.last!,now:25.421))
+        precondition(rate.displayDelay(since:25.40,now:25.421)==0, "painted frame clears older work")
+        precondition(!rate.acknowledgeDisplay(outstanding.first!,now:25.43))
+        for latency in [0.083, 0.084, 0.085, 0.100] {
+            rate.configure(cap:60,feedback:true,now:0)
+            var arrivals: [(time: Double, id: UInt64)] = []
+            for index in 0..<240 {
+                let now = 1 + Double(index) / 60
+                while let first = arrivals.first, first.time <= now {
+                    precondition(rate.acknowledgeDisplay(first.id, now:first.time))
+                    arrivals.removeFirst()
+                }
+                precondition(rate.displayDelay(since:now - 1.0/60,now:now)==0,
+                             "constant paint latency must not cause a 15 Hz pause")
+                arrivals.append((now + latency, rate.sent(now:now)!))
+            }
+            precondition(rate.desiredFPS(now:5)==60)
+        }
+        precondition(rate.desiredFPS(now:6.1)==30, "missing display feedback must still back off")
+        for step in 0..<4 {
+            let now = 6.7 + Double(step) * 0.04
+            precondition(rate.acknowledgeDisplay(rate.sent(now:now)!, now:now+0.02))
+        }
+        precondition(rate.desiredFPS(now:6.9)==35, "fresh display feedback must allow recovery")
         print("PASS: display pacing, feedback after idle and stale IDs")
         print("PASS: Mac publisher exclusion, identifiers, frame and image budgets")
     }

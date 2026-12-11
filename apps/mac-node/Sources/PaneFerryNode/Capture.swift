@@ -8,6 +8,8 @@ import CoreMedia
 final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private let queue = DispatchQueue(label: "paneferry.encode", qos: .userInteractive)
+    // Owned by the serial encoder queue, including cancellation on feedback.
+    private var delayedDrain: DispatchWorkItem?
     private let rawLock = NSLock()
     private var latest: (CVPixelBuffer, UInt64)?
     private var reconfiguring = false
@@ -74,7 +76,10 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func stop() {
         rawLock.lock(); stopped=true; newest=nil; latest=nil; rawLock.unlock()
         if let stream=stream { Task { try? await stream.stopCapture() } }; stream=nil
-        queue.async { [self] in if let encoder=encoder { VTCompressionSessionInvalidate(encoder) }; encoder=nil }
+        queue.async { [self] in
+            delayedDrain?.cancel(); delayedDrain = nil
+            if let encoder=encoder { VTCompressionSessionInvalidate(encoder) }; encoder=nil
+        }
     }
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         reportFailure()
@@ -102,6 +107,14 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let schedule = !scheduled; scheduled=true; rawLock.unlock()
         if schedule { queue.async { [self] in drain() } }
     }
+    func acknowledgeDisplay(_ frame: UInt64) {
+        guard displayID != nil, rate.acknowledgeDisplay(frame) else { return }
+        queue.async { [self] in
+            guard let wait = delayedDrain else { return }
+            wait.cancel(); delayedDrain = nil
+            drain()
+        }
+    }
     private func drain() {
         while true {
             rawLock.lock()
@@ -113,7 +126,12 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                     // Keep exactly one pending image, including the last update
                     // before an idle period. Callbacks can replace it while we wait.
                     rawLock.unlock()
-                    queue.asyncAfter(deadline: .now() + delay) { [self] in drain() }
+                    let wait = DispatchWorkItem { [weak self] in
+                        self?.delayedDrain = nil
+                        self?.drain()
+                    }
+                    delayedDrain = wait
+                    queue.asyncAfter(deadline: .now() + delay, execute: wait)
                     return
                 }
                 lastCaptureAt = now
