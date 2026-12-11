@@ -128,11 +128,15 @@ class Wire:
                 return value
         raise ValueError('protocol_error')
 
-    def close(self):
+    def interrupt(self):
+        """Wake a blocked reader. Its owner closes the descriptor on exit."""
         try:
             self.socket.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+
+    def close(self):
+        self.interrupt()
         self.socket.close()
 
 

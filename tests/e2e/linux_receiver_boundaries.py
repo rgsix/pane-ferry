@@ -91,5 +91,26 @@ writer.close()
 writer.painted(4)
 assert sent == [dict(type='video.feedback', frame_id=i) for i in (1, 3)]
 print('PASS extension feedback capability negotiation and bounded paint notifications')
+
+# A failed writer cannot leave the receiver decoding buffered frames forever.
+for error in (TimeoutError, EOFError, BrokenPipeError, ValueError):
+    interrupted = Event()
+    stream = Mock(capabilities=['display.extension.source.v1', 'video.qos', 'display.extension.feedback.v1'])
+    stream.until.side_effect = [{'codec':'h264'}, snapshot]
+    stream.read.side_effect = [frame, frame, dict(type='session.exited', session_id='offer')]
+    stream.interrupt.side_effect = interrupted.set
+    stream.send.side_effect = [None, None, error('connection_lost')]
+    def open_sink(writer):
+        def push(_):
+            writer.painted(1)
+            assert interrupted.wait(2)
+            writer.painted(2)
+        return Mock(push=Mock(side_effect=push))
+    try: receive_display(stream, 'offer', Event(), open_sink)
+    except ConnectionError: pass
+    else: raise AssertionError('feedback failure did not request reattachment')
+    stream.interrupt.assert_called_once_with()
+    assert stream.send.call_count == 3 and stream.read.call_count == 2
+print('PASS failed extension feedback interrupts only its own stream and discards buffered frames')
 print('PASS coded size, DPB, absent SPS, external clipboard owner, shared terminal-error policy')
 print('PASS extension receiver rejects unrelated sessions, modes, extra surfaces and stale geometry')

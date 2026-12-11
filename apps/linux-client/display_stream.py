@@ -11,6 +11,7 @@ class DisplayFeedback:
         self.condition = threading.Condition()
         self.latest = None
         self.closed = False
+        self.failed = threading.Event()
         threading.Thread(target=self.run, daemon=True).start()
 
     def painted(self, frame_id):
@@ -35,8 +36,16 @@ class DisplayFeedback:
                 frame_id, self.latest = self.latest, None
             try:
                 self.wire.send(type='video.feedback', frame_id=frame_id)
-            except (OSError, ValueError):
-                self.close()
+            except (OSError, EOFError, ValueError):
+                # A partial write cannot be retried on this stream. Wake the
+                # owning receiver so it can reattach to the same offer.
+                with self.condition:
+                    if self.closed:
+                        return
+                    self.closed = True
+                    self.latest = None
+                    self.failed.set()
+                self.wire.interrupt()
                 return
 
 
@@ -77,6 +86,10 @@ def receive_display(wire, offer, stopped, open_video):
                 return
             if kind == 'error':
                 raise ValueError('capture_failed')
+            # shutdown wakes an idle read, but a busy wire may still have
+            # complete frames buffered in userspace.
+            if feedback is not None and feedback.failed.is_set():
+                raise ConnectionError('connection_lost')
             if (kind != 'frame' or event.get('codec') != 'h264'
                     or any(type(event.get(key)) is not int or event[key] != surface[key]
                            for key in ('window_id', 'geometry_revision', 'width', 'height'))

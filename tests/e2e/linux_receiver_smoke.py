@@ -11,12 +11,13 @@ import tempfile
 import threading
 import time
 import uuid
+from unittest.mock import patch
 
 root=Path(__file__).resolve().parents[2]
 temporary=tempfile.TemporaryDirectory(prefix='lra-rx-')
 os.environ['HOME']=temporary.name
 sys.path.insert(0,str(root/'apps/linux-client'))
-from wire import STATE,private,save
+from wire import STATE,private,save,Wire
 import clipboard
 import clipboard_transfer
 clipboard_transfer.helper_binary=lambda _:root/'target/debug/paneferry-network'
@@ -150,12 +151,25 @@ try:
     assert (viewer.pixels.get_width(),viewer.pixels.get_height())==(640,480)
     offer = str(uuid.uuid4())
     secondary = ScreenReceiver(peer[5:], offer)
-    threading.Thread(target=secondary.run, daemon=True).start()
+    attempts = []
+    class TimeoutOnce(Wire):
+        def send(self, **event):
+            if event['type'] == 'video.feedback':
+                attempts.append(self)
+                if len(attempts) == 1:
+                    raise TimeoutError('connection_lost')
+            return super().send(**event)
     try:
-        until(lambda: secondary.window.get_visible() and secondary.pixels is not None)
-        assert not secondary.window.get_accept_focus()
-        assert (secondary.pixels.get_width(),secondary.pixels.get_height())==(640,480)
-        until(lambda:any(e['type']=='video.feedback' and e['frame_id']==601 for e in events))
+        with patch('screen_extension.Wire', TimeoutOnce):
+            threading.Thread(target=secondary.run, daemon=True).start()
+            until(lambda: secondary.window.get_visible() and secondary.pixels is not None)
+            assert not secondary.window.get_accept_focus()
+            assert (secondary.pixels.get_width(),secondary.pixels.get_height())==(640,480)
+            until(lambda:any(e['type']=='video.feedback' and e['frame_id']==601 for e in events))
+            assert len(attempts) == 2 and attempts[0] is not attempts[1]
+            assert attempts[0].socket.fileno() == -1 and secondary.wire is attempts[1]
+            assert [e['offer'] for e in events if e['type']=='display.extension.attach'] == [offer, offer]
+            print('PASS: feedback timeout on an idle display reattaches the same offer and resumes drawing')
         secondary.view.queue_draw()
         viewer.send_key('F9',True); viewer.send_key('F9',False)
         until(lambda:len([e for e in events if e.get('key')=='F9']) == 2)
