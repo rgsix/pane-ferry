@@ -382,9 +382,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private func writeWire(_ message: [String: Any]) { if let sink = wireSink { sink(message) } else { transport.send(message) } }
     var clipboardCopyGate = ClipboardCopyGate()
     private var clickCopyEnabled = false
-    private var clickGate = ClipboardClickGate()
+    private lazy var clipboardOrder = ClipboardOrder(board: controllerClipboard)
     private var clickPasteTimer: Timer?
-    private var clickPasteCount = 0
+    private var pasteWait: ClipboardOrder.Wait?
     private var clickPasteQueue: [[String: Any]] = []
     var clipboardBusy = false
     var clipboardReading = false
@@ -393,7 +393,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var clipboardWindow: UInt32?
     var clipboardTransfer: ClipboardBulkTransfer?
     var clipboardTimer: Timer?
-    var clipboardChangeCount = 0
     var bulk: ClipboardBulkTransfer { ClipboardBulkTransfer(native: options.native) }
     init(options: Options, clipboard: NSPasteboard = .general, applicationIcon: NSImage? = nil) {
         self.options = options
@@ -695,7 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private func beginClipboard(window: UInt32, timeout: TimeInterval, reading: Bool = false) -> UUID {
         clipboardWindow=window
         clipboardBusy = true; clipboardReading = reading
-        let job = UUID(); clipboardJob = job; clipboardChangeCount = controllerClipboard.changeCount
+        let job = UUID(); clipboardJob = job
         clipboardTimer?.invalidate()
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: timeout, repeats: false) { [weak self] _ in
             guard let self = self, self.clipboardJob == job else { return }; self.clipboardFailed()
@@ -703,6 +702,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return job
     }
     private func finishClipboard() {
+        if clipboardReading, let job = clipboardJob { clipboardOrder.cancel(job: job) }
         clipboardTransfer?.cancel(); clipboardTransfer=nil; clipboardWindow=nil
         clipboardJob = nil; clipboardTimer?.invalidate(); clipboardTimer = nil; clipboardBusy = false; clipboardReading = false
         if connected { statusItem?.button?.title = "PaneFerry · 已连接" }
@@ -716,28 +716,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         cancelClipboard(); NSSound.beep(); statusItem?.button?.title = "PaneFerry · 剪贴板操作失败"
     }
     private func resetClickCopy() {
+        clipboardOrder.cancel()
+        clearPasteWait()
+    }
+    private func clearPasteWait() {
         clickPasteTimer?.invalidate(); clickPasteTimer = nil
         clickPasteQueue.removeAll()
-        clickGate = ClipboardClickGate()
+        pasteWait = nil
     }
-    private func finishClickPaste(confirmed: Bool) {
-        guard clickPasteTimer != nil else { return }
+    private func checkPasteWait() {
+        guard let pasteWait else { return }
+        switch clipboardOrder.paste(wait: pasteWait) {
+        case .waiting: break
+        case .ready(let count): finishClickPaste(count: count)
+        case .cancelled: finishClickPaste(count: nil)
+        }
+    }
+    private func finishClickPaste(count: Int?) {
         let queued = clickPasteQueue
-        resetClickCopy()
+        clearPasteWait()
         // A local copy made *after* the paste gesture is not permission to
         // send the new contents. Still release queued keys and buttons.
-        let current = confirmed && controllerClipboard.changeCount == clickPasteCount
-        if !confirmed { NSSound.beep() }
+        if count == nil { NSSound.beep() }
         for message in queued {
-            if message["type"] as? String == "controller.paste" && !current { continue }
+            if message["type"] as? String == "controller.paste" && controllerClipboard.changeCount != count { continue }
             if let id = message["window_id"] as? UInt32, windows[id] == nil { continue }
             send(message)
         }
     }
-    private func pasteController(_ window: UInt32) {
+    private func pasteController(_ window: UInt32, count: Int) {
         do {
             guard capabilities.contains("clipboard.paste") else { throw ClipboardFailure.unsupported }
-            guard let payload = try ControllerClipboard.read(controllerClipboard) else { throw ClipboardFailure.unsupported }
+            guard controllerClipboard.changeCount == count,
+                  let payload = try ControllerClipboard.read(controllerClipboard),
+                  controllerClipboard.changeCount == count else { throw ClipboardFailure.unsupported }
             switch payload {
             case .text(let text): writeWire(["type":"clipboard.paste", "window_id":window, "text":text])
             case .bundle(let payload):
@@ -770,7 +782,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 clickPasteQueue.removeLast()
             }
             clickPasteQueue.append(message)
-            if clickPasteQueue.count >= 64 { finishClickPaste(confirmed: false) }
+            if clickPasteQueue.count >= 64 { finishClickPaste(count: nil) }
             return
         }
         if type == "input.pointer", message["pressed"] as? Bool == true, (message["button"] as? Int ?? 0) > 0,
@@ -788,20 +800,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             }
         }
         if type == "controller.paste", let window = message["window_id"] as? UInt32 {
-            let count = controllerClipboard.changeCount
-            let delay = clickGate.pasteDelay(count: count)
-            if delay > 0 {
-                // A fast Command-V must not overwrite a link that is still
-                // on its way back. Regular clicks never block host input.
-                clickPasteCount = count
+            switch clipboardOrder.paste() {
+            case .waiting(let wait):
+                // Another host may be receiving the link. Check only during
+                // this explicit paste, and release input in its original order.
+                pasteWait = wait
                 clickPasteQueue = [message]
-                clickPasteTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-                    self?.finishClickPaste(confirmed: false)
+                clickPasteTimer = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { [weak self] timer in
+                    guard let self else { timer.invalidate(); return }
+                    self.checkPasteWait()
                 }
-                return
+            case .ready(let count): pasteController(window, count: count)
+            case .cancelled: NSSound.beep()
             }
-            resetClickCopy()
-            pasteController(window)
             return
         }
         var wire = message
@@ -809,10 +820,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if type == "input.pointer", clickCopyEnabled, message["button"] as? Int == 1,
            let window = message["window_id"] as? UInt32, windows[window] != nil,
            let pressed = message["pressed"] as? Bool {
-            let count = controllerClipboard.changeCount
             if pressed {
-                clickGate.press(window: window, count: count)
-            } else if let id = clickGate.release(window: window, clicked: clicked, count: count) {
+                clipboardOrder.press(window: window)
+            } else if let id = clipboardOrder.release(window: window, clicked: clicked) {
                 wire["copy_request_id"] = id
             }
         }
@@ -822,7 +832,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             if ["clipboard.copy", "clipboard.cut"].contains(type), let id = message["request_id"] as? String,
                let window = message["window_id"] as? UInt32 {
                 let rich = capabilities.contains("clipboard.bundle")
-                _ = beginClipboard(window: window, timeout: rich ? 35 : 5, reading: true)
+                let job = beginClipboard(window: window, timeout: rich ? 35 : 5, reading: true)
+                do { try clipboardOrder.beginCopy(job: job, window: window, timeout: rich ? 345 : 5) }
+                catch { clipboardFailed(); return }
                 clipboardCopyGate.begin(id: id, window: window, timeout: rich ? 35 : 5)
                 if rich { wire["type"] = "clipboard.copy.bundle"; wire["cut"] = type == "clipboard.cut" }
             }
@@ -985,14 +997,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             guard clickCopyEnabled, let id = object["request_id"] as? String,
                   let number = unsignedInteger(object["window_id"]), number <= UInt32.max,
                   windows[UInt32(number)] != nil, object["text"] is String || object["text"] is NSNull else { return }
-            if clickGate.resolve(id: id, window: UInt32(number), text: object["text"] as? String,
-                                 count: controllerClipboard.changeCount, write: { [controllerClipboard] value in
-                controllerClipboard.clearContents()
-                controllerClipboard.setString(value, forType: .string)
-                return controllerClipboard.changeCount
-            }) {
-                clickPasteCount = controllerClipboard.changeCount
-                if clickGate.pasteDelay(count: clickPasteCount) == 0 { finishClickPaste(confirmed: true) }
+            if clipboardOrder.resolve(id: id, window: UInt32(number), text: object["text"] as? String) {
+                checkPasteWait()
             }
             return
         }
@@ -1000,10 +1006,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             guard let id = object["request_id"] as? String,
                   let number = unsignedInteger(object["window_id"]), number <= UInt32.max,
                   windows[UInt32(number)] != nil, let text = object["text"] as? String,
-                  let accepted = clipboardCopyGate.accept(id: id, window: UInt32(number), text: text) else { return }
-            if controllerClipboard.changeCount == clipboardChangeCount {
-                controllerClipboard.clearContents(); controllerClipboard.setString(accepted, forType: .string)
-            }
+                  let accepted = clipboardCopyGate.accept(id: id, window: UInt32(number), text: text),
+                  let job = clipboardJob else { return }
+            do {
+                let written = try clipboardOrder.finishCopy(job: job, window: UInt32(number)) {
+                    controllerClipboard.clearContents()
+                    guard controllerClipboard.setString(accepted, forType: .string) else { throw ClipboardFailure.invalid }
+                }
+                if !written { clipboardDeferred.removeAll() }
+            } catch { clipboardFailed(); return }
             finishClipboard(); return
         }
         if type == "clipboard.bundle" {
@@ -1026,7 +1037,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                     guard let self = self, self.connected, self.clipboardJob == job, self.windows[UInt32(number)] != nil else { return }
                     do {
                         let (directory, manifest) = try result.get()
-                        if self.controllerClipboard.changeCount == self.clipboardChangeCount { try ControllerClipboard.write(directory, manifest: manifest, to: self.controllerClipboard) }
+                        let written = try self.clipboardOrder.finishCopy(job: job, window: UInt32(number)) {
+                            try ControllerClipboard.write(directory, manifest: manifest, to: self.controllerClipboard)
+                        }
+                        if !written { self.clipboardDeferred.removeAll() }
                         self.finishClipboard()
                     } catch { self.clipboardFailed() }
                 }
@@ -1059,8 +1073,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case "window.created": updateWindow(object, create: true); attachParents()
         case "window.metadata": updateWindow(object, create: false); attachParents()
         case "window.destroyed":
-            clickGate.close(window: id)
-            if clickPasteQueue.first?["window_id"] as? UInt32 == id { resetClickCopy() }
+            clipboardOrder.cancel(window: id)
+            if clickPasteQueue.first?["window_id"] as? UInt32 == id { clearPasteWait() }
             if clipboardWindow == id { cancelClipboard() }
             windows.removeValue(forKey: id)?.closeLocally(); parents.removeValue(forKey: id)
             attachParents()

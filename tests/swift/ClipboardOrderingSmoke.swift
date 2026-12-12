@@ -3,7 +3,15 @@ import AppKit
 struct ClipboardOrderingSmoke {
     static func main() {
         _ = NSApplication.shared
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--paste-peer" {
+            let board = NSPasteboard(name: NSPasteboard.Name(CommandLine.arguments[2]))
+            guard case .waiting = ClipboardOrder(board: board).paste() else {
+                fatalError("a separate host process must observe the pending click")
+            }
+            return
+        }
         verifyButtonCopy()
+        verifySharedOrder()
         let board = NSPasteboard.withUniqueName(); defer { board.releaseGlobally() }
         let app = AppDelegate(options: Options(app: nil, session: "fixture", native: NativeRoute(peer: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", state: "/tmp/fixture", helper: "/tmp/fixture/bridge")), clipboard: board)
         app.capabilities = ["clipboard.copy", "clipboard.cut", "clipboard.paste", "clipboard.bundle"]
@@ -83,10 +91,10 @@ struct ClipboardOrderingSmoke {
         set("Mac A")
         press(); precondition(release() == nil, "old peers never receive new fields")
         event(["type":"session.started","clipboard_click":true])
-        var longPress = ClipboardClickGate()
-        longPress.press(window: window, count: board.changeCount, now: 10)
-        precondition(longPress.release(window: window, clicked: true, count: board.changeCount, now: 12.1) == nil)
-        precondition(longPress.pasteDelay(count: board.changeCount, now: 12.2) == 0)
+        let longPress = ClipboardOrder(board: board)
+        longPress.press(window: window, now: 10)
+        precondition(longPress.release(window: window, clicked: true, now: 12.1) == nil)
+        guard case .ready = longPress.paste(now: 12.2) else { fatalError("long press blocked paste") }
         precondition(release() == nil)
         press(); precondition(release(false) == nil, "synthetic mouse-up must not grant access")
         paste()
@@ -152,5 +160,57 @@ struct ClipboardOrderingSmoke {
         precondition(board.string(forType: .string) == "local after paste")
         host.closeLocally()
         print("PASS: private Mac pasteboard, browser button → immediate Ubuntu paste, local wins, ordering, replay and close")
+    }
+
+    static func verifySharedOrder() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.setString("old", forType: .string)
+        let browser = ClipboardOrder(board: board)
+        let editor = ClipboardOrder(board: board)
+        func click(_ session: ClipboardOrder) -> String {
+            session.press(window: 42)
+            return session.release(window: 42, clicked: true)!
+        }
+        let first = click(browser)
+        let second = click(editor)
+        precondition(!editor.resolve(id: first, window: 42, text: "wrong session"))
+        precondition(browser.resolve(id: first, window: 42, text: "first"))
+        precondition(editor.resolve(id: second, window: 42, text: "second"))
+        precondition(board.string(forType: .string) == "second")
+        let a = click(browser), b = click(editor)
+        precondition(editor.resolve(id: b, window: 42, text: "latest"))
+        precondition(!browser.resolve(id: a, window: 42, text: "stale"))
+        let options = Options(app: nil, session: "other", native: NativeRoute(peer: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            state: "/tmp/fixture", helper: "/tmp/fixture/bridge"))
+        let app = AppDelegate(options: options, clipboard: board)
+        app.capabilities = ["clipboard.paste"]
+        let host = HostedWindow(id: 42, width: 640, height: 480, revision: 1, scale: 1, popup: false, disconnect: {}) { _ in }
+        app.windows[42] = host
+        var sent: [[String: Any]] = []
+        app.wireSink = { sent.append($0) }
+        let link = click(browser)
+        app.send(["type":"controller.paste", "window_id":UInt32(42)])
+        precondition(sent.isEmpty)
+        precondition(browser.resolve(id: link, window: 42, text: "browser link"))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        precondition(sent.count == 1 && sent.first?["text"] as? String == "browser link")
+        let cancelled = click(browser)
+        app.send(["type":"controller.paste", "window_id":UInt32(42)])
+        browser.cancel()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        precondition(sent.count == 1 && !browser.resolve(id: cancelled, window: 42, text: "cancelled"))
+        host.closeLocally()
+        let job = UUID()
+        try! browser.beginCopy(job: job, window: 42, timeout: 5)
+        let peer = Process()
+        peer.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        peer.arguments = ["--paste-peer", board.name.rawValue]
+        try! peer.run()
+        peer.waitUntilExit()
+        browser.cancel(job: job)
+        precondition(peer.terminationStatus == 0)
+        print("PASS: shared order across sessions and host processes, out-of-order replies, fast paste and cancellation")
     }
 }
