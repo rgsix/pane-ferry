@@ -294,6 +294,35 @@ console.log('PASS: ordinary Wayland stays on its monitor; covered coordinates an
 }
 console.log('PASS: click-copy result requires the matching active native lease, focused window and idle local seat');
 
+for (const action of ['focus', 'pointer_target', 'local', 'locked', 'closed']) {
+    const f = fixture(true);
+    const previous = {...f.root, get_stable_sequence: () => 8};
+    f.display.focus_window = previous;
+    let complete;
+    const result = new Promise(resolve => { complete = resolve; });
+    const source = {root: previous, owner: ':source', clickCopies: new Map([
+        ['button', {windowId: 8, untilTaken: () => result, take() { complete(); return {text: 'link'}; }}],
+    ])};
+    f.bridge.leases.set('previous', source);
+    f.lease.clickCopies = new Map([['own', {untilTaken: () => assert.fail('cannot wait for our own RPC')} ]]);
+    const move = f.call(action === 'pointer_target' ? action : 'focus', {focus: true, button: 1});
+    assert.equal(move.replies.length, 0);
+    assert.equal(f.display.focus_window, previous);
+    const take = f.call('take_click_copy', {token: 'previous', window_id: 8, copy_request_id: 'button'}, ':source');
+    assert.deepEqual(take.replies, [{result: {text: 'link'}}]);
+    if (action === 'local') f.bridge.localPointer.localActive = () => true;
+    if (action === 'locked') f.main.sessionMode.isLocked = true;
+    if (action === 'closed') f.bridge.leases.delete('token');
+    await move.promise;
+    if (['focus', 'pointer_target'].includes(action)) {
+        assert.equal(f.display.focus_window, f.root);
+    } else {
+        assert.ok(move.replies[0].error);
+        assert.equal(f.display.focus_window, previous);
+    }
+}
+console.log('PASS: a second app waits for the click result before taking focus and rechecks local priority');
+
 {
     const f = fixture(true);
     Object.assign(f.lease, {preferDesktop: true, onDesktop: true, output: null, scale: 1});

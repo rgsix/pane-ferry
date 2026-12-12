@@ -92,6 +92,14 @@ export class ClickCopy {
         }
     }
 
+    // Only a different lease can wait here. The originating agent must
+    // remain free to collect this result, or let the existing timer expire.
+    untilTaken() {
+        if (this.closed) return null;
+        this.completion ??= new Promise(resolve => { this.settle = resolve; });
+        return this.completion;
+    }
+
     async changed(source) {
         const elapsed = GLib.get_monotonic_time() - this.started;
         if (this.closed || this.source || elapsed > (this.id ? 300000 : 2000000) ||
@@ -134,6 +142,8 @@ export class ClickCopy {
     destroy() {
         if (this.closed) return;
         this.closed = true;
+        this.settle?.();
+        this.settle = null;
         this.cancel.cancel();
         if (this.signal) this.selection.disconnect(this.signal);
         if (this.focusSignal) global.display.disconnect(this.focusSignal);

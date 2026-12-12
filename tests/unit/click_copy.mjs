@@ -92,7 +92,10 @@ for (const outcome of ['release', 'drag', 'other window', 'timeout', 'focus lost
 }
 {
     const click = begin();
+    const taken = click.untilTaken();
     advance(301);
+    await taken;
+    assert.equal(click.untilTaken(), null);
     assert.equal(click.take('id', 7).unchanged, true);
     assert.equal(click.take('id', 7).unchanged, undefined);
     clean();
@@ -105,9 +108,15 @@ for (const outcome of ['release', 'drag', 'other window', 'timeout', 'focus lost
     assert.equal(link.reads, 0);
     selection.emit(1, link);
     await flush();
+    let done = false;
+    const finished = click.untilTaken().then(() => { done = true; });
+    await flush();
+    assert.equal(done, false);
     assert.equal(click.take('unrelated', 7).text, undefined);
     assert.equal(click.take('id', 5).text, undefined);
     assert.equal(click.take('id', 7).text, 'https://example.org/中文');
+    await finished;
+    assert.ok(done);
     assert.equal(click.take('id', 7).text, undefined);
     assert.ok(link.stream.closed && link.reads === 1);
     clean();

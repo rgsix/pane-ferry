@@ -285,6 +285,17 @@ export default class PaneFerry extends Extension {
     requireIdleInput(discrete) {
         if (discrete !== null && this.localPointer.localActive(discrete)) throw new Error('local_input_active');
     }
+    pendingCopiesBeforeFocus(lease) {
+        const reads = [];
+        for (const other of this.leases.values()) {
+            if (other === lease || !other.clickCopies) continue;
+            for (const click of other.clickCopies.values()) {
+                const done = click.untilTaken();
+                if (done) reads.push(done);
+            }
+        }
+        return reads.length ? Promise.all(reads) : null;
+    }
     requireIdleFocus(lease) {
         if (this.scope(lease.root).includes(global.display.focus_window)) this.requireIdleInput(true);
     }
@@ -509,6 +520,16 @@ export default class PaneFerry extends Extension {
                     // A suppressed input must not reopen or move a private
                     // output. Check again if setup yielded to local input.
                     this.requireIdleInput(discrete);
+                    if (r.op === 'focus' || (r.op === 'pointer_target' && r.focus)) {
+                        const reads = this.pendingCopiesBeforeFocus(lease);
+                        if (reads) {
+                            await reads;
+                            if (Main.sessionMode.isLocked) throw new Error('desktop_locked');
+                            if (this.leases.get(r.token) !== lease || !this.windows().includes(lease.root))
+                                throw new Error('window_unavailable');
+                            this.requireIdleInput(discrete);
+                        }
+                    }
                     if (this.receiverScreen && discrete !== null) {
                         await this.prepareReceiverInput(lease, discrete);
                         this.requireIdleInput(discrete);
