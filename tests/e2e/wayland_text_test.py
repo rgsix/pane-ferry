@@ -79,7 +79,9 @@ def verify(env, pid, state, Bridge, wait, expect_method, delayed_paste=False, co
             # Opt-in only negotiates keyboard delivery. The bridge must not
             # insert text itself, and must bind the response to this client.
             keyboard = bridge.call(op='commit_text',window_id=wid,text='hello',allow_keyboard=True)
-            assert keyboard['result'] == {'method':'keyboard','window_id':wid,'pid':pid}, keyboard
+            serial = keyboard['result']['focus_serial']
+            assert keyboard['result'] == {'method':'keyboard','window_id':wid,'pid':pid,'focus_serial':serial}, keyboard
+            assert 'error' in bridge.call(op='keyboard_target',window_id=wid,pid=pid,focus_serial=serial+1)
             assert 'error' in bridge.call(op='keyboard_target',window_id=wid,pid=pid+1)
             assert bridge.call(op='keyboard_target',window_id=wid,pid=pid)['result']['ready']
             time.sleep(.15)

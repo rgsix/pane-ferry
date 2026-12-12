@@ -32,23 +32,27 @@ export class TextInput {
     constructor() {
         this.pending = Promise.resolve();
         this.closed = false;
+        this.focusSerial = 0;
+        this.focusSignal = global.display.connect('notify::focus-window', () => this.focusSerial++);
     }
 
     commit(window, text, valid, allowKeyboard = false) {
-        const job = this.pending.then(() => this.deliver(window, text, valid, allowKeyboard));
+        const serial = this.focusSerial;
+        const job = this.pending.then(() => this.deliver(window, text, valid, allowKeyboard, serial));
         this.pending = job.catch(() => {});
         return job;
     }
 
-    focused(window, valid) {
-        if (this.closed || !valid() || global.display.focus_window !== window || global.stage.get_key_focus())
+    focused(window, valid, serial = this.focusSerial) {
+        if (this.closed || serial !== this.focusSerial || !valid() ||
+            global.display.focus_window !== window || global.stage.get_key_focus())
             throw new Error('window_unavailable');
     }
 
-    async deliver(window, text, valid, allowKeyboard) {
+    async deliver(window, text, valid, allowKeyboard, serial) {
         await stageDrained();
         await drained();
-        this.focused(window, valid);
+        this.focused(window, valid, serial);
         if (Main.inputMethod.currentFocus) {
             // The controller already performed composition. Deliver the final
             // UTF-8 text through the compositor's text-input protocol, without
@@ -65,5 +69,7 @@ export class TextInput {
 
     destroy() {
         this.closed = true;
+        if (this.focusSignal) global.display.disconnect(this.focusSignal);
+        this.focusSignal = 0;
     }
 }

@@ -75,6 +75,48 @@ class TokenStore:
             raise ValueError('invalid authorization result')
 
 
+def printable_keys(data, group):
+    """Resolve the broker's actual XKB group, including non-US Shift levels."""
+    xkb = C.CDLL('libxkbcommon.so.0')
+    ptr, uint = C.c_void_p, C.c_uint32
+    signatures = {
+        'xkb_context_new': (ptr, [uint]), 'xkb_context_unref': (None, [ptr]),
+        'xkb_keymap_new_from_string': (ptr, [ptr, C.c_char_p, uint, uint]),
+        'xkb_keymap_unref': (None, [ptr]), 'xkb_keymap_num_layouts': (uint, [ptr]),
+        'xkb_keymap_mod_get_index': (uint, [ptr, C.c_char_p]),
+        'xkb_state_new': (ptr, [ptr]), 'xkb_state_unref': (None, [ptr]),
+        'xkb_state_update_mask': (uint, [ptr, uint, uint, uint, uint, uint, uint]),
+        'xkb_state_key_get_one_sym': (uint, [ptr, uint]),
+    }
+    for name, (result, args) in signatures.items():
+        function = getattr(xkb, name)
+        function.restype, function.argtypes = result, args
+    context = xkb.xkb_context_new(0)
+    keymap = state = None
+    try:
+        if not context:
+            raise RuntimeError('wayland_text_unavailable')
+        keymap = xkb.xkb_keymap_new_from_string(context, data, 1, 0)
+        if not keymap or not 0 <= group < xkb.xkb_keymap_num_layouts(keymap):
+            raise RuntimeError('wayland_text_unavailable')
+        state = xkb.xkb_state_new(keymap)
+        shift = xkb.xkb_keymap_mod_get_index(keymap, b'Shift')
+        if not state or shift >= 32:
+            raise RuntimeError('wayland_text_unavailable')
+        keys = {}
+        for shifted in (False, True):
+            xkb.xkb_state_update_mask(state, 1 << shift if shifted else 0, 0, 0, 0, 0, group)
+            for code in range(8, 256):
+                symbol = xkb.xkb_state_key_get_one_sym(state, code)
+                if 32 <= symbol <= 126 or symbol in (0xffe1, 0xffe3):
+                    keys.setdefault(symbol, (code, shifted))
+        return keys
+    finally:
+        if state: xkb.xkb_state_unref(state)
+        if keymap: xkb.xkb_keymap_unref(keymap)
+        if context: xkb.xkb_context_unref(context)
+
+
 class Eis:
     """Small runtime binding to system libei 1.x; all calls run on one thread."""
     POINTER, ABSOLUTE, KEYBOARD, SCROLL, BUTTON = 1, 2, 4, 16, 32
@@ -113,6 +155,23 @@ class Eis:
                 function.restype, function.argtypes = result, arguments
         self.waiting_ping = None
         self.pong = False
+        self.groups = {}
+        self.modifiers = {}
+        self.layout = None
+        layout_signatures = {
+            'ei_event_keyboard_get_xkb_group': (uint, [ptr]),
+            'ei_event_keyboard_get_xkb_mods_depressed': (uint, [ptr]),
+            'ei_event_keyboard_get_xkb_mods_latched': (uint, [ptr]),
+            'ei_event_keyboard_get_xkb_mods_locked': (uint, [ptr]),
+            'ei_device_keyboard_get_keymap': (ptr, [ptr]),
+            'ei_keymap_get_type': (integer, [ptr]), 'ei_keymap_get_fd': (integer, [ptr]),
+            'ei_keymap_get_size': (C.c_size_t, [ptr]),
+        }
+        self.can_map = all(hasattr(self.lib, name) for name in layout_signatures)
+        if self.can_map:
+            for name, (result, arguments) in layout_signatures.items():
+                function = getattr(self.lib, name)
+                function.restype, function.argtypes = result, arguments
         # The final zero is the varargs sentinel (promoted capability enums).
         self.lib.ei_seat_bind_capabilities.restype = None
         self.lib.ei_seat_bind_capabilities.argtypes = [ptr]
@@ -152,7 +211,10 @@ class Eis:
                     self.devices[device] = self.lib.ei_device_ref(device)
                 elif kind in (6, 7):  # DEVICE_REMOVED / PAUSED
                     self.active.discard(device)
+                    self.layout = None
                     if kind == 6:
+                        self.groups.pop(device, None)
+                        self.modifiers.pop(device, None)
                         # Removal resets the device's state. A short pause keeps
                         # it, so releases during a pause must be sent on resume.
                         self.held = {key: owners for key, owners in self.held.items() if key[0] != device}
@@ -165,6 +227,15 @@ class Eis:
                     self.lib.ei_device_start_emulating(device, self.sequence)
                     self.lib.ei_device_frame(device, self.lib.ei_now(self.context))
                     self.flush_releases(device)
+                elif kind == 9 and self.can_map:  # KEYBOARD_MODIFIERS
+                    group = self.lib.ei_event_keyboard_get_xkb_group(event)
+                    # NumLock on Mod2 does not affect printable non-keypad keys.
+                    self.modifiers[device] = (self.lib.ei_event_keyboard_get_xkb_mods_depressed(event) |
+                                              self.lib.ei_event_keyboard_get_xkb_mods_latched(event) |
+                                              (self.lib.ei_event_keyboard_get_xkb_mods_locked(event) & ~(1 << 4)))
+                    if self.groups.get(device) != group:
+                        self.groups[device] = group
+                        self.layout = None
             finally:
                 self.lib.ei_event_unref(event)
 
@@ -203,6 +274,42 @@ class Eis:
     def ready(self):
         return all(any(self.lib.ei_device_has_capability(d, cap) for d in self.active)
                    for cap in (self.KEYBOARD, self.ABSOLUTE, self.BUTTON, self.SCROLL))
+
+    def keyboard_layout(self):
+        device = self.device(self.KEYBOARD)
+        if self.layout and self.layout['device'] == device:
+            return self.layout
+        if device not in self.groups:
+            raise RuntimeError('wayland_text_unavailable')
+        keymap = self.lib.ei_device_keyboard_get_keymap(device)
+        if not keymap or self.lib.ei_keymap_get_type(keymap) != 1:
+            raise RuntimeError('wayland_text_unavailable')
+        size = self.lib.ei_keymap_get_size(keymap)
+        if not 0 < size <= 4 * 1024 * 1024:
+            raise RuntimeError('wayland_text_unavailable')
+        try:
+            data = os.pread(self.lib.ei_keymap_get_fd(keymap), size, 0)
+            keys = printable_keys(data, self.groups[device])
+        except (OSError, AttributeError) as error:
+            raise RuntimeError('wayland_text_unavailable') from error
+        self.layout = {'device': device, 'revision': time.monotonic_ns(), 'keys': keys}
+        return self.layout
+
+    def text_stroke(self, request):
+        # A single broker request owns the entire chord, including cleanup.
+        self.dispatch()
+        if (self.disconnected or not self.layout or request['revision'] != self.layout['revision'] or
+                self.layout['device'] not in self.active or any(key for _, _, key in self.held)):
+            raise RuntimeError('wayland_text_unavailable')
+        device, owner = self.layout['device'], request['owner']
+        if self.modifiers.get(device):
+            raise RuntimeError('wayland_text_unavailable')
+        try:
+            for code in request['codes']:
+                self.press(owner, device, code - 8, True, True)
+        finally:
+            for code in reversed(request['codes']):
+                self.press(owner, device, code - 8, False, True)
 
     def press(self, owner, device, code, pressed, key):
         identity = (device, code, key)
@@ -485,15 +592,20 @@ class Portal:
                 raise RuntimeError({'pending': 'desktop_authorization_pending',
                     'denied': 'desktop_authorization_denied', 'paused': 'desktop_input_paused'}
                     .get(self.status, 'desktop_input_unavailable'))
-            if kind == 'sync':
+            if kind in ('sync', 'keyboard.layout'):
                 try:
                     self.eis.sync()
+                    if kind == 'keyboard.layout':
+                        layout = self.eis.keyboard_layout()
+                        return {'status': self.status, 'revision': layout['revision'], 'keys': layout['keys']}
                 except RuntimeError:
                     if self.eis.disconnected:
                         self.fail('unavailable')
                     elif not self.eis.ready():
                         self.status = 'paused'
                     raise
+            elif kind == 'text.stroke':
+                self.eis.text_stroke(request)
             else:
                 self.eis.send(request)
         return {'status': self.status}
@@ -525,11 +637,17 @@ def main():
                 try:
                     request = json.loads(line)
                     kind = request['type']
-                    if kind not in ('ensure', 'status', 'release', 'button.release', 'pointer', 'key', 'sync'):
+                    if kind not in ('ensure', 'status', 'release', 'button.release', 'pointer', 'key', 'sync',
+                                    'keyboard.layout', 'text.stroke'):
                         raise ValueError('invalid command')
-                    if kind in ('release', 'button.release', 'pointer', 'key'):
+                    if kind in ('release', 'button.release', 'pointer', 'key', 'text.stroke'):
                         if type(request['owner']) is not int or not 0 < request['owner'] < 2**64:
                             raise ValueError('invalid owner')
+                    if kind == 'text.stroke':
+                        codes = request['codes']
+                        if (type(request['revision']) is not int or not isinstance(codes, list) or
+                                not 1 <= len(codes) <= 3 or any(type(c) is not int or not 8 <= c <= 255 for c in codes)):
+                            raise ValueError('invalid text stroke')
                     if kind == 'button.release' and (type(request['button']) is not int or request['button'] not in BUTTON_CODES):
                         raise ValueError('invalid button')
                     if kind in ('pointer', 'key'):
@@ -544,7 +662,8 @@ def main():
                     reply = portal.handle(request)
                 except Exception as error:
                     code = str(error)
-                    if code not in ('desktop_authorization_pending', 'desktop_authorization_denied', 'desktop_input_paused'):
+                    if code not in ('desktop_authorization_pending', 'desktop_authorization_denied', 'desktop_input_paused',
+                                    'wayland_text_unavailable'):
                         code = 'desktop_input_unavailable'
                     reply = {'status': portal.status, 'error': code}
                 sys.stdout.write(json.dumps(reply) + '\n')

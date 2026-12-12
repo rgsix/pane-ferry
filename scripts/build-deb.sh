@@ -84,7 +84,7 @@ Priority: optional
 Maintainer: chenrgSix <chenrgSix@users.noreply.github.com>
 Homepage: https://github.com/chenrgSix/pane-ferry
 Installed-Size: $size
-Depends: $shlibs, python3 (>= 3.10), python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-pipewire, gstreamer1.0-tools, pulseaudio-utils, xvfb, openbox, xauth, dbus-x11, xdg-dbus-proxy, libei1, libx11-6, xdg-desktop-portal
+Depends: $shlibs, python3 (>= 3.10), python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-pipewire, gstreamer1.0-tools, pulseaudio-utils, xvfb, openbox, xauth, dbus-x11, xdg-dbus-proxy, libei1, libxkbcommon0, libx11-6, xdg-desktop-portal
 Recommends: xdg-desktop-portal-gnome, gnome-shell-extension-prefs
 Description: PaneFerry graphical application sharing between Mac and Ubuntu
  Pair devices and use remote applications in native windows over QUIC.

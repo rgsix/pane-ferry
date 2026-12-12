@@ -1437,7 +1437,8 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
     notify.set_nonblocking(true)?;
     let mut out = output::Output::new(out)?;
     let feedback = out.feedback_handle();
-    thread::spawn(move || read_requests(input, tx, notify, |id| feedback.acknowledge(id)));
+    let reader =
+        thread::spawn(move || read_requests(input, tx, notify, |id| feedback.acknowledge(id)));
     match rx.recv_timeout(Duration::from_secs(10))? {
         Request::Hello { version: 1 } => {}
         _ => bail!("hello version 1 required"),
@@ -1530,6 +1531,12 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                             retry_windows.insert(id);
                             b.refresh_window(id);
                         }
+                    }
+                    if b.text_pending()
+                        && (reader.is_finished()
+                            || matches!(pending_request, Some(Request::Detach {})))
+                    {
+                        break;
                     }
                     if let Err(error) = b.pump_text() {
                         eprintln!("controller text delivery failed: {error}");

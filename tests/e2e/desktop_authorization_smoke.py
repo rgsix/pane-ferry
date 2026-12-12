@@ -33,6 +33,12 @@ SERVICE = 'org.freedesktop.portal.Desktop'
 PATH = '/org/freedesktop/portal/desktop'
 REMOTE = 'org.freedesktop.portal.RemoteDesktop'
 APP_ID = 'io.lanremoteapp.Agent'
+KEYMAP = b'''xkb_keymap {
+    xkb_keycodes { include "evdev+aliases(qwerty)" };
+    xkb_types { include "complete" };
+    xkb_compatibility { include "complete" };
+    xkb_symbols { include "pc+us+de:2" };
+};\0'''
 
 
 def until(predicate, message):
@@ -64,6 +70,9 @@ class Receiver:
             'eis_seat_new_device': (p, [p]), 'eis_device_configure_type': (None, [p, i]),
             'eis_device_configure_name': (None, [p, C.c_char_p]),
             'eis_device_configure_capability': (None, [p, i]),
+            'eis_device_new_keymap': (p, [p, i, i, C.c_size_t]),
+            'eis_keymap_add': (None, [p]), 'eis_keymap_unref': (p, [p]),
+            'eis_device_keyboard_send_xkb_modifiers': (None, [p, u, u, u, u]),
             'eis_device_new_region': (p, [p]), 'eis_region_set_size': (None, [p, u, u]),
             'eis_region_set_offset': (None, [p, u, u]),
             'eis_region_set_physical_scale': (None, [p, d]), 'eis_region_add': (None, [p]),
@@ -133,6 +142,14 @@ class Receiver:
             self.lib.eis_device_configure_name(device, b'test-input')
             for capability in capabilities:
                 self.lib.eis_device_configure_capability(device, capability)
+            if 4 in capabilities:
+                with tempfile.TemporaryFile() as file:
+                    file.write(KEYMAP)
+                    file.flush()
+                    layout = self.lib.eis_device_new_keymap(device, 1, file.fileno(), len(KEYMAP))
+                    assert layout
+                    self.lib.eis_keymap_add(layout)
+                    self.lib.eis_keymap_unref(layout)
             if 2 in capabilities:
                 region = self.lib.eis_device_new_region(device)
                 self.lib.eis_region_set_offset(region, 0, 0)
@@ -141,6 +158,8 @@ class Receiver:
                 self.lib.eis_region_add(region)
             self.lib.eis_device_add(device)
             self.lib.eis_device_resume(device)
+            if 4 in capabilities:
+                self.lib.eis_device_keyboard_send_xkb_modifiers(device, 0, 0, 0, 0)
             self.devices.append(device)
 
 
@@ -291,6 +310,28 @@ with tempfile.TemporaryDirectory(prefix='paneferry-portal-test-') as temporary:
     until(lambda: fixture.receiver.events == [('key', 30, True)], 'shared key ownership')
     helper.call(type='release', owner=2)
     until(lambda: fixture.receiver.events[-1:] == [('key', 30, False)], 'last owner key release')
+    us = helper.call(type='keyboard.layout')
+    assert us.get('keys', {}).get('121') == [29, False], us
+    keyboard = fixture.receiver.devices[0]
+    fixture.receiver.lib.eis_device_keyboard_send_xkb_modifiers(keyboard, 0, 0, 0, 1)
+    fixture.receiver.dispatch()
+    de = helper.call(type='keyboard.layout')
+    assert de['revision'] != us['revision'] and de['keys']['121'] == [52, False], de
+    assert de['keys']['89'] == [52, True] and '64' not in de['keys']  # @ requires AltGr.
+    assert helper.call(type='text.stroke', owner=1, revision=us['revision'],
+                       codes=[29])['error'] == 'wayland_text_unavailable'
+    assert 'error' not in helper.call(type='text.stroke', owner=1, revision=de['revision'], codes=[50, 52])
+    assert 'error' not in helper.call(type='sync')
+    assert fixture.receiver.events[2:] == [('key', 42, True), ('key', 44, True),
+                                           ('key', 44, False), ('key', 42, False)]
+    fixture.receiver.lib.eis_device_keyboard_send_xkb_modifiers(keyboard, 128, 0, 0, 1)
+    fixture.receiver.dispatch()
+    helper.call(type='sync')
+    assert helper.call(type='text.stroke', owner=1, revision=de['revision'],
+                       codes=[52])['error'] == 'wayland_text_unavailable'
+    fixture.receiver.lib.eis_device_keyboard_send_xkb_modifiers(keyboard, 0, 0, 0, 1)
+    fixture.receiver.dispatch()
+    print('PASS: EIS keymap, US → German layout switch, stale stroke rejection and Shift release')
     for pressed in (True, False):
         assert 'error' not in helper.call(type='pointer', owner=3, x=180, y=130, button=1, pressed=pressed)
     helper.call(type='pointer', owner=3, x=180, y=130, button=4, pressed=False)

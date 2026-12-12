@@ -1,8 +1,13 @@
 //! Keyboard delivery when the focused client has no Wayland text-input object.
 //! Use the existing authorized EIS lease. No clipboard writes or layout changes.
+use crate::desktop_input::Lease;
 use anyhow::{ensure, Context, Result};
-use paneferry_backend_x11::{Backend as X11, DesktopInput};
-use std::collections::HashMap;
+use paneferry_backend_x11::DesktopInput;
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 const UNAVAILABLE: &str = "wayland_text_unavailable";
 
@@ -24,9 +29,9 @@ fn webkit_gtk(pid: u32) -> bool {
     })
 }
 
-fn plan(text: &str, keys: &HashMap<u8, (u8, bool)>, unicode: bool) -> Result<Vec<Vec<Stroke>>> {
-    let key = |byte| {
-        let &(key, shift) = keys.get(&byte).context(UNAVAILABLE)?;
+fn plan(text: &str, keys: &HashMap<u16, (u8, bool)>, unicode: bool) -> Result<Vec<Vec<Stroke>>> {
+    let key = |byte: u8| {
+        let &(key, shift) = keys.get(&u16::from(byte)).context(UNAVAILABLE)?;
         Ok::<_, anyhow::Error>(Stroke {
             key,
             shift,
@@ -36,7 +41,6 @@ fn plan(text: &str, keys: &HashMap<u8, (u8, bool)>, unicode: bool) -> Result<Vec
     // Validate the complete commit before the first press. Never synthesize
     // Return, Tab, Escape or other commands from committed text.
     let mut strokes = Vec::new();
-    let mut count = 0;
     for ch in text.chars() {
         ensure!(!ch.is_control(), UNAVAILABLE);
         let sequence = if ch.is_ascii() {
@@ -56,69 +60,86 @@ fn plan(text: &str, keys: &HashMap<u8, (u8, bool)>, unicode: bool) -> Result<Vec
             sequence.push(key(b' ')?);
             sequence
         };
-        count += sequence.len();
-        ensure!(count <= 512, UNAVAILABLE);
         strokes.push(sequence);
     }
     Ok(strokes)
 }
 
-fn send_stroke(
-    stroke: Stroke,
-    shift: u8,
-    control: u8,
-    mut send: impl FnMut(u8, bool) -> Result<()>,
-) -> Result<()> {
-    let mut held = Vec::with_capacity(3);
-    let mut result = (|| {
-        for code in [
-            stroke.control.then_some(control),
-            stroke.shift.then_some(shift),
-            Some(stroke.key),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            send(code, true)?;
-            held.push(code);
-        }
-        Ok(())
-    })();
-    for code in held.into_iter().rev() {
-        result = result.and(send(code, false));
-    }
-    result
+#[derive(Deserialize)]
+struct Layout {
+    revision: u64,
+    keys: HashMap<u16, (u8, bool)>,
 }
 
-pub(super) fn commit(
-    input: &dyn DesktopInput,
-    keymap: &X11,
-    pid: u32,
-    text: &str,
-    check: impl Fn() -> Result<()>,
-) -> Result<()> {
-    let keys = keymap.printable_keys()?;
-    let steps = plan(text, &keys, !text.is_ascii() && webkit_gtk(pid))?;
-    let shift = keymap.keycode(0xffe1)?;
-    let control = keymap.keycode(0xffe3)?;
-    let mut budget = 0;
-    for sequence in steps {
-        if budget < sequence.len() {
+/// The whole commit is checked up front. Yield between characters so a long
+/// IME commit cannot monopolize the control loop or be split inside Ctrl+Shift+U.
+pub(super) struct Delivery {
+    pub window: u32,
+    pub pid: u32,
+    pub focus_serial: Option<u64>,
+    revision: u64,
+    shift: u8,
+    control: u8,
+    sequences: std::vec::IntoIter<Vec<Stroke>>,
+}
+
+impl Delivery {
+    pub fn new(
+        input: &Lease,
+        window: u32,
+        pid: u32,
+        focus_serial: Option<u64>,
+        text: &str,
+    ) -> Result<Self> {
+        let layout: Layout =
+            serde_json::from_value(input.keyboard_layout()?).context(UNAVAILABLE)?;
+        let steps = plan(text, &layout.keys, !text.is_ascii() && webkit_gtk(pid))?;
+        let modifier = |symbol| {
+            let &(code, shifted) = layout.keys.get(&symbol).context(UNAVAILABLE)?;
+            ensure!(!shifted, UNAVAILABLE);
+            Ok::<_, anyhow::Error>(code)
+        };
+        Ok(Self {
+            window,
+            pid,
+            focus_serial,
+            revision: layout.revision,
+            shift: modifier(0xffe1)?,
+            control: modifier(0xffe3)?,
+            sequences: steps.into_iter(),
+        })
+    }
+
+    pub fn pump(&mut self, input: &Lease, check: impl Fn() -> Result<()>) -> Result<bool> {
+        let remaining = self.drain(|revision, codes| input.text_stroke(revision, codes, &check))?;
+        if !remaining {
             input.sync()?;
-            check()?;
-            budget = 16;
         }
-        budget -= sequence.len();
-        for stroke in sequence {
-            if let Err(error) =
-                send_stroke(stroke, shift, control, |code, down| input.key(code, down))
-            {
-                input.release_all();
-                return Err(error);
+        Ok(remaining)
+    }
+
+    fn drain(&mut self, mut send: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<bool> {
+        let started = Instant::now();
+        let mut count = 0;
+        for sequence in self.sequences.by_ref() {
+            count += sequence.len();
+            for stroke in sequence {
+                let mut codes = Vec::with_capacity(3);
+                if stroke.control {
+                    codes.push(self.control);
+                }
+                if stroke.shift {
+                    codes.push(self.shift);
+                }
+                codes.push(stroke.key);
+                send(self.revision, &codes)?;
+            }
+            if count >= 16 || started.elapsed() >= Duration::from_millis(8) {
+                break;
             }
         }
+        Ok(!self.sequences.as_slice().is_empty())
     }
-    input.sync()
 }
 
 #[cfg(test)]
@@ -127,9 +148,9 @@ mod tests {
 
     #[test]
     fn preflight_is_atomic_and_understands_shift_and_gtk_unicode() {
-        let mut keys: HashMap<_, _> = (32..=126).map(|k| (k, (k, false))).collect();
-        keys.insert(b'A', (b'a', true));
-        keys.insert(b':', (b';', true));
+        let mut keys = ascii();
+        keys.insert(u16::from(b'A'), (b'a', true));
+        keys.insert(u16::from(b':'), (b';', true));
         let strokes = plan("A:中🙂", &keys, true).unwrap();
         assert_eq!(
             strokes[0][0],
@@ -151,32 +172,70 @@ mod tests {
         );
         assert!(plan("prefix🙂", &keys, false).is_err());
         assert!(plan("prefix\n", &keys, true).is_err());
-        assert!(plan(&"z".repeat(513), &keys, true).is_err());
-        keys.remove(&b'2');
+        keys.remove(&u16::from(b'2'));
         assert!(plan("prefix中", &keys, true).is_err());
     }
 
+    fn ascii() -> HashMap<u16, (u8, bool)> {
+        (32..=126).map(|k| (u16::from(k), (k, false))).collect()
+    }
+
+    fn delivery(text: &str) -> Delivery {
+        Delivery {
+            window: 1,
+            pid: 2,
+            focus_serial: Some(3),
+            revision: 4,
+            shift: 50,
+            control: 37,
+            sequences: plan(text, &ascii(), true).unwrap().into_iter(),
+        }
+    }
+
     #[test]
-    fn failed_key_down_releases_both_modifiers() {
-        let mut events = Vec::new();
-        let result = send_stroke(
-            Stroke {
-                key: 30,
-                shift: true,
-                control: true,
-            },
-            50,
-            37,
-            |k, down| {
-                events.push((k, down));
-                ensure!(k != 30, "injection failed");
-                Ok(())
-            },
-        );
+    fn broker_mapping_preserves_active_layout_and_modifiers() {
+        let layout: Layout = serde_json::from_value(serde_json::json!({
+            "status":"ready", "revision":1, "keys":{"121":[52,false],"89":[52,true],"65505":[50,false]}
+        })).unwrap();
+        let steps = plan("yY", &layout.keys, false).unwrap();
+        assert_eq!(steps[0][0].key, 52);
+        assert!(steps[1][0].shift);
+        assert_eq!(layout.keys[&0xffe1], (50, false));
+    }
+
+    #[test]
+    fn coalesced_unicode_yields_only_after_complete_characters() {
+        let mut job = delivery(&"中".repeat(100));
+        let mut output = Vec::new();
+        loop {
+            let more = job
+                .drain(|revision, codes| {
+                    assert_eq!(revision, 4);
+                    if codes.last() == Some(&b'u') {
+                        assert_eq!(codes, &[37, 50, b'u']);
+                    }
+                    output.push(*codes.last().unwrap());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(output.len() % 6, 0);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(output, b"u4e2d ".repeat(100));
+    }
+
+    #[test]
+    fn target_loss_stops_before_the_next_stroke() {
+        let mut job = delivery("a中b");
+        let mut sent = Vec::new();
+        let result = job.drain(|_, codes| {
+            ensure!(sent.is_empty(), "window_unavailable");
+            sent.push(codes.to_vec());
+            Ok(())
+        });
         assert!(result.is_err());
-        assert_eq!(
-            events,
-            [(37, true), (50, true), (30, true), (50, false), (37, false)]
-        );
+        assert_eq!(sent, vec![vec![b'a']]);
     }
 }

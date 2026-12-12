@@ -29,7 +29,7 @@ struct Broker {
     status: &'static str,
     checked: Instant,
 }
-struct Lease {
+pub struct Lease {
     inner: Arc<Inner>,
     owner: u64,
 }
@@ -41,7 +41,7 @@ impl Manager {
             next: AtomicU64::new(1),
         }))
     }
-    pub fn lease(&self) -> Arc<dyn DesktopInput> {
+    pub fn lease(&self) -> Arc<Lease> {
         Arc::new(Lease {
             inner: self.0.clone(),
             owner: self.0.next.fetch_add(1, Ordering::Relaxed),
@@ -70,11 +70,16 @@ impl Broker {
             checked: Instant::now(),
         })
     }
-    fn call(&mut self, request: Value) -> Result<&'static str> {
+    fn exchange(&mut self, request: Value) -> Result<Value> {
         serde_json::to_writer(self.stream.get_mut(), &request)?;
         self.stream.get_mut().write_all(b"\n")?;
         let line = read_line_limit(&mut self.stream, 4096)?.context("input broker ended")?;
-        let value: Value = serde_json::from_slice(&line)?;
+        Ok(serde_json::from_slice(&line)?)
+    }
+    fn call(&mut self, request: Value) -> Result<Value> {
+        let value = self
+            .exchange(request)
+            .context("input broker transport failed")?;
         let status = match value["status"].as_str() {
             Some("ready") => "ready",
             Some("pending") => "pending",
@@ -91,11 +96,12 @@ impl Broker {
                     "desktop_authorization_pending" => "desktop_authorization_pending",
                     "desktop_authorization_denied" => "desktop_authorization_denied",
                     "desktop_input_paused" => "desktop_input_paused",
+                    "wayland_text_unavailable" => "wayland_text_unavailable",
                     _ => "desktop_input_unavailable",
                 }
             );
         }
-        Ok(status)
+        Ok(value)
     }
 }
 impl Drop for Broker {
@@ -110,6 +116,43 @@ impl Drop for Broker {
 }
 impl Lease {
     fn call(&self, request: Value, create: bool) -> Result<&'static str> {
+        self.with_broker(create, |broker| {
+            broker.call(request)?;
+            Ok(broker.status)
+        })
+    }
+
+    pub fn keyboard_layout(&self) -> Result<Value> {
+        self.with_broker(false, |broker| {
+            broker.call(json!({"type":"keyboard.layout"}))
+        })
+    }
+
+    pub fn text_stroke(
+        &self,
+        revision: u64,
+        codes: &[u8],
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        // Another session must not interleave a click/key between the target
+        // check and the matching chord. Never activate a window from check().
+        self.with_broker(false, |broker| {
+            broker.call(json!({"type":"sync"}))?;
+            if broker.status != "ready" {
+                bail!("desktop_input_unavailable")
+            }
+            check()?;
+            broker.call(json!({"type":"text.stroke","owner":self.owner,
+                "revision":revision,"codes":codes}))?;
+            Ok(())
+        })
+    }
+
+    fn with_broker<T>(
+        &self,
+        create: bool,
+        operation: impl FnOnce(&mut Broker) -> Result<T>,
+    ) -> Result<T> {
         let mut slot = self.inner.broker.lock().unwrap();
         if slot
             .as_mut()
@@ -119,7 +162,7 @@ impl Lease {
         }
         if slot.is_none() {
             if !create {
-                return Ok("unavailable");
+                bail!("desktop_input_unavailable")
             }
             *slot = Some(
                 Broker::start(&self.inner.runtime)
@@ -127,10 +170,10 @@ impl Lease {
             );
         }
         let broker = slot.as_mut().unwrap();
-        let result = broker.call(request);
+        let result = operation(broker);
         if result
             .as_ref()
-            .is_err_and(|e| !e.to_string().starts_with("desktop_"))
+            .is_err_and(|e| e.to_string() == "input broker transport failed")
         {
             // Never replay a possibly delivered event after an ambiguous failure.
             *slot = None;
@@ -246,6 +289,28 @@ mod tests {
             3
         );
     }
+    #[test]
+    fn focus_failure_stops_the_chord_and_preserves_the_shared_broker() {
+        let (manager, reader) = fixture();
+        let lease = manager.lease();
+        let error = lease
+            .text_stroke(12, &[50, 38], || bail!("window_unavailable"))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "window_unavailable");
+        lease.text_stroke(13, &[50, 52], || Ok(())).unwrap();
+        drop(lease);
+        drop(manager);
+        assert_eq!(
+            reader.join().unwrap(),
+            [
+                json!({"type":"sync"}),
+                json!({"type":"sync"}),
+                json!({"type":"text.stroke","owner":1,"revision":13,"codes":[50,52]}),
+                json!({"type":"release","owner":1}),
+            ]
+        );
+    }
+
     #[test]
     fn disconnect_cleanup_does_not_start_or_authorize_a_helper() {
         let manager = Manager::new(PathBuf::from("/unused-fixture"));

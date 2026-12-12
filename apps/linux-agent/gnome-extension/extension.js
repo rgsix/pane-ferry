@@ -656,15 +656,16 @@ export default class PaneFerry extends Extension {
                                     this.scope(lease.root, !!lease.canvas).includes(w);
                             }, r.allow_keyboard === true);
                             result = method === 'keyboard'
-                                ? {method, window_id: w.get_stable_sequence(), pid: w.get_pid()} : {method};
+                                ? {method, window_id: w.get_stable_sequence(), pid: w.get_pid(),
+                                    focus_serial: this.textInput.focusSerial} : {method};
                         } else if (r.op === 'keyboard_target') {
                             // Recheck without activating a window. A local focus change
                             // while preparing a key sequence must abort delivery.
-                            this.textInput.focused(w, () => w.get_pid() === r.pid);
+                            this.textInput.focused(w, () => w.get_pid() === r.pid, r.focus_serial);
                             const modifiers = global.get_pointer()[2];
                             const mask = Clutter.ModifierType;
                             if (Main.inputMethod.currentFocus || modifiers & (mask.CONTROL_MASK | mask.MOD1_MASK |
-                                mask.SUPER_MASK | mask.SHIFT_MASK | mask.LOCK_MASK))
+                                mask.SUPER_MASK | mask.SHIFT_MASK | mask.LOCK_MASK | mask.MOD5_MASK))
                                 throw new Error('wayland_text_unavailable');
                             result = {ready: true};
                         } else if (r.op === 'set_text') {

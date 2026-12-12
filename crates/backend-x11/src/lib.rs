@@ -1182,30 +1182,6 @@ impl Backend {
         self.conn.flush()?;
         Ok(())
     }
-    /// Resolve the actual unshifted and Shift levels, excluding AltGr and
-    /// alternate groups. Never guess a physical key from an ASCII offset.
-    pub fn printable_keys(&self) -> Result<HashMap<u8, (u8, bool)>> {
-        let setup = self.conn.setup();
-        let min = setup.min_keycode;
-        let map = self
-            .conn
-            .get_keyboard_mapping(min, setup.max_keycode - min + 1)?
-            .reply()?;
-        let mut keys = HashMap::new();
-        for (index, levels) in map
-            .keysyms
-            .chunks(usize::from(map.keysyms_per_keycode).max(1))
-            .enumerate()
-        {
-            for (level, &sym) in levels.iter().take(2).enumerate() {
-                if (32..=126).contains(&sym) {
-                    keys.entry(sym as u8)
-                        .or_insert((min + index as u8, level == 1));
-                }
-            }
-        }
-        Ok(keys)
-    }
     pub fn keycode(&self, keysym: u32) -> Result<u8> {
         let setup = self.conn.setup();
         let min = setup.min_keycode;

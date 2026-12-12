@@ -331,7 +331,8 @@ pub struct Backend {
     rpc: RefCell<AsyncRpc>,
     root_alive: bool,
     target: Target,
-    input: Arc<dyn DesktopInput>,
+    input: Arc<crate::desktop_input::Lease>,
+    typing: Option<keyboard::Delivery>,
     keymap: X11,
     windows: HashMap<u32, Window>,
     infos: HashMap<u32, Info>,
@@ -350,7 +351,7 @@ pub struct Backend {
 impl Backend {
     pub fn connect(
         target: Target,
-        input: Arc<dyn DesktopInput>,
+        input: Arc<crate::desktop_input::Lease>,
         desktop: &crate::discovery::Desktop,
         scale: u8,
         scene: Option<paneferry_protocol::SceneSize>,
@@ -425,6 +426,7 @@ impl Backend {
             target,
             input,
             keymap,
+            typing: None,
             windows,
             infos,
             streams: RefCell::new(HashMap::new()),
@@ -1184,13 +1186,27 @@ impl WindowBackend for Backend {
         self.input.release_all();
     }
     fn text_pending(&self) -> bool {
-        self.copied.is_some()
+        self.copied.is_some() || self.typing.is_some()
     }
     fn cancel_text(&mut self) {
         self.copied = None;
+        self.typing = None;
         *self.clicks.get_mut() = Default::default();
     }
     fn pump_text(&mut self) -> Result<()> {
+        if let Some(mut delivery) = self.typing.take() {
+            let (id, pid, serial) = (delivery.window, delivery.pid, delivery.focus_serial);
+            let more = delivery.pump(&self.input, || {
+                let target = self.rpc.borrow_mut().call(json!({
+                    "op":"keyboard_target","window_id":id,"pid":pid,"focus_serial":serial
+                }))?;
+                anyhow::ensure!(target["ready"] == true, "window_unavailable");
+                Ok(())
+            })?;
+            if more {
+                self.typing = Some(delivery);
+            }
+        }
         Ok(())
     }
     fn commit_text(&mut self, window: u32, text: String) -> Result<()> {
@@ -1219,14 +1235,18 @@ impl WindowBackend for Backend {
             if self.scene.is_none() && (id != window || self.known(window)?.pid != pid) {
                 bail!("window_unavailable")
             }
-            keyboard::commit(self.input.as_ref(), &self.keymap, pid, &text, || {
-                self.ready()?;
-                let target = self.rpc.borrow_mut().call(json!({
-                    "op":"keyboard_target","window_id":id,"pid":pid
-                }))?;
-                anyhow::ensure!(target["ready"] == true, "window_unavailable");
-                Ok(())
-            })?;
+            let serial = response["focus_serial"].as_u64();
+            if self.target.info.bridge_version >= 17 && serial.is_none() {
+                bail!("window_unavailable")
+            }
+            self.typing = Some(keyboard::Delivery::new(
+                &self.input,
+                id,
+                pid,
+                serial,
+                &text,
+            )?);
+            self.pump_text()?;
         }
         Ok(())
     }

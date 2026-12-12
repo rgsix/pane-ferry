@@ -15,6 +15,29 @@ spec.loader.exec_module(module)
 
 
 class AuthorizationTests(unittest.TestCase):
+    def test_text_stroke_cleans_up_modifiers_and_stops_on_layout_change(self):
+        eis = module.Eis.__new__(module.Eis)
+        eis.dispatch = lambda: None
+        eis.disconnected, eis.active, eis.held, eis.modifiers = False, {10}, {}, {}
+        eis.layout = {'device': 10, 'revision': 1}
+        events = []
+
+        def press(owner, device, code, down, key):
+            events.append((code, down))
+            if code == 22 and down:
+                raise RuntimeError('input failed')
+
+        eis.press = press
+        request = {'owner': 1, 'revision': 1, 'codes': [37, 50, 30]}
+        with self.assertRaisesRegex(RuntimeError, 'input failed'):
+            eis.text_stroke(request)
+        self.assertEqual(events, [(29, True), (42, True), (22, True),
+                                  (22, False), (42, False), (29, False)])
+        eis.layout = None
+        with self.assertRaisesRegex(RuntimeError, 'wayland_text_unavailable'):
+            eis.text_stroke(request)
+        self.assertEqual(len(events), 6)
+
     def test_sync_pong_disconnect_timeout_and_cleanup(self):
         class Native:
             def __init__(self): self.events = []
