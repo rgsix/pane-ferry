@@ -62,6 +62,34 @@ const begin = (valid = () => true) => new ClickCopy('id', 7, valid);
 function clean() {
     assert.equal(selection.listeners.size + display.listeners.size + timers.size, 0);
 }
+for (const outcome of ['release', 'drag', 'other window', 'timeout', 'focus lost']) {
+    const click = new ClickCopy(null, 7, () => true), link = offer('press link');
+    selection.emit(1, link);
+    assert.equal(link.reads, 0);
+    advance(outcome === 'timeout' ? 2001 : 450);
+    if (outcome === 'drag') click.destroy();
+    if (outcome === 'focus lost') display.emit();
+    assert.equal(click.release('id', outcome === 'other window' ? 8 : 7), outcome === 'release');
+    await flush();
+    assert.equal(link.reads, outcome === 'release' ? 1 : 0);
+    assert.equal(click.take('id', 7).text, outcome === 'release' ? 'press link' : undefined);
+    clean();
+}
+{
+    const button = begin(), link = offer();
+    let resume;
+    link.read_async = (_mime, _cancel, cb) => { resume = () => cb(link, link.stream); };
+    selection.emit(1, link);
+    button.seal();
+    const field = new ClickCopy(null, 7, () => true);
+    assert.ok(field.release('field', 7));
+    advance(301);
+    assert.equal(field.take('field', 7).unchanged, true);
+    resume();
+    await flush();
+    assert.equal(button.take('id', 7).text, 'https://example.org/中文');
+    clean();
+}
 {
     const click = begin();
     advance(301);

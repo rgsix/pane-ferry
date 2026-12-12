@@ -253,9 +253,11 @@ console.log('PASS: ordinary Wayland stays on its monitor; covered coordinates an
     let active = false, armed = 0, cancelled = 0;
     class Click {
         constructor(id, window, valid) {
-            armed++; this.id = id; this.window = window; this.valid = valid;
+            armed++; this.id = id; this.windowId = window; this.valid = valid;
         }
-        take(id, window) { return this.id === id && this.window === window && this.valid() ? {text: 'link'} : {}; }
+        take(id, window) { return this.id === id && this.windowId === window && this.valid() ? {text: 'link'} : {}; }
+        release(id, window) { this.id = id; return this.windowId === window && this.valid(); }
+        seal() {}
         destroy() { cancelled++; }
     }
     const f = fixture(true, null, Click);
@@ -277,9 +279,16 @@ console.log('PASS: ordinary Wayland stays on its monitor; covered coordinates an
     active = true;
     assert.deepEqual(take(), {result: {}});
     active = false;
+    for (const id of ['button', 'field']) {
+        f.call('pointer_target', {...point, click_press: true, focus: true, copy_request_id: null});
+        const up = f.call('pointer_target', {...point, click_press: false, copy_request_id: id});
+        assert.equal(up.replies[0].result.click_armed, true);
+    }
+    assert.deepEqual(take({copy_request_id: 'button'}), {result: {text: 'link'}});
+    assert.deepEqual(take({copy_request_id: 'button'}), {result: {}});
     f.stage.get_actor_at_pos = () => ({meta_window: {}});
     assert.deepEqual(f.call('pointer_target', point).replies, [{result: {blocked: true}}]);
-    assert.equal(armed, 1);
+    assert.equal(armed, 3);
     f.bridge.release('token');
     assert.equal(cancelled, 1);
 }

@@ -17,7 +17,14 @@ import {windowKind, preservesPopupFocus} from './windowPresentation.js';
 // No Eval, shell commands or desktop scaling. Leases
 // belong to the unique D-Bus sender, and die when that helper disconnects.
 const XML = `<node><interface name="io.paneferry.Windows1"><method name="Call"><arg type="s" direction="in"/><arg type="s" direction="out"/></method></interface></node>`;
-const bridgeVersion = 16;
+const bridgeVersion = 17;
+
+function cancelClicks(lease) {
+    lease.clickPress?.destroy();
+    lease.clickPress = null;
+    for (const click of lease.clickCopies?.values() ?? []) click.destroy();
+    lease.clickCopies?.clear();
+}
 
 function exceedsCapture(info, width = info.width, height = info.height) {
     return width > info.max_width || height > info.max_height;
@@ -106,7 +113,7 @@ export default class PaneFerry extends Extension {
         this.leases.delete(token);
         if (lease) {
             lease.cancelled = true;
-            lease.clickCopy?.destroy();
+            cancelClicks(lease);
             this.discardPrepared(lease);
         }
         if (lease?.unmanaged) lease.root.disconnect(lease.unmanaged);
@@ -359,8 +366,52 @@ export default class PaneFerry extends Extension {
             throw error;
         }
     }
+    observeClick(lease, request, target, result) {
+        const press = lease.clickPress;
+        lease.clickPress = null;
+        const id = request.copy_request_id;
+        const start = request.click_press === true;
+        if (result.blocked || (!start && (request.focus || typeof id !== 'string' ||
+            !/^[a-zA-Z0-9_-]{1,100}$/.test(id)))) {
+            press?.destroy();
+            return;
+        }
+        const valid = () => this.leases.get(request.token) === lease && !lease.cancelled &&
+            !Main.sessionMode.isLocked && !global.stage.get_key_focus() &&
+            !this.localPointer.localActive(true) && global.display.focus_window === target &&
+            this.scope(lease.root, !!lease.canvas).includes(target);
+        if (target?.get_client_type() !== Meta.WindowClientType.WAYLAND || !valid()) {
+            press?.destroy();
+            return;
+        }
+        const copies = lease.clickCopies ??= new Map();
+        if (start || request.click_press === undefined) {
+            // Older agents only notify the bridge on release.
+            for (const click of copies.values()) click.seal();
+            press?.destroy();
+            if (start) {
+                lease.clickPress = new ClickCopy(null, request.window_id, valid);
+                return;
+            }
+        }
+        let click;
+        if (request.click_press === undefined) {
+            click = new ClickCopy(id, request.window_id, valid);
+        } else {
+            if (!press?.release(id, request.window_id)) return;
+            click = press;
+        }
+        copies.get(id)?.destroy();
+        copies.set(id, click);
+        if (copies.size > 8) {
+            const oldest = copies.keys().next().value;
+            copies.get(oldest).destroy();
+            copies.delete(oldest);
+        }
+        result.click_armed = true;
+    }
     setClipboardText(text) {
-        for (const lease of this.leases.values()) lease.clickCopy?.destroy();
+        for (const lease of this.leases.values()) cancelClicks(lease);
         if (typeof text !== 'string' || new TextEncoder().encode(text).length > 8192 || text.includes('\0')) throw new Error('invalid_text');
         St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
         return {};
@@ -435,7 +486,10 @@ export default class PaneFerry extends Extension {
                 else if (r.op === 'take_click_copy' && !lease.desktop) {
                     // Taking an existing result must never focus a window,
                     // prepare an output or read the current clipboard.
-                    result = lease.clickCopy?.take(r.copy_request_id, r.window_id) ?? {};
+                    const click = lease.clickCopies?.get(r.copy_request_id);
+                    result = click?.take(r.copy_request_id, r.window_id) ?? {};
+                    if (click && click.windowId === r.window_id && !result.pending)
+                        lease.clickCopies.delete(r.copy_request_id);
                 }
                 else if (lease.desktop) {
                     if (r.op === 'set_text') result = this.setClipboardText(r.text);
@@ -482,21 +536,12 @@ export default class PaneFerry extends Extension {
                             if (r.focus) this.focusWindow(w, scope);
                             result = lease.onDesktop ? this.desktopPoint(w, r) : this.describe(w);
                         }
-                        if (r.button === 1 && !r.focus && !result.blocked &&
-                            typeof r.copy_request_id === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(r.copy_request_id)) {
-                            lease.clickCopy?.destroy();
-                            const target = lease.scene ? global.display.focus_window : w;
-                            const valid = () => this.leases.get(r.token) === lease && !lease.cancelled &&
-                                !Main.sessionMode.isLocked && !global.stage.get_key_focus() &&
-                                !this.localPointer.localActive(true) && global.display.focus_window === target &&
-                                this.scope(lease.root, !!lease.canvas).includes(target);
-                            if (target?.get_client_type() === Meta.WindowClientType.WAYLAND && valid()) {
-                                // Clipboard integration is optional. Never prevent
-                                // a real pointer release if an API is unavailable.
-                                try {
-                                    lease.clickCopy = new ClickCopy(r.copy_request_id, r.window_id, valid);
-                                    result.click_armed = true;
-                                } catch { lease.clickCopy = null; }
+                        if (r.button === 1) {
+                            try {
+                                this.observeClick(lease, r, lease.scene ? global.display.focus_window : w, result);
+                            } catch {
+                                // Clipboard failures must never suppress a pointer release.
+                                cancelClicks(lease);
                             }
                         }
                     } else if (r.op === 'scope') {

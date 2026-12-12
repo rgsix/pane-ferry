@@ -34,7 +34,7 @@ async function readOffer(source, mime, cancel) {
     }
 }
 
-// One candidate per lease. No resident clipboard listener or baseline read.
+// A press may retain a new offer, but only a matched release permits a read.
 // Mutter accepts native data-device selections only from its focused client.
 export class ClickCopy {
     constructor(id, windowId, valid) {
@@ -50,7 +50,7 @@ export class ClickCopy {
                     this.changed(source).catch(() => this.destroy());
             });
             this.focusSignal = global.display.connect('notify::focus-window', () => this.destroy());
-            this.expire(300);
+            this.expire(id ? 300 : 2000);
         } catch (e) {
             this.destroy();
             throw e;
@@ -61,18 +61,49 @@ export class ClickCopy {
         if (this.timer) GLib.source_remove(this.timer);
         this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
             this.timer = 0;
-            try { this.unchanged = !this.source && this.valid(); }
+            try { this.unchanged = !!this.id && !this.source && this.valid(); }
             finally { this.destroy(); }
             return GLib.SOURCE_REMOVE;
         });
     }
 
+    release(id, windowId) {
+        if (this.closed || this.id || this.windowId !== windowId || !this.valid() ||
+            GLib.get_monotonic_time() - this.started > 2000000) {
+            this.destroy();
+            return false;
+        }
+        this.id = id;
+        this.started = GLib.get_monotonic_time();
+        if (this.source) this.read(this.source).catch(() => this.destroy());
+        else this.expire(300);
+        return true;
+    }
+
+    // Stop attributing offers to this gesture when the next one begins.
+    // Keep an already-started read alive under the original focus checks.
+    seal() {
+        if (this.closed || !this.signal) return;
+        this.selection.disconnect(this.signal);
+        this.signal = 0;
+        if (!this.source) {
+            this.unchanged = this.valid();
+            this.destroy();
+        }
+    }
+
     async changed(source) {
-        if (this.closed || this.source || GLib.get_monotonic_time() - this.started > 300000 ||
+        const elapsed = GLib.get_monotonic_time() - this.started;
+        if (this.closed || this.source || elapsed > (this.id ? 300000 : 2000000) ||
             !this.valid() || !source.is_active() ||
             GObject.type_name_from_instance(source) !== 'MetaSelectionSourceWayland')
             return this.destroy();
         this.source = source;
+        if (this.id) await this.read(source);
+    }
+
+    async read(source) {
+        if (!source.is_active() || !this.valid()) return this.destroy();
         const types = source.get_mimetypes();
         const mime = types.find(t => /^text\/plain\s*;\s*charset\s*=\s*utf-8$/i.test(t)) ??
             ['UTF8_STRING', 'text/plain'].find(t => types.includes(t));

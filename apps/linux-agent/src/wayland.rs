@@ -1093,6 +1093,7 @@ impl WindowBackend for Backend {
                 .borrow_mut()
                 .call(json!({"op":"pointer_target", "window_id":id,
                 "x":x,"y":y,"width":window.width,"height":window.height,"button":button,"focus":focus,
+                "click_press":pressed && button == 1 && self.supports_click_copy(),
                 "copy_request_id":copy_id}))
         } else {
             if focus {

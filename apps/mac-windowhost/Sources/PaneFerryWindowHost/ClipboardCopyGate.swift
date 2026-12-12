@@ -26,20 +26,21 @@ struct ClipboardClickGate {
         let window: UInt32
         let started: TimeInterval
     }
-    private var down: (window: UInt32, count: Int)?
+    private var down: (window: UInt32, count: Int, started: TimeInterval)?
     private var pending: [Request] = []
     private var generation: Int?
 
-    mutating func press(window: UInt32, count: Int) {
+    mutating func press(window: UInt32, count: Int, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         if generation != count { pending.removeAll() }
         generation = count
-        down = (window, count)
+        down = (window, count, now)
     }
 
     mutating func release(window: UInt32, clicked: Bool, count: Int,
                           now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String? {
         defer { down = nil }
-        guard clicked, down?.window == window, down?.count == count else { return nil }
+        guard clicked, let down, down.window == window, down.count == count,
+              now - down.started <= 2 else { return nil }
         pending.removeAll { now - $0.started >= 1 }
         if pending.count >= 8 { pending.removeFirst() }
         let id = UUID().uuidString
@@ -58,10 +59,12 @@ struct ClipboardClickGate {
         guard let index = pending.firstIndex(where: { $0.id == id && $0.window == window }),
               now - pending[index].started < 1, generation == count else { return false }
         if let text = text, text.isEmpty || text.utf8.count > controllerTextLimit || text.contains("\0") { return false }
-        // A second click (often the paste target) can precede the first
-        // reply. A newer accepted reply retires every earlier one.
+        // A plain click only settles itself. A new copy supersedes older offers.
+        guard let text else {
+            pending.remove(at: index)
+            return true
+        }
         pending.removeFirst(index + 1)
-        guard let text = text else { return true } // confirmed unchanged
         let updated = write(text)
         generation = updated
         if down?.count == count { down?.count = updated }

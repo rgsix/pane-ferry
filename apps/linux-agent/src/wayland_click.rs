@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(super) struct Clicks {
     down: Option<(u32, i32, i32, Instant)>,
-    pending: Option<Pending>,
+    pending: Vec<Pending>,
 }
 
 struct Pending {
@@ -46,15 +46,18 @@ impl Clicks {
 
     pub fn pressed(&mut self, window: u32, x: i32, y: i32) {
         self.down = Some((window, x, y, Instant::now()));
-        // Collect any completed offer before the next release can replace it.
-        if let Some(p) = &mut self.pending {
-            p.next = Instant::now();
+        for request in &mut self.pending {
+            request.next = Instant::now();
         }
     }
 
     pub fn armed(&mut self, window: u32, id: String) {
         let started = Instant::now();
-        self.pending = Some(Pending {
+        self.pending.retain(|p| p.id != id);
+        if self.pending.len() >= 8 {
+            self.pending.remove(0);
+        }
+        self.pending.push(Pending {
             window,
             id,
             started,
@@ -64,7 +67,8 @@ impl Clicks {
 
     pub fn delay(&self) -> Option<Duration> {
         self.pending
-            .as_ref()
+            .iter()
+            .min_by_key(|p| p.next)
             .map(|p| p.next.saturating_duration_since(Instant::now()))
     }
 
@@ -73,11 +77,8 @@ impl Clicks {
         now: Instant,
         fetch: impl FnOnce(u32, &str) -> Result<Value>,
     ) -> Option<ClickResult> {
-        let p = self.pending.as_mut()?;
-        if now < p.next {
-            return None;
-        }
-        let mut p = self.pending.take()?;
+        let index = self.pending.iter().position(|p| p.next <= now)?;
+        let mut p = self.pending.remove(index);
         let elapsed = now.saturating_duration_since(p.started);
         if elapsed >= Duration::from_millis(750) {
             return None;
@@ -92,7 +93,7 @@ impl Clicks {
                 70
             };
             p.next = now + Duration::from_millis(interval);
-            self.pending = Some(p);
+            self.pending.insert(index, p);
             return None;
         }
         let text = if reply["unchanged"] == true {
@@ -131,10 +132,36 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_target_click_can_finish_before_the_button_read() {
+        let mut c = Clicks::default();
+        c.armed(7, "button".into());
+        c.pressed(7, 55, 42);
+        c.armed(7, "field".into());
+        let now = Instant::now() + Duration::from_millis(25);
+        assert!(c
+            .take(now, |_, id| {
+                assert_eq!(id, "button");
+                Ok(json!({"pending":true}))
+            })
+            .is_none());
+        let plain = c.take(now, |_, _| Ok(json!({"unchanged":true}))).unwrap();
+        assert_eq!(plain.request_id, "field");
+        assert_eq!(plain.text, None);
+        let link = c
+            .take(now + Duration::from_millis(75), |_, _| {
+                Ok(json!({"text":"new link"}))
+            })
+            .unwrap();
+        assert_eq!(link.request_id, "button");
+        assert_eq!(link.text.as_deref(), Some("new link"));
+        assert!(c.delay().is_none());
+    }
+
+    #[test]
     fn only_ready_fresh_bounded_results_reach_the_controller() {
         let mut c = Clicks::default();
         c.armed(7, "click".into());
-        let start = c.pending.as_ref().unwrap().started;
+        let start = c.pending[0].started;
         assert!(c.take(start, |_, _| panic!()).is_none());
         assert!(c
             .take(start + Duration::from_millis(25), |_, _| Ok(

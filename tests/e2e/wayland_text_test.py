@@ -124,7 +124,7 @@ def verify(env, pid, state, Bridge, wait, expect_method, delayed_paste=False, co
             # This private GTK button, like a browser's Copy link button,
             # takes ownership on release without a copy shortcut.
             for down in (True, False):
-                location = bridge.call(op='pointer_target', window_id=wid, button=1, focus=down,
+                location = bridge.call(op='pointer_target', window_id=wid, button=1, focus=down, click_press=down,
                                        **({} if down else {'copy_request_id':'fixture-click'}))['result']
                 if not down:
                     assert location.get('click_armed'), location
