@@ -27,6 +27,9 @@ import AppKit
             Thread.sleep(forTimeInterval: 0.01)
         }
         precondition(events.contains { $0.object["type"] as? String == "clipboard.data" }, "control must pass while decoder 1 is blocked")
+        let clicks = events.filter { $0.object["type"] as? String == "clipboard.click.result" }
+        precondition(clicks.count == 2 && clicks[0].object["text"] as? String == "https://example.org/pf"
+                     && clicks[1].object["text"] is NSNull, "both copy and ordinary click replies must reach the host in order")
         precondition(events.contains { $0.object["frame_id"] as? Int == 2 && $0.image != nil }, "recreated window decodes independently")
         release.signal(); Thread.sleep(forTimeInterval: 0.1)
         events.append(contentsOf: host.drain().0)
