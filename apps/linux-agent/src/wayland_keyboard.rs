@@ -18,18 +18,37 @@ struct Stroke {
     control: bool,
 }
 
-fn webkit_gtk(pid: u32) -> bool {
-    // The GTK Unicode entry sequence is not portable to other toolkits.
-    // Look only for the mapped library in the compositor-verified client.
-    std::fs::read_to_string(format!("/proc/{pid}/maps")).is_ok_and(|maps| {
-        maps.lines().any(|s| {
-            let name = s.rsplit('/').next().unwrap_or_default();
-            name.starts_with("libwebkit2gtk-4.1.so") || name.starts_with("libwebkitgtk-6.0.so")
-        })
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entry {
+    Layout,
+    Gtk,
+    GtkLiteral,
 }
 
-fn plan(text: &str, keys: &HashMap<u16, (u8, bool)>, unicode: bool) -> Result<Vec<Vec<Stroke>>> {
+fn entry_mode(maps: &str) -> Entry {
+    // Only the compositor-verified WebKitGTK client may use GTK Unicode entry.
+    let (mut webkit, mut fcitx) = (false, false);
+    for line in maps.lines() {
+        let Some((_, name)) = line.rsplit_once('/') else {
+            continue;
+        };
+        let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+        webkit |=
+            name.starts_with("libwebkit2gtk-4.1.so") || name.starts_with("libwebkitgtk-6.0.so");
+        fcitx |= matches!(name, "im-fcitx.so" | "im-fcitx5.so");
+    }
+    if !webkit {
+        Entry::Layout
+    } else if fcitx {
+        // Fcitx can compose raw ASCII again and consume a following digit as
+        // a candidate choice, even when those arrive in separate commits.
+        Entry::GtkLiteral
+    } else {
+        Entry::Gtk
+    }
+}
+
+fn plan(text: &str, keys: &HashMap<u16, (u8, bool)>, entry: Entry) -> Result<Vec<Vec<Stroke>>> {
     let key = |byte: u8| {
         let &(key, shift) = keys.get(&u16::from(byte)).context(UNAVAILABLE)?;
         Ok::<_, anyhow::Error>(Stroke {
@@ -43,10 +62,10 @@ fn plan(text: &str, keys: &HashMap<u16, (u8, bool)>, unicode: bool) -> Result<Ve
     let mut strokes = Vec::new();
     for ch in text.chars() {
         ensure!(!ch.is_control(), UNAVAILABLE);
-        let sequence = if ch.is_ascii() {
+        let sequence = if ch.is_ascii() && entry != Entry::GtkLiteral {
             vec![key(ch as u8)?]
         } else {
-            ensure!(unicode, UNAVAILABLE);
+            ensure!(entry != Entry::Layout, UNAVAILABLE);
             let u = key(b'u')?;
             ensure!(!u.shift, UNAVAILABLE);
             let mut sequence = vec![Stroke {
@@ -93,7 +112,10 @@ impl Delivery {
     ) -> Result<Self> {
         let layout: Layout =
             serde_json::from_value(input.keyboard_layout()?).context(UNAVAILABLE)?;
-        let steps = plan(text, &layout.keys, !text.is_ascii() && webkit_gtk(pid))?;
+        let entry = std::fs::read_to_string(format!("/proc/{pid}/maps"))
+            .map(|maps| entry_mode(&maps))
+            .unwrap_or(Entry::Layout);
+        let steps = plan(text, &layout.keys, entry)?;
         let modifier = |symbol| {
             let &(code, shifted) = layout.keys.get(&symbol).context(UNAVAILABLE)?;
             ensure!(!shifted, UNAVAILABLE);
@@ -151,7 +173,7 @@ mod tests {
         let mut keys = ascii();
         keys.insert(u16::from(b'A'), (b'a', true));
         keys.insert(u16::from(b':'), (b';', true));
-        let strokes = plan("A:中🙂", &keys, true).unwrap();
+        let strokes = plan("A:中🙂", &keys, Entry::Gtk).unwrap();
         assert_eq!(
             strokes[0][0],
             Stroke {
@@ -170,10 +192,36 @@ mod tests {
             strokes[3].iter().map(|s| s.key).collect::<Vec<_>>(),
             b"u1f642 "
         );
-        assert!(plan("prefix🙂", &keys, false).is_err());
-        assert!(plan("prefix\n", &keys, true).is_err());
+        assert!(plan("prefix🙂", &keys, Entry::Layout).is_err());
+        assert!(plan("prefix\n", &keys, Entry::Gtk).is_err());
         keys.remove(&u16::from(b'2'));
-        assert!(plan("prefix中", &keys, true).is_err());
+        assert!(plan("prefix中", &keys, Entry::Gtk).is_err());
+    }
+
+    #[test]
+    fn fcitx_cannot_recompose_committed_letters_or_consume_digits() {
+        let webkit = "/usr/lib/libwebkit2gtk-4.1.so.0";
+        let fcitx = "/usr/lib/gtk-3.0/immodules/im-fcitx.so";
+        assert_eq!(entry_mode(fcitx), Entry::Layout);
+        assert_eq!(entry_mode(webkit), Entry::Gtk);
+        let mode = entry_mode(&format!("{fcitx}\n{webkit}"));
+        assert_eq!(mode, Entry::GtkLiteral);
+        let keys = ascii();
+        let whole = plan("abc2026中文", &keys, mode).unwrap();
+        let split: Vec<_> = ["abc", "2", "026", "中文"]
+            .into_iter()
+            .flat_map(|part| plan(part, &keys, mode).unwrap())
+            .collect();
+        assert_eq!(whole, split);
+        assert!(whole.iter().all(|seq| seq[0].control && seq[0].shift));
+        assert_eq!(
+            whole.iter().flatten().map(|s| s.key).collect::<Vec<_>>(),
+            b"u61 u62 u63 u32 u30 u32 u36 u4e2d u6587 "
+        );
+        assert!(plan("abc\t", &keys, mode).is_err());
+        let mut missing = keys;
+        missing.remove(&u16::from(b'u'));
+        assert!(plan("abc", &missing, mode).is_err());
     }
 
     fn ascii() -> HashMap<u16, (u8, bool)> {
@@ -188,7 +236,7 @@ mod tests {
             revision: 4,
             shift: 50,
             control: 37,
-            sequences: plan(text, &ascii(), true).unwrap().into_iter(),
+            sequences: plan(text, &ascii(), Entry::Gtk).unwrap().into_iter(),
         }
     }
 
@@ -197,7 +245,7 @@ mod tests {
         let layout: Layout = serde_json::from_value(serde_json::json!({
             "status":"ready", "revision":1, "keys":{"121":[52,false],"89":[52,true],"65505":[50,false]}
         })).unwrap();
-        let steps = plan("yY", &layout.keys, false).unwrap();
+        let steps = plan("yY", &layout.keys, Entry::Layout).unwrap();
         assert_eq!(steps[0][0].key, 52);
         assert!(steps[1][0].shift);
         assert_eq!(layout.keys[&0xffe1], (50, false));
