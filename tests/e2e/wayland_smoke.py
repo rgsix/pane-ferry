@@ -291,6 +291,9 @@ try:
              'XDG_SESSION_TYPE','DISPLAY','XAUTHORITY','WAYLAND_DISPLAY','GTK_USE_PORTAL','GIO_USE_VFS','NO_AT_BRIDGE')]], env=env, check=True)
         subprocess.run(['gsettings','set','org.gnome.shell','enabled-extensions',"['paneferry@local']"],env=env,check=True)
         subprocess.run(['gsettings','set','org.gnome.shell','disable-user-extensions','false'],env=env,check=True)
+        # The private seat starts at (0, 0). Its first EIS motion can open
+        # Overview and steal the GTK copy button's click.
+        subprocess.run(['gsettings','set','org.gnome.desktop.interface','enable-hot-corners','false'],env=env,check=True)
         if a.xwayland_resize_only:
             subprocess.run(['gsettings','set','org.gnome.mutter','experimental-features',
                             "['scale-monitor-framebuffer', 'xwayland-native-scaling']"],env=env,check=True)

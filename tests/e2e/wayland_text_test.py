@@ -118,6 +118,8 @@ def verify(env, pid, state, Bridge, wait, expect_method, delayed_paste=False, co
         assert invalid.get('error')=='window_unavailable', invalid
         stroke(30, control=True)
         eis.sync()
+        # A compositor pong can arrive before GTK handles Select All.
+        wait(lambda: json.loads(state.read_text())['selection']==[0,len(expected)],seconds=3)
         assert 'result' in bridge.call(op='commit_text',window_id=wid,text=original)
         try: wait(lambda:json.loads(state.read_text())['text']==original,seconds=3)
         except AssertionError: raise AssertionError({'restore':original,'actual':json.loads(state.read_text())}) from None
