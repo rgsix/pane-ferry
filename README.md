@@ -2,7 +2,7 @@
 
 窗渡让你在局域网内的 Mac、Windows 和 Ubuntu 之间共享应用窗口。例如，在 Mac 上接入 Ubuntu 已经打开的 Firefox，就能继续使用原来的标签页和登录状态。窗口显示在 Mac 上，应用仍在 Ubuntu 上运行，下载的文件也保存在 Ubuntu。
 
-**[下载各平台安装包](https://github.com/chenrgSix/pane-ferry/releases) · [快速开始](#快速开始) · [产品功能](#产品功能) · [完整使用教程](docs/usage.md) · [版本记录](CHANGELOG.md)**
+**[官网](https://chenrgsix.github.io/pane-ferry/) · [下载各平台安装包](https://github.com/chenrgSix/pane-ferry/releases) · [快速开始](#快速开始) · [产品功能](#产品功能) · [完整使用教程](docs/usage.md) · [版本记录](CHANGELOG.md)**
 
 许可证：[PolyForm Noncommercial 1.0.0](LICENSE)。商业用途须符合许可证的明确授权范围或另行取得授权，详见下方[许可证与商业授权](#许可证与商业授权)。
 
@@ -71,6 +71,7 @@ Ubuntu Agent 以当前用户身份读取应用名称、图标和可接管的窗�
 - `crates/network`：两端共用的 QUIC、配对、设备路由和二进制流组件。
 - `crates/`：协议、传输和 Linux 后端等 Rust 组件。
 - `deploy/`：人工审核并安装的 Linux 用户服务、白名单示例。
+- `website/` 存放[项目官网](https://chenrgsix.github.io/pane-ferry/)的静态文件，详见[维护与发布说明](docs/website.md)。
 - `docs/design-v1.md`：产品设计与阶段规划。
 - `docs/wire-contract.md`：当前 RWP/1 本机业务契约。
 - `docs/architecture.md`：实现与设计差异。
