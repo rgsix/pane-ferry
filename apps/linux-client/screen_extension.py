@@ -64,9 +64,50 @@ class ScreenReceiver:
         self.reconnect_notice.set_no_show_all(True)
         overlay.add_overlay(self.reconnect_notice)
         self.window.add(overlay)
+        # The source pointer is already in the video. Scope the local cursor
+        # to this window so other monitors and the desktop keep their own.
+        self.blank_cursor = Gdk.Cursor.new_for_display(screen, Gdk.CursorType.BLANK_CURSOR)
+        self.cursor_timeout = None
+        self.window.add_events(Gdk.EventMask.POINTER_MOTION_MASK)
+        self.window.connect('map', self.map_cursor)
+        self.window.connect('motion-notify-event', self.local_motion)
+        # A crossing can be the only event when landing on the exit button.
+        self.window.connect('enter-notify-event', self.local_motion)
+        self.exit_button.connect('enter-notify-event', self.local_motion)
+        self.exit_button.connect('leave-notify-event', self.local_motion)
+        self.window.connect('unmap', self.restore_cursor)
         self.window.connect('delete-event', self.close)
         self.window.connect('map', self.register_screen)
         self.place()
+
+    def map_cursor(self, window):
+        # Mapping a window under a stationary pointer can synthesize motion.
+        pointer = window.get_display().get_default_seat().get_pointer()
+        self.cursor_position = pointer.get_position()[1:] if pointer else None
+        self.hide_cursor()
+
+    def local_motion(self, _widget, event):
+        position = (int(event.x_root), int(event.y_root))
+        if not self.window.get_mapped() or position == self.cursor_position:
+            return False
+        self.cursor_position = position
+        if self.cursor_timeout is None:
+            self.window.get_window().set_cursor(None)
+        else:
+            GLib.source_remove(self.cursor_timeout)
+        self.cursor_timeout = GLib.timeout_add(2000, self.hide_cursor)
+        return False
+
+    def hide_cursor(self):
+        self.cursor_timeout = None
+        self.window.get_window().set_cursor(self.blank_cursor)
+        return False
+
+    def restore_cursor(self, window):
+        if self.cursor_timeout is not None:
+            GLib.source_remove(self.cursor_timeout)
+            self.cursor_timeout = None
+        window.get_window().set_cursor(None)
 
     def place(self):
         area = self.monitor.get_geometry()

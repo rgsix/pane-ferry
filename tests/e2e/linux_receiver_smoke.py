@@ -170,11 +170,34 @@ try:
             assert attempts[0].socket.fileno() == -1 and secondary.wire is attempts[1]
             assert [e['offer'] for e in events if e['type']=='display.extension.attach'] == [offer, offer]
             print('PASS: feedback timeout on an idle display reattaches the same offer and resumes drawing')
+        surface = secondary.window.get_window()
+        assert surface.get_cursor() == secondary.blank_cursor
+        # Dispatch to our own GTK widgets without moving the user's pointer.
+        motion = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
+        motion.x_root, motion.y_root = secondary.cursor_position
+        secondary.window.emit('motion-notify-event', motion)
+        assert surface.get_cursor() == secondary.blank_cursor, 'stationary pointer became visible'
+        motion.x_root += 1
+        secondary.window.emit('motion-notify-event', motion)
+        assert surface.get_cursor() is None
+        first = time.monotonic()
+        until(lambda: time.monotonic() - first >= 0.8)
+        motion.x_root += 1
+        secondary.window.emit('motion-notify-event', motion)
+        until(lambda: time.monotonic() - first >= 2.1)
+        assert surface.get_cursor() is None, 'a stale timer hid the moving pointer'
+        until(lambda: surface.get_cursor() == secondary.blank_cursor, timeout=1.5)
+        crossing = Gdk.Event.new(Gdk.EventType.ENTER_NOTIFY)
+        crossing.x_root, crossing.y_root = motion.x_root + 1, motion.y_root
+        secondary.exit_button.emit('enter-notify-event', crossing)
+        assert surface.get_cursor() is None
         secondary.view.queue_draw()
         viewer.send_key('F9',True); viewer.send_key('F9',False)
         until(lambda:len([e for e in events if e.get('key')=='F9']) == 2)
     finally:
         secondary.close()
+    assert surface.get_cursor() is None and secondary.cursor_timeout is None
+    print('PASS: receiver hides only its local pointer, renews idle timeout and restores on exit')
     until(lambda:any(e['type']=='display.extension.release' and e['offer']==offer for e in events))
     assert sum(e['type']=='video.feedback' and e['frame_id']==601 for e in events)==1
     print('PASS: display-extension acknowledgement follows GTK drawing and is not replayed on redraw')
