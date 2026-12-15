@@ -173,8 +173,12 @@ try:
         surface = secondary.window.get_window()
         assert surface.get_cursor() == secondary.blank_cursor
         # Dispatch to our own GTK widgets without moving the user's pointer.
+        secondary.map_cursor(secondary.window)
+        crossing = Gdk.Event.new(Gdk.EventType.ENTER_NOTIFY)
+        crossing.x_root, crossing.y_root = 42, 37
+        secondary.window.emit('enter-notify-event', crossing)
         motion = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
-        motion.x_root, motion.y_root = secondary.cursor_position
+        motion.x_root, motion.y_root = crossing.x_root, crossing.y_root
         secondary.window.emit('motion-notify-event', motion)
         assert surface.get_cursor() == secondary.blank_cursor, 'stationary pointer became visible'
         motion.x_root += 1
@@ -187,7 +191,6 @@ try:
         until(lambda: time.monotonic() - first >= 2.1)
         assert surface.get_cursor() is None, 'a stale timer hid the moving pointer'
         until(lambda: surface.get_cursor() == secondary.blank_cursor, timeout=1.5)
-        crossing = Gdk.Event.new(Gdk.EventType.ENTER_NOTIFY)
         crossing.x_root, crossing.y_root = motion.x_root + 1, motion.y_root
         secondary.exit_button.emit('enter-notify-event', crossing)
         assert surface.get_cursor() is None

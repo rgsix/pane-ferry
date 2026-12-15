@@ -80,17 +80,20 @@ class ScreenReceiver:
         self.window.connect('map', self.register_screen)
         self.place()
 
-    def map_cursor(self, window):
-        # Mapping a window under a stationary pointer can synthesize motion.
-        pointer = window.get_display().get_default_seat().get_pointer()
-        self.cursor_position = pointer.get_position()[1:] if pointer else None
+    def map_cursor(self, _window):
+        # XWayland can report a stale position until the first crossing.
+        self.cursor_position = None
         self.hide_cursor()
 
     def local_motion(self, _widget, event):
-        position = (int(event.x_root), int(event.y_root))
-        if not self.window.get_mapped() or position == self.cursor_position:
+        if not self.window.get_mapped():
             return False
+        position = (int(event.x_root), int(event.y_root))
+        previous = self.cursor_position
         self.cursor_position = position
+        # The initial enter and its matching motion are generated on map.
+        if position == previous or (previous is None and event.type == Gdk.EventType.ENTER_NOTIFY):
+            return False
         if self.cursor_timeout is None:
             self.window.get_window().set_cursor(None)
         else:
