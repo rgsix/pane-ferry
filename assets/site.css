@@ -50,7 +50,7 @@ header { position:relative; z-index:3; background:white; border-bottom:1px solid
 /* Lake and interactive window */
 .hero { position:relative; isolation:isolate; overflow:hidden; background:#d9eeff }
 .water, .hero::before { position:absolute; inset:0; width:100%; height:100%; z-index:-2 }
-.water { object-fit:fill }
+.water { object-fit:cover; object-position:74% 58% }
 .hero::before { pointer-events:none; content:""; z-index:-1; background:linear-gradient(90deg,#fbfdffed 0%,#f8fbffce 24%,#f6fbff86 37%,transparent 57%) }
 .lead { display:flex; align-items:center; min-height:clamp(575px,46.5vw,735px); padding-block:60px }
 .pitch { width:46%; max-width:530px }
@@ -132,7 +132,6 @@ footer { font-size:14px }
 
 @media (min-width:1650px) {
   .hero { max-width:2200px; margin:auto }
-  .water { object-fit:cover }
   .stage { right:3% }
 }
 @media (max-width:1150px) {
