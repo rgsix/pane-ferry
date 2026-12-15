@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>窗渡 PaneFerry · 在 Mac、Windows 和 Ubuntu 之间共享应用窗口</title>
+  <meta name="theme-color" content="#ffffff">
+  <link rel="icon" href="./assets/paneferry.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./assets/touch-icon.png">
+  <link rel="stylesheet" href="./assets/site.css">
+  <script src="./assets/site.js" defer></script>
+  <meta name="description" content="窗渡 PaneFerry 是一款局域网远程应用工具。在 Mac、Windows 和 Ubuntu 之间直接操作单个应用窗口，使用本机键鼠和输入法，断开后应用继续在原电脑上运行。">
+  <link rel="canonical" href="https://chenrgsix.github.io/pane-ferry/">
+  <link rel="sitemap" type="application/xml" href="./sitemap.xml">
+  <link rel="alternate" type="text/plain" title="窗渡 PaneFerry 项目概要" href="./llms.txt">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="窗渡 PaneFerry">
+  <meta property="og:title" content="窗渡 PaneFerry · 在 Mac、Windows 和 Ubuntu 之间共享应用窗口">
+  <meta property="og:description" content="窗渡 PaneFerry 是一款局域网远程应用工具。在 Mac、Windows 和 Ubuntu 之间直接操作单个应用窗口，使用本机键鼠和输入法，断开后应用继续在原电脑上运行。">
+  <meta property="og:url" content="https://chenrgsix.github.io/pane-ferry/">
+  <meta property="og:image" content="https://chenrgsix.github.io/pane-ferry/assets/preview.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="窗渡 PaneFerry，蓝色湖面上的渡船穿过应用窗口">
+  <meta name="twitter:card" content="summary_large_image">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "@id": "https://chenrgsix.github.io/pane-ferry/#website",
+        "url": "https://chenrgsix.github.io/pane-ferry/",
+        "name": "窗渡 PaneFerry",
+        "inLanguage": "zh-CN",
+        "about": {
+          "@id": "https://chenrgsix.github.io/pane-ferry/#app"
+        }
+      },
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://chenrgsix.github.io/pane-ferry/#app",
+        "name": "窗渡 PaneFerry",
+        "url": "https://chenrgsix.github.io/pane-ferry/",
+        "description": "窗渡 PaneFerry 是一款局域网远程应用工具。在 Mac、Windows 和 Ubuntu 之间直接操作单个应用窗口，使用本机键鼠和输入法，断开后应用继续在原电脑上运行。",
+        "softwareVersion": "0.1.5",
+        "applicationCategory": "UtilitiesApplication",
+        "operatingSystem": [
+          "macOS 13+ (Apple Silicon)",
+          "Windows x86_64",
+          "Ubuntu x86_64"
+        ],
+        "image": "https://chenrgsix.github.io/pane-ferry/assets/preview.jpg",
+        "downloadUrl": "https://chenrgsix.github.io/pane-ferry/download/",
+        "license": "https://github.com/chenrgSix/pane-ferry/blob/v0.1.5/LICENSE",
+        "releaseNotes": "https://github.com/chenrgSix/pane-ferry/releases/tag/v0.1.5",
+        "sameAs": "https://github.com/chenrgSix/pane-ferry",
+        "offers": {
+          "@type": "Offer",
+          "price": 0,
+          "priceCurrency": "CNY",
+          "url": "https://chenrgsix.github.io/pane-ferry/download/",
+          "description": "在 PolyForm Noncommercial 1.0.0 许可范围内免费使用。"
+        }
+      }
+    ]
+  }
+  </script>
+</head>
+<body class="home">
+  <a class="skip" href="#main">跳到正文</a>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="./"><img src="./assets/paneferry.svg" width="37" height="37" alt="">窗渡 <span>PaneFerry</span></a>
+      <nav id="navigation" aria-label="主导航">
+        <a href="./" aria-current="page">产品概览</a>
+        <a href="./guide/">快速开始</a>
+        <a href="./faq/">常见问题</a>
+        <a href="./download/">下载</a>
+      </nav>
+      <a class="github" href="https://github.com/chenrgSix/pane-ferry"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#github"></use></svg> GitHub <svg class="icon small" aria-hidden="true"><use href="./assets/icons.svg#up-right"></use></svg></a>
+      <button type="button" class="toggle" aria-label="菜单" aria-expanded="false" aria-controls="navigation" hidden><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#menu"></use></svg></button>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <img class="water" src="./assets/lake-1923.webp" srcset="./assets/lake-1120.webp 1120w, ./assets/lake-1923.webp 1923w"
+        sizes="(max-width: 720px) 155vw, 100vw" width="1923" height="818" fetchpriority="high" alt="">
+      <div class="wrap lead">
+        <div class="pitch">
+          <a class="release" href="https://github.com/chenrgSix/pane-ferry/releases/tag/v0.1.5"><span>v0.1.5</span> 正式版已发布 <svg class="icon small" aria-hidden="true"><use href="./assets/icons.svg#arrow"></use></svg></a>
+          <h1 id="hero-title">把远程应用，<br>放进<em>本地窗口。</em></h1>
+          <p>窗渡 PaneFerry 让你在局域网内共享单个应用窗口。用本机键鼠操作，应用和文件留在原来的电脑上。</p>
+          <div class="actions">
+            <a class="button" href="./download/"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#down"></use></svg>下载窗渡</a>
+            <a class="button light" href="./guide/">快速开始 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#arrow"></use></svg></a>
+          </div>
+          <div class="platforms">
+            <a href="./download/#mac"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#apple"></use></svg>macOS</a>
+            <a href="./download/#windows"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#windows"></use></svg>Windows</a>
+            <a href="./download/#ubuntu"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#ubuntu"></use></svg>Ubuntu</a>
+          </div>
+        </div>
+      </div>
+      <div class="stage" role="group" aria-label="在 Mac 上查看 Ubuntu 图片的窗口示意">
+        <div class="pane">
+          <div class="pane-bar">
+            <span class="lights" aria-hidden="true"><b></b><b></b><b></b></span>
+            <span class="pane-title"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#ubuntu"></use></svg>渡船.jpg <span>·</span> Ubuntu</span>
+            <button type="button" class="zoom" aria-label="放大示意窗口" aria-pressed="false" hidden><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#expand"></use></svg><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#shrink"></use></svg></button>
+          </div>
+          <div class="glass"></div>
+          <div class="cursor" aria-hidden="true">
+            <svg viewBox="0 0 36 40"><path d="M3 4Q2 1 5 2L32 22Q35 25 31 25L18 25L10 36Q8 38 7 34Z" fill="currentColor" stroke="white" stroke-width="2.5" stroke-linejoin="round"/></svg>
+            <span>macOS</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap benefits" aria-label="窗口共享功能">
+      <div><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#panes"></use></svg><h2>只接入一个窗口</h2><p>选中正在运行的应用，原来的标签页和登录状态都还在。</p></div>
+      <div><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#network"></use></svg><h2>局域网直连</h2><p>两台电脑配对一次，即可通过原生 QUIC 双向共享应用。</p></div>
+      <div><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#keys"></use></svg><h2>用熟悉的输入法</h2><p>用本机输入法选词，确认后再把中文发给远端应用。</p></div>
+      <div><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#reconnect"></use></svg><h2>断开后继续运行</h2><p>关掉 Mac 上的接收窗口，应用留在原机，下次连接就能接着用。</p></div>
+    </section>
+
+    <section class="examples" aria-labelledby="examples-title">
+      <div class="wrap">
+        <div class="question">
+          <h2 id="examples-title">想用哪台电脑上的应用？</h2>
+          <p>两台电脑各装一份窗渡，选好应用所在的系统就能查看步骤。</p>
+          <div class="switch" role="group" aria-label="选择共享应用的系统" hidden>
+            <button type="button" aria-controls="from-ubuntu" aria-pressed="true"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#ubuntu"></use></svg>Ubuntu</button>
+            <button type="button" aria-controls="from-windows" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#windows"></use></svg>Windows</button>
+            <button type="button" aria-controls="from-mac" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#apple"></use></svg>macOS</button>
+          </div>
+        </div>
+        <div class="scenes" aria-live="polite">
+          <article id="from-ubuntu">
+            <h3>在 Mac 上接着用 Ubuntu 的 Firefox</h3>
+            <ol>
+              <li>在 Ubuntu 开启「本机共享」。共享原生 Wayland 窗口时，在 GNOME 50 启用窗渡扩展。</li>
+              <li>配对后，在 Mac 的「应用工作台」选择这台 Ubuntu。</li>
+              <li>从「运行中的窗口」连接 Firefox，首次接管时在 Ubuntu 上确认系统授权。</li>
+            </ol>
+            <a href="./guide/">查看完整配对步骤 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#arrow"></use></svg></a>
+          </article>
+          <article id="from-windows">
+            <h3>在 Mac 上编辑 Windows 里的表格</h3>
+            <ol>
+              <li>让 Windows 桌面保持登录和解锁，打开表格，在窗渡中开启「本机共享」。</li>
+              <li>配对后，在 Mac 工作台选择这台 Windows 电脑，连接对应的表格窗口。</li>
+              <li>用 Mac 键鼠编辑。保存文件时，选择的是 Windows 上的文件夹。</li>
+            </ol>
+            <a href="./guide/#share">查看 Windows 共享条件 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#arrow"></use></svg></a>
+          </article>
+          <article id="from-mac">
+            <h3>在 Ubuntu 上操作 Mac 的应用</h3>
+            <ol>
+              <li>在 Mac 开启「本机共享」，点「允许共享所需权限」。</li>
+              <li>为 PaneFerryNode.app 授予屏幕录制和辅助功能权限，打开要使用的应用。</li>
+              <li>配对后，在 Ubuntu 工作台选择这台 Mac，找到对应的运行窗口并连接。</li>
+            </ol>
+            <a href="./guide/#share">查看 Mac 共享设置 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#arrow"></use></svg></a>
+          </article>
+        </div>
+      </div>
+    </section>
+    <section class="wrap common">
+      <div>
+        <h2>连接之前</h2>
+        <a class="next" href="./faq/">查看全部常见问题 <svg class="icon" aria-hidden="true"><use href="./assets/icons.svg#arrow"></use></svg></a>
+      </div>
+      <div>
+        <details>
+          <summary>两台电脑需要在同一网络吗？</summary>
+          <p>需要在能互相访问的局域网内。窗渡默认使用 UDP 42424，当前版本没有内置公网穿透服务。</p>
+        </details>
+        <details>
+          <summary>能让两个人各用各的应用吗？</summary>
+          <p>在 Ubuntu 支持的应用上选择「独立运行」，可以新开或恢复独立虚拟桌面里的应用。原桌面上的人可以继续工作。直接连接原窗口时，两端操作的是同一个窗口。</p>
+        </details>
+        <details>
+          <summary>窗渡可以免费使用吗？</summary>
+          <p>在 <a href="https://github.com/chenrgSix/pane-ferry/blob/v0.1.5/LICENSE">PolyForm Noncommercial 1.0.0</a> 许可范围内可以免费使用。未获许可的商业用途须事先取得单独书面授权。<a href="./faq/#license">查看许可说明</a></p>
+        </details>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">
+      <div class="foot-nav">
+        <a class="brand" href="./"><img src="./assets/paneferry.svg" width="37" height="37" alt="">窗渡 <span>PaneFerry</span></a>
+        <nav aria-label="页脚导航">
+          <a href="./download/">下载</a>
+          <a href="./guide/">快速开始</a>
+          <a href="./faq/">常见问题</a>
+          <a href="https://github.com/chenrgSix/pane-ferry/releases">版本记录 <svg class="icon small" aria-hidden="true"><use href="./assets/icons.svg#up-right"></use></svg></a>
+          <a href="https://github.com/chenrgSix/pane-ferry/issues">反馈问题 <svg class="icon small" aria-hidden="true"><use href="./assets/icons.svg#up-right"></use></svg></a>
+        </nav>
+      </div>
+      <div class="fine">
+        <span>在 <a href="https://github.com/chenrgSix/pane-ferry/blob/v0.1.5/LICENSE">PolyForm Noncommercial 1.0.0</a> 许可范围内免费使用。</span>
+        <div><a href="./llms.txt">项目概要</a><a href="./sitemap.xml">站点地图</a></div>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,17 @@
+# 窗渡 PaneFerry
+
+> 窗渡 PaneFerry 是局域网远程应用工具。macOS、Windows 和 Ubuntu 设备配对后可以双向共享单个应用窗口。程序和文件留在原机，关闭 Mac 接收窗口只断开连接。
+
+## 使用窗渡
+
+- [产品概览](https://chenrgsix.github.io/pane-ferry/) 可接入已有窗口，或在原桌面启动应用。Ubuntu 的独立运行需主动选择。
+- [下载与校验](https://chenrgsix.github.io/pane-ferry/download/) v0.1.5 正式版支持 Apple Silicon Mac（macOS 13 及以上）、Windows x86_64 和 Ubuntu x86_64。
+- [快速开始](https://chenrgsix.github.io/pane-ferry/guide/) 两端使用原生 QUIC，默认 UDP 42424。配对邀请五分钟内有效、限用一次。
+- [常见问题](https://chenrgsix.github.io/pane-ferry/faq/) 共享权限、输入、剪贴板、声音和实验性整桌面模式。
+
+## 版本与授权
+
+- [正式版本](https://github.com/chenrgSix/pane-ferry/releases/tag/v0.1.5) 2026 年 12 月 3 日发布。Mac 包未经 Apple 公证，Windows 安装包未签名。
+- [使用教程](https://github.com/chenrgSix/pane-ferry/blob/v0.1.5/docs/usage.md) 对应 v0.1.5 的完整步骤和平台限制。
+- [许可证](https://github.com/chenrgSix/pane-ferry/blob/v0.1.5/LICENSE) PolyForm Noncommercial 1.0.0。许可范围内可免费使用。超出许可范围的商业用途需事先另获书面授权。
+- [源码与项目说明](https://github.com/chenrgSix/pane-ferry)
