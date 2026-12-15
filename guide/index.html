@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>快速开始 · 如何在 Mac 上使用 Ubuntu 的应用窗口 | 窗渡 PaneFerry</title>
+  <meta name="theme-color" content="#ffffff">
+  <link rel="icon" href="../assets/paneferry.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../assets/touch-icon.png">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script src="../assets/site.js" defer></script>
+  <meta name="description" content="从两台电脑安装窗渡到配对设备，跟着步骤在 Mac 上连接 Ubuntu 正在运行的 Firefox。了解 Windows、macOS 和 Ubuntu 共享权限、独立运行与断开重连。">
+  <link rel="canonical" href="https://chenrgsix.github.io/pane-ferry/guide/">
+  <link rel="sitemap" type="application/xml" href="../sitemap.xml">
+  <link rel="alternate" type="text/plain" title="窗渡 PaneFerry 项目概要" href="../llms.txt">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="窗渡 PaneFerry">
+  <meta property="og:title" content="快速开始 · 如何在 Mac 上使用 Ubuntu 的应用窗口 | 窗渡 PaneFerry">
+  <meta property="og:description" content="从两台电脑安装窗渡到配对设备，跟着步骤在 Mac 上连接 Ubuntu 正在运行的 Firefox。了解 Windows、macOS 和 Ubuntu 共享权限、独立运行与断开重连。">
+  <meta property="og:url" content="https://chenrgsix.github.io/pane-ferry/guide/">
+  <meta property="og:image" content="https://chenrgsix.github.io/pane-ferry/assets/preview.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="窗渡 PaneFerry，蓝色湖面上的渡船穿过应用窗口">
+  <meta name="twitter:card" content="summary_large_image">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebPage",
+        "url": "https://chenrgsix.github.io/pane-ferry/guide/",
+        "name": "快速开始 · 如何在 Mac 上使用 Ubuntu 的应用窗口 | 窗渡 PaneFerry",
+        "description": "从两台电脑安装窗渡到配对设备，跟着步骤在 Mac 上连接 Ubuntu 正在运行的 Firefox。了解 Windows、macOS 和 Ubuntu 共享权限、独立运行与断开重连。",
+        "inLanguage": "zh-CN",
+        "isPartOf": {
+          "@id": "https://chenrgsix.github.io/pane-ferry/#website"
+        },
+        "about": {
+          "@id": "https://chenrgsix.github.io/pane-ferry/#app"
+        },
+        "breadcrumb": {
+          "@id": "https://chenrgsix.github.io/pane-ferry/guide/#breadcrumb"
+        }
+      },
+      {
+        "@type": "BreadcrumbList",
+        "@id": "https://chenrgsix.github.io/pane-ferry/guide/#breadcrumb",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "name": "首页",
+            "item": "https://chenrgsix.github.io/pane-ferry/"
+          },
+          {
+            "@type": "ListItem",
+            "position": 2,
+            "name": "快速开始",
+            "item": "https://chenrgsix.github.io/pane-ferry/guide/"
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到正文</a>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="../"><img src="../assets/paneferry.svg" width="37" height="37" alt="">窗渡 <span>PaneFerry</span></a>
+      <nav id="navigation" aria-label="主导航">
+        <a href="../">产品概览</a>
+        <a href="../guide/" aria-current="page">快速开始</a>
+        <a href="../faq/">常见问题</a>
+        <a href="../download/">下载</a>
+      </nav>
+      <a class="github" href="https://github.com/chenrgSix/pane-ferry"><svg class="icon" aria-hidden="true"><use href="../assets/icons.svg#github"></use></svg> GitHub <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
+      <button type="button" class="toggle" aria-label="菜单" aria-expanded="false" aria-controls="navigation" hidden><svg class="icon" aria-hidden="true"><use href="../assets/icons.svg#menu"></use></svg></button>
+    </div>
+  </header>
+  <main id="main">
+    <div class="page-intro">
+      <div class="wrap">
+        <nav class="crumb" aria-label="面包屑"><a href="../">首页</a><span aria-hidden="true">/</span><span aria-current="page">快速开始</span></nav>
+        <h1>快速开始</h1>
+        <p>以在 Mac 上接入 Ubuntu 已打开的 Firefox 为例。浏览器继续在 Ubuntu 上运行，原有的标签页和登录状态都会保留。</p>
+      </div>
+    </div>
+    <div class="wrap document">
+      <nav class="contents" aria-label="快速开始目录">
+        <a href="#install">01　安装窗渡</a>
+        <a href="#share">02　开启共享</a>
+        <a href="#pair">03　配对设备</a>
+        <a href="#connect">04　连接窗口</a>
+        <a href="#disconnect">05　断开与重连</a>
+      </nav>
+      <div class="reading instructions">
+        <section id="install">
+          <h2>在两台电脑上安装窗渡</h2>
+          <p>前往<a href="../download/">下载页</a>，为两台电脑分别选择 v0.1.5 安装包，核对文件后安装。Mac 使用 Apple Silicon 版 ZIP，Ubuntu x86_64 推荐 DEB，Windows x86_64 使用 EXE。</p>
+          <p>让两台电脑接入彼此可访问的局域网，分别打开窗渡。设备使用原生 QUIC 直连，默认端口为 UDP 42424。</p>
+        </section>
+        <section id="share">
+          <h2>在运行应用的电脑上开启共享</h2>
+          <p>本例在 Ubuntu 上打开 Firefox，然后进入窗渡的「本机共享」，点击「开启共享」。只用来接收窗口的 Mac 无需授予屏幕录制和辅助功能权限。</p>
+          <dl class="systems">
+            <dt><svg class="icon" aria-hidden="true"><use href="../assets/icons.svg#ubuntu"></use></svg>Ubuntu</dt>
+            <dd>共享原生 Wayland 窗口时，在 GNOME 50 的「扩展」里启用「窗渡 PaneFerry」。首次安装后若找不到扩展，先保存工作，注销并重新登录桌面。</dd>
+            <dt><svg class="icon" aria-hidden="true"><use href="../assets/icons.svg#windows"></use></svg>Windows</dt>
+            <dd>如果应用在 Windows 上，开启共享后让桌面保持登录且解锁。锁屏和受权限保护的弹窗不在普通桌面的控制范围内。</dd>
+            <dt><svg class="icon" aria-hidden="true"><use href="../assets/icons.svg#apple"></use></svg>macOS</dt>
+            <dd>如果应用在 Mac 上，点「允许共享所需权限」，为 PaneFerryNode.app 授予屏幕录制和辅助功能权限。</dd>
+          </dl>
+        </section>
+        <section id="pair">
+          <h2>用一次性邀请配对</h2>
+          <ol>
+            <li>在 Ubuntu 的「设备管理」中点击「生成本机邀请」。通过可信方式将邀请传给 Mac，邀请五分钟内有效，仅可使用一次。</li>
+            <li>在 Mac 打开「设备管理」的「添加设备」。在「对方地址」填写 Ubuntu 的局域网地址，例如 <code>192.168.1.20:42424</code>，请换成实际地址。</li>
+            <li>在「对方邀请」粘贴收到的邀请，点击「配对设备」。两端会保存配对关系，之后可以双向连接。</li>
+          </ol>
+          <p class="note">仅与信任的设备配对。已配对设备可在共享开启时读取应用列表并操作应用。请勿在截图或问题反馈中公开邀请。</p>
+        </section>
+        <section id="connect">
+          <h2>在 Mac 上连接 Firefox 窗口</h2>
+          <p>在「应用工作台」的「当前设备」选中 Ubuntu，从「运行中的窗口」找到 Firefox 并点击「连接窗口」。首次接管时，在 Ubuntu 本机确认系统控制授权。现在可以在 Mac 上滚动网页、输入中文、调整接收窗口的大小。</p>
+          <h3>如果 Firefox 还没打开</h3>
+          <p>在应用列表找到 Firefox，点「在原桌面打开」。程序由 Ubuntu 启动，下载的文件也保存在 Ubuntu。若双方需要分别工作，可以对支持的应用选择「独立运行」，在独立虚拟桌面中启动或恢复应用。</p>
+        </section>
+        <section id="disconnect">
+          <h2>断开连接，下次接着用</h2>
+          <p>关闭 Mac 上的接收窗口，Firefox 继续在 Ubuntu 上运行。只要应用还在，下次就能从「运行中的窗口」再次连接。需要彻底退出 Firefox 时，请使用远端应用画面中的退出菜单。</p>
+          <p>短暂断网后窗渡会尝试重连。远端应用已退出或独立会话已结束时，需要重新打开应用。</p>
+        </section>
+        <div class="continuation">
+          <a class="next" href="../faq/">遇到问题，查看排查步骤 <svg class="icon" aria-hidden="true"><use href="../assets/icons.svg#arrow"></use></svg></a>
+          <a href="https://github.com/chenrgSix/pane-ferry/blob/v0.1.5/docs/usage.md">完整使用教程 <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
+        </div>
+      </div>
+    </div>
+
+  </main>
+  <footer>
+    <div class="wrap">
+      <div class="foot-nav">
+        <a class="brand" href="../"><img src="../assets/paneferry.svg" width="37" height="37" alt="">窗渡 <span>PaneFerry</span></a>
+        <nav aria-label="页脚导航">
+          <a href="../download/">下载</a>
+          <a href="../guide/">快速开始</a>
+          <a href="../faq/">常见问题</a>
+          <a href="https://github.com/chenrgSix/pane-ferry/releases">版本记录 <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
+          <a href="https://github.com/chenrgSix/pane-ferry/issues">反馈问题 <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
+        </nav>
+      </div>
+      <div class="fine">
+        <span>在 <a href="https://github.com/chenrgSix/pane-ferry/blob/v0.1.5/LICENSE">PolyForm Noncommercial 1.0.0</a> 许可范围内免费使用。</span>
+        <div><a href="../llms.txt">项目概要</a><a href="../sitemap.xml">站点地图</a></div>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

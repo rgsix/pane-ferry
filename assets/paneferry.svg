@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>窗渡 PaneFerry</title>
+  <defs>
+    <linearGradient id="sea" x1="0" x2=".7" y2="1">
+      <stop stop-color="#44bcff"/>
+      <stop offset=".48" stop-color="#1976ff"/>
+      <stop offset="1" stop-color="#1241df"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#sea)"/>
+  <path d="M12 34V18a6 6 0 0 1 6-6h23a6 6 0 0 1 6 6v1H26a9 9 0 0 0-9 9v5z" fill="#afedff"/>
+  <path fill="white" fill-rule="evenodd" d="M20 33v-6a5 5 0 0 1 5-5h22a5 5 0 0 1 5 5v3l-32 7zm5-2 8-1.8V26h-8zm12-2.6 10-2.2V26H37zM9 42l46-10q-2 7-10 13c-5 1-8-2-14-1s-8 5-15 3z"/>
+  <path d="M10 51c12 5 16-5 25-3s11 3 20-2c-7 11-16 6-21 6-8-1-14 7-24-1" fill="#b3eeff"/>
+</svg>

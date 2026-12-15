@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+  <symbol id="up-right" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12M6.8 10l5.2 5.3 5.2-5.3M4 15.5v3.2c0 1.3.7 2 2 2h12c1.3 0 2-.7 2-2v-3.2"/></symbol>
+  <symbol id="menu" viewBox="0 0 24 24"><path d="M3 7h18M3 17h18"/></symbol>
+  <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
+  <symbol id="shrink" viewBox="0 0 24 24"><path d="M9 4v5H4m16 0h-5V4m0 16v-5h5M4 15h5v5"/></symbol>
+  <symbol id="windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M1.5 1.5h10v10h-10zm11 0h10v10h-10zm-11 11h10v10h-10zm11 0h10v10h-10z"/></symbol>
+  <symbol id="apple" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M15.4 3.9c.9-1.1 1.5-2.5 1.4-3.9-1.4.1-3 .9-3.9 2-.8.9-1.5 2.4-1.3 3.8 1.4.1 2.9-.8 3.8-1.9m4.9 4.3c-1.1-1.4-2.6-2.2-4.3-2.3-1.9-.2-3.4 1.1-4.4 1.1s-2.4-1.1-4-1.1c-2.1 0-4 1.2-5 3C.5 12.6 2 18 4 20.9c1 1.4 2 3 3.6 2.9 1.4-.1 2-1 3.9-1 1.8 0 2.3 1 3.9 1 1.6-.1 2.6-1.5 3.6-3 1.1-1.6 1.6-3.2 1.7-3.4-3.2-1.4-4.8-6-0.4-9.2"/></symbol>
+  <symbol id="ubuntu" viewBox="0 0 24 24">
+    <g fill="currentColor" stroke="none"><circle cx="3.1" cy="12" r="2.6"/><circle cx="16.5" cy="4.2" r="2.6"/><circle cx="16.5" cy="19.8" r="2.6"/></g>
+    <path d="M4.8 8.5a8 8 0 0 1 8.2-4.4M4.8 15.5a8 8 0 0 0 8.2 4.4m5.6-12.4a8 8 0 0 1 0 9" stroke-width="3.3" stroke-linecap="butt"/>
+  </symbol>
+  <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .6a11.7 11.7 0 0 0-3.7 22.8c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.7-1.3-1.7-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.7 1.3 3.4 1 .1-.8.4-1.3.8-1.6-2.6-.3-5.4-1.3-5.4-5.8 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.4 3.3 1.2a11.6 11.6 0 0 1 5.9 0c2.2-1.6 3.2-1.2 3.2-1.2.7 1.7.3 2.9.2 3.2a4.6 4.6 0 0 1 1.2 3.2c0 4.5-2.8 5.5-5.4 5.8.4.4.8 1.1.8 2.2v3.2c0 .3.2.7.8.6A11.7 11.7 0 0 0 12 .6Z"/></symbol>
+  <symbol id="panes" viewBox="0 0 32 32">
+    <rect x="3" y="4" width="21" height="17" rx="3.5" fill="#d9edff"/>
+    <rect x="9" y="11" width="20" height="17" rx="3.5" fill="white"/>
+    <path d="M10 16h18m-15-2.5h.2"/>
+  </symbol>
+  <symbol id="network" viewBox="0 0 32 32">
+    <rect x="3" y="5" width="19" height="15" rx="3" fill="#d9edff"/><path d="M13 20v5m-6 0h10"/>
+    <rect x="19" y="12" width="10" height="16" rx="2.5" fill="white"/><path d="M23 24.5h2"/>
+  </symbol>
+  <symbol id="reconnect" viewBox="0 0 32 32">
+    <path fill="#d9edff" d="M5 17a11 11 0 1 0 3.2-8L5 12" stroke="none"/>
+    <path d="M4 6v7h7m-7 0A12 12 0 1 1 5 21m11-12v8l5 3"/>
+  </symbol>
+  <symbol id="keys" viewBox="0 0 32 32">
+    <rect x="2" y="7" width="28" height="19" rx="4" fill="#e3f2ff"/>
+    <path d="M7.5 12.5h.2m5.4 0h.2m5.4 0h.2m5.4 0h.2m-17 4h.2m5.4 0h.2m5.4 0h.2m5.4 0h.2m-14 4.5h11"/>
+  </symbol>
+</svg>
