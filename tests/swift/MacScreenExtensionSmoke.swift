@@ -8,13 +8,18 @@ private func expectError(_ expected: NodeError, _ perform: () throws -> Void) th
 }
 
 @MainActor private func checkOffers() throws {
-    let source = ScreenExtension(), peer = UUID(), other = UUID()
+    var now: TimeInterval = 5
+    let source = ScreenExtension(uptime: { now }), peer = UUID(), other = UUID()
     try source.offer(to: peer, authorize: {})
     let id = source.status(for: peer)["offer"] as! String
     precondition(source.status(for: peer)["state"] as? String == "pending")
+    precondition(source.status(for: peer)["pending_ms"] as? Int == 120_000)
     precondition(source.status(for: other)["offer"] is NSNull)
+    precondition(source.status(for: other)["pending_ms"] == nil)
+    now += 73
     try source.offer(to: peer, authorize: { throw NodeError.invalid_request })
     precondition(source.status(for: peer)["offer"] as? String == id)
+    precondition(source.status(for: peer)["pending_ms"] as? Int == 47_000)
     try expectError(.session_controlled) { try source.offer(to: other, authorize: {}) }
     try expectError(.session_expired) { try source.stop(peer: other, id: id) }
     var sockets = [Int32](repeating: -1, count: 2)
@@ -26,6 +31,16 @@ private func expectError(_ expected: NodeError, _ perform: () throws -> Void) th
     try source.offer(to: peer, authorize: {})
     try expectError(.session_expired) { try source.stop(peer: peer, id: id) }
     precondition(source.status(for: peer)["offer"] as? String != id)
+    now += 120
+    precondition(source.status(for: peer)["state"] as? String == "idle")
+    precondition(source.status(for: peer)["pending_ms"] == nil)
+    try source.offer(to: peer, authorize: {})
+    let old = source.status(for: peer)["offer"] as! String
+    now += 121
+    try source.offer(to: peer, authorize: {})
+    precondition(source.status(for: peer)["pending_ms"] as? Int == 120_000)
+    try expectError(.session_expired) { try source.stop(peer: peer, id: old) }
+    print("PASS pending lifetime, expiry and fresh invitation without waiting for maintenance")
     print("PASS device-bound offers and stale cancellation")
 }
 

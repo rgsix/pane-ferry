@@ -14,14 +14,25 @@ import ScreenCaptureKit
         var capture: WindowCapture?
         var ready = false
 
-        init(peer: UUID) {
+        init(peer: UUID, now: TimeInterval) {
             self.peer = peer
-            deadline = ProcessInfo.processInfo.systemUptime + 120
+            deadline = now + 120
         }
     }
     nonisolated static var available: Bool { PFExtensionDisplay.available }
     private var current: Offer?
     private let width = 1920, height = 1080
+    private let uptime: () -> TimeInterval
+
+    init(uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.uptime = uptime
+    }
+
+    // A request can arrive between maintenance ticks. Never return or
+    // reattach an expired offer, even in that interval.
+    private func expire(at now: TimeInterval) {
+        if let deadline = current?.deadline, now >= deadline { stop() }
+    }
 
     /// Give a 60 fps receiver two opportunities to get a fresh surface per
     /// frame. Keep the same display through reconnects, including on systems
@@ -34,22 +45,29 @@ import ScreenCaptureKit
     }
 
     func status(for peer: UUID) -> [String: Any] {
+        let now = uptime()
+        expire(at: now)
         var result: [String: Any] = ["type":"display.extension.status", "state":"idle", "offer":NSNull()]
         guard let offer = current else { return result }
         guard offer.peer == peer else { result["state"] = "busy"; return result }
         result["offer"] = offer.id
         if offer.ready { result["state"] = "active" }
         else if offer.client != nil { result["state"] = "connecting" }
-        else { result["state"] = offer.display == nil ? "pending" : "reconnecting" }
+        else if offer.display != nil { result["state"] = "reconnecting" }
+        else if let deadline = offer.deadline {
+            result["state"] = "pending"
+            result["pending_ms"] = Int(ceil((deadline - now) * 1000))
+        }
         return result
     }
     func offer(to peer: UUID, authorize: () throws -> Void = ScreenExtension.authorize) throws {
+        expire(at: uptime())
         if let current {
             guard current.peer == peer else { throw NodeError.session_controlled }
             return
         }
         try authorize()
-        current = Offer(peer: peer)
+        current = Offer(peer: peer, now: uptime())
     }
     nonisolated static func authorize() throws {
         guard Self.available else { throw NodeError.display_extension_unavailable }
@@ -82,11 +100,11 @@ import ScreenCaptureKit
         offer.capture = nil
         offer.ready = false
         offer.client = nil
-        offer.deadline = ProcessInfo.processInfo.systemUptime + 20
+        offer.deadline = uptime() + 20
     }
     func maintain() {
+        expire(at: uptime())
         guard let offer = current else { return }
-        if let deadline = offer.deadline, ProcessInfo.processInfo.systemUptime >= deadline { stop(); return }
         if desktopLocked() || !CGPreflightScreenCaptureAccess() { stop(); return }
         if offer.ready, let display = offer.display,
            CGDisplayIsActive(display.displayID) == 0 || CGDisplayIsInMirrorSet(display.displayID) != 0 { stop() }
@@ -102,13 +120,14 @@ import ScreenCaptureKit
         offer.capture?.acknowledgeDisplay(frame)
     }
     func attach(peer: UUID, id: String, client: Client) async throws {
+        expire(at: uptime())
         guard let offer = current, offer.id == id, offer.peer == peer else { throw NodeError.session_expired }
         guard offer.client == nil else { throw NodeError.session_controlled }
         guard !client.local, client.session == nil, !client.extensionOnly, client.video else { throw NodeError.invalid_request }
         guard !desktopLocked(), CGPreflightScreenCaptureAccess() else { throw NodeError.screen_recording_required }
         offer.client = client
         client.extensionOnly = true
-        offer.deadline = ProcessInfo.processInfo.systemUptime + 10
+        offer.deadline = uptime() + 10
         do {
             if offer.display == nil {
                 offer.display = Self.makeDisplay(width: UInt32(width), height: UInt32(height), fps: client.rate.maximum())

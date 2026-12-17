@@ -106,6 +106,8 @@ Windows 发布器继续使用 RWP/1 与 RWN/2，hello 声明 `platform.windows`�
 
 源端用户在本机管理接口对选定配对设备发起 `display.extension.offer`。显示端以 `display.extension.query` 查询发给自己的邀请，用户接受后，先启用 H.264，再发 `display.extension.attach {offer}`。网络组件使用已经认证的设备身份填写本地 IPC 的 `peer_id`。源设备的本机管理接口负责发起和取消邀请，扩展会话独立于应用和整桌面目录。
 
+等待接受期间，`display.extension.status` 可随 `offer` 返回 `pending_ms`，表示源端单调时钟计算的剩余毫秒数，初始值为 120000。只有目标设备及源端对应的本地查询能读到该值。重复查询或重复发起同一有效邀请不会续期。旧版未返回该字段时，接收端仍可按原流程接受邀请。源端在查询、发起和接入时检查期限，过期后重发会生成新邀请。
+
 接入成功返回 `session.snapshot`，其 `mode` 为 `extension`，只包含该会话新建的一个显示输出。画面沿用可靠 QUIC 媒体流、几何版本及关键帧恢复。副屏会话只显示画面，由源端键鼠操作。显示端用 `display.extension.release {offer}` 结束，源端也可以从本机管理接口停止。过期邀请和恢复超时均释放资源。
 
 源端同时声明 `video.qos` 与 `display.extension.feedback.v1` 时，显示端可在 `video.enable` 中请求 `feedback:true`。显示端完成绘制后，在本次接入的连接上发送 `video.feedback {frame_id}`。连续绘制时允许合并为最近一次已绘制的帧号。源端只确认该连接已发送且尚未确认的帧，在编码前合并积压的原始画面。只有 `video.qos` 的旧源端仍按原流程接收扩展请求，副屏不发送反馈。副屏接入不授予任何输入权限。
