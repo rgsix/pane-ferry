@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { compileScript, parse } from "@vue/compiler-sfc";
 import ts from "typescript";
-import { createRenderer, nextTick } from "vue";
+import { createRenderer, h, nextTick, shallowReactive } from "vue";
 
 const source = await readFile(new URL("../src/ScreenExtension.vue", import.meta.url), "utf8");
 const script = compileScript(parse(source).descriptor, { id: "extension", inlineTemplate: true }).content
@@ -27,10 +27,14 @@ const renderer = createRenderer({
   patchProp(node, name, _old, value) { node.props[name] = value; },
 });
 function mount(props) {
-  const root = element("main"), app = renderer.createApp(component, props);
+  const state = shallowReactive(props);
+  const root = element("main"), app = renderer.createApp({ render: () => h(component, { ...state }) });
   app.mount(root);
   function all(node) { return [node, ...(node.children ?? []).flatMap(all)]; }
   return {
+    state,
+    timers: () => all(root).filter(node => node.props?.role === "timer").map(node => node.text),
+    text: () => all(root).map(node => node.text ?? "").join(" "),
     button: text => all(root).find(node => node.tag === "button" && node.text === text),
     hint: () => all(root).find(node => node.props?.role === "status")?.text,
     close: () => app.unmount(),
@@ -63,10 +67,11 @@ test("the workbench offers, accepts and ends only the selected device's display 
     assert.equal(button.props.disabled, false);
     await button.props.onClick(); await settle();
     assert.match(source.hint(), /等待对方/);
-    await source.button("结束屏幕扩展").props.onClick(); await settle();
+    await source.button("取消邀请").props.onClick(); await settle();
   } finally { source.close(); }
   status = { local: null, receiving: null, remote: { source: true, receive: false, offer } };
-  const receiver = mount({ endpoint, canProvide: false, canReceive: true });
+  const peers = [{ id: endpoint.peerId, name: "工作设备", connected: true, address: "192.168.1.20" }];
+  const receiver = mount({ endpoint, peers, canProvide: false, canReceive: true });
   try {
     await settle();
     await receiver.button("接受并用本机显示").props.onClick(); await settle();
@@ -81,4 +86,162 @@ test("the workbench offers, accepts and ends only the selected device's display 
     assert.match(legacy.hint(), /暂不支持/);
     assert.equal(legacy.button("接受并用本机显示"), undefined);
   } finally { legacy.close(); }
+});
+
+const peerA = { id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", name: "书房", address: "192.168.1.10", connected: true };
+const peerB = { id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", name: "办公室", address: "192.168.1.20", connected: true };
+const remoteStatus = (offer, ms) => ({ local: null, receiving: null, remote: { source: true, receive: false, offer, pending_ms: ms } });
+function fakeClock(t) {
+  let time = 0;
+  t.mock.method(performance, "now", () => time);
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  return async ms => { time += ms; t.mock.timers.tick(ms); await settle(); };
+}
+
+test("count down the original source lifetime, expire, send a fresh invitation and end active sharing", async t => {
+  const advance = fakeClock(t);
+  let local = { state: "pending", offer: "first", pending_ms: 2300 };
+  const actions = [];
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_status") return { local, remote: { receive: true }, receiving: null };
+    actions.push([args.action, args.offer]);
+    local = args.action === "offer" ? { state: "pending", offer: "second", pending_ms: 120000 } : { state: "idle", offer: null };
+  };
+  const view = mount({ endpoint: { peerId: peerA.id }, peers: [peerA], canProvide: true, canReceive: false });
+  try {
+    await settle();
+    assert.deepEqual(view.timers(), ["剩余 0:03"]);
+    assert.match(view.hint(), /书房/);
+    await advance(1000);
+    assert.deepEqual(view.timers(), ["剩余 0:02"]);
+    local = { ...local, pending_ms: 800 };
+    await advance(500);
+    local = { state: "idle", offer: null };
+    await advance(1500);
+    assert.match(view.hint(), /已过期/);
+    await view.button("重新发送邀请").props.onClick(); await settle();
+    assert.deepEqual(view.timers(), ["剩余 2:00"]);
+    local = { state: "active", offer: "second" };
+    await advance(1500);
+    assert.deepEqual(view.timers(), []);
+    await view.button("结束屏幕扩展").props.onClick(); await settle();
+    assert.deepEqual(actions, [["offer", null], ["stop", "second"]]);
+  } finally { view.close(); }
+});
+
+test("an invitation on another page binds acceptance to its sender and never switches the picker", async t => {
+  const advance = fakeClock(t);
+  const reads = [], actions = [];
+  let attention = 0, incoming = remoteStatus("first", 7500);
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_status") {
+      reads.push(args.endpoint.peerId);
+      return args.endpoint.peerId === peerB.id ? structuredClone(incoming) : remoteStatus(null);
+    }
+    actions.push(args);
+    incoming = { ...incoming, receiving: args.offer };
+  };
+  const view = mount({ endpoint: { peerId: peerA.id }, peers: [{ ...peerA, connected: false }, peerB],
+    canProvide: false, canReceive: true, showCard: false, onAttention: () => attention++ });
+  try {
+    await settle();
+    assert.deepEqual(reads, [peerB.id]);
+    assert.equal(attention, 1);
+    assert.match(view.text(), /办公室/);
+    assert.match(view.text(), /192.168.1.20/);
+    const staleButton = view.button("接受并用本机显示");
+    await view.button("收起").props.onClick(); await settle();
+    incoming = remoteStatus("first", 3500);
+    await advance(4000);
+    assert.equal(attention, 1);
+    assert.equal(view.button("接受并用本机显示"), undefined);
+    await view.button("查看来自 办公室 的屏幕扩展邀请").props.onClick(); await settle();
+    await advance(3500);
+    assert.equal(view.button("接受并用本机显示"), undefined);
+    await staleButton.props.onClick();
+    assert.deepEqual(actions, []);
+    incoming = remoteStatus("second", 113000);
+    await advance(500);
+    assert.equal(attention, 2);
+    await staleButton.props.onClick();
+    assert.deepEqual(actions, []);
+    await view.button("接受并用本机显示").props.onClick(); await settle();
+    assert.deepEqual(actions, [{ action: "accept", offer: "second", endpoint: { peerId: peerB.id } }]);
+    assert.equal(view.state.endpoint.peerId, peerA.id);
+    assert.equal(view.button("接受并用本机显示"), undefined);
+  } finally { view.close(); }
+});
+
+test("without a selection, late replies from removed peers cannot reopen invitations", async t => {
+  const advance = fakeClock(t);
+  let answer, attention = 0, reads = 0;
+  globalThis.extensionTestInvoke = async (_command, args) => {
+    reads++;
+    if (args.endpoint.peerId === peerA.id) return new Promise(resolve => { answer = resolve; });
+    return remoteStatus("other");
+  };
+  const view = mount({ endpoint: { peerId: "" }, peers: [peerA, peerB], canProvide: false,
+    canReceive: true, showCard: false, onAttention: () => attention++ });
+  try {
+    await settle();
+    assert.match(view.text(), /办公室/);
+    assert.deepEqual(view.timers(), []);
+    view.state.peers = [peerB]; await settle();
+    answer(remoteStatus("late", 60000)); await settle();
+    assert.doesNotMatch(view.text(), /书房/);
+    assert.equal(attention, 1);
+    view.state.peers = []; await settle();
+    assert.equal(view.button("接受并用本机显示"), undefined);
+  } finally { view.close(); }
+  await advance(10000);
+  assert.equal(reads, 2);
+});
+
+test("simultaneous invitations require one explicit choice and cannot double-accept", async t => {
+  const advance = fakeClock(t);
+  const actions = [], reads = [];
+  let finish;
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_status") {
+      const id = args.endpoint.peerId;
+      reads.push(id);
+      return { ...remoteStatus(id), receiving: actions[0]?.offer === id ? id : null };
+    }
+    actions.push(args);
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const view = mount({ endpoint: { peerId: peerA.id }, peers: [peerA, peerB], canProvide: false, canReceive: true });
+  try {
+    await settle();
+    assert.match(view.text(), /书房/);
+    assert.match(view.text(), /办公室/);
+    await view.button("收起").props.onClick(); await settle();
+    const acceptB = view.button("接受并用本机显示");
+    const inFlight = acceptB.props.onClick();
+    await acceptB.props.onClick();
+    assert.deepEqual(actions, [{ endpoint: { peerId: peerB.id }, action: "accept", offer: peerB.id }]);
+    finish(); await inFlight; await settle();
+    const before = reads.length;
+    await advance(4000);
+    assert.deepEqual(reads.slice(before), [peerB.id]);
+    assert.equal(view.button("接受并用本机显示"), undefined);
+    assert.match(view.hint(), /另一台设备/);
+  } finally { view.close(); }
+});
+
+test("a disconnected selected device cannot be accepted using a stale prompt", async () => {
+  const actions = [];
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_status") return remoteStatus("invite", 25000);
+    actions.push(args);
+  };
+  const view = mount({ endpoint: { peerId: peerA.id }, peers: [peerA], canProvide: false, canReceive: true });
+  try {
+    await settle();
+    const old = view.button("接受并用本机显示");
+    view.state.peers = [{ ...peerA, connected: false }]; await settle();
+    await old.props.onClick();
+    assert.deepEqual(actions, []);
+    assert.equal(view.button("接受并用本机显示"), undefined);
+  } finally { view.close(); }
 });

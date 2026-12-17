@@ -112,6 +112,16 @@ const selectedPeer = computed(() => nativePeers.value.find(peer => peer.device_i
 function peerLabel(peer: NativePeer): string {
   return savedConnections.value.find(row => row.peerId === peer.device_id)?.name || peer.name;
 }
+const displayPeers = computed(() => nativePeers.value.map(peer => ({
+  id: peer.device_id, name: peerLabel(peer), address: peer.address, connected: peer.connected,
+})));
+async function requestDisplayAttention() {
+  if (document.hasFocus()) return;
+  try {
+    const { getCurrentWindow, UserAttentionType } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().requestUserAttention(UserAttentionType.Informational);
+  } catch { /* The invitation stays visible in the workbench. */ }
+}
 const networkReady = ref(false);
 let networkRevision = 0;
 const automaticStatus = ref<AutomaticStatus>(emptyAutomaticStatus());
@@ -824,7 +834,7 @@ onUnmounted(() => {
         <p v-if="savedConnectionNotice" class="hint" role="status">{{ savedConnectionNotice }}</p>
       </section>
 
-      <div v-if="activePage === 'apps'" class="page-content">
+      <div v-if="activePage === 'apps'">
         <div class="workspace-toolbar">
           <div class="device-picker">
             <span class="device-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="13" rx="2" /><path d="M8 21h8m-4-4v4" /></svg></span>
@@ -843,10 +853,13 @@ onUnmounted(() => {
         <p v-if="nativeWarning || savedConnectionError" class="alert error" role="alert">{{ nativeWarning || savedConnectionError }}</p>
         <div v-if="error" class="alert error" role="alert">{{ error }}</div>
         <div v-if="notice" class="alert notice" role="status">{{ notice }}</div>
+      </div>
+      <ScreenExtension v-if="localNode?.display_extension_source || localNode?.display_extension_receive"
+        :endpoint="endpoint" :peers="displayPeers" :show-card="activePage === 'apps' && valid"
+        :can-provide="!!localNode.display_extension_source" :can-receive="!!localNode.display_extension_receive"
+        @attention="requestDisplayAttention" />
+      <div v-if="activePage === 'apps'" class="page-content">
         <div v-if="valid" class="workspace-actions">
-        <ScreenExtension v-if="localNode?.display_extension_source || localNode?.display_extension_receive"
-          :key="endpoint.peerId" :endpoint="endpoint" :can-provide="!!localNode.display_extension_source"
-          :can-receive="!!localNode.display_extension_receive" />
         <section class="quick-action desktop-action" aria-labelledby="desktop-title">
           <div class="quick-action-heading"><span class="action-symbol" aria-hidden="true">▣</span><div><h2 id="desktop-title">整桌面</h2><p class="hint">查看完整桌面和系统弹窗</p></div><button class="icon-action" :disabled="busy" aria-label="刷新显示器" title="刷新显示器" @click="refresh">↻</button></div>
           <p v-if="monitorWarning" class="hint" role="status">{{ monitorWarning }}</p>

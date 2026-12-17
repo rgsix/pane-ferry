@@ -206,6 +206,24 @@ footer { display: flex; justify-content: space-between; gap: 16px; margin-top: 2
 .quick-action h2 { font-size: 14px; }
 .quick-action .hint { margin-top: 3px; font-size: 11px; }
 .action-symbol { font-size: 21px; }
+.screen-extension { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
+.screen-extension .quick-action-heading { flex: 1 1 250px; min-width: 0; overflow-wrap: anywhere; }
+.screen-extension > button { padding: 6px 10px; font-size: 12px; }
+.screen-extension [role="alert"], .extension-invite [role="alert"] { flex-basis: 100%; color: var(--danger); }
+.extension-time { color: var(--accent); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.extension-invitations {
+  position: fixed; z-index: 10; bottom: 22px; right: 24px;
+  width: min(380px, calc(100vw - 48px)); max-height: calc(100vh - 44px); overflow-y: auto;
+  border-radius: 14px; background: var(--surface); box-shadow: 0 8px 32px #1b263930;
+}
+.extension-invite { padding: 17px 19px; border: 1px solid var(--control-border); border-radius: 14px; overflow-wrap: anywhere; }
+.extension-header, .extension-buttons { display: flex; align-items: center; gap: 10px; }
+.extension-header { justify-content: space-between; }
+.extension-header h2 { font-size: 15px; }
+.extension-invite p { margin: 10px 0 0; }
+.extension-invite .hint { margin-top: 4px; }
+.extension-buttons { justify-content: flex-end; margin-top: 16px; }
+.extension-expand { width: 100%; white-space: normal; }
 .icon-action { padding: 3px 7px; font-size: 20px; border-color: transparent; background: transparent; }
 .monitor-row { display: flex; align-items: center; gap: 10px; margin-top: 11px; }
 .monitor-row strong { display: block; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
