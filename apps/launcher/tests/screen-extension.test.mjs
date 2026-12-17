@@ -245,3 +245,52 @@ test("a disconnected selected device cannot be accepted using a stale prompt", a
     assert.equal(view.button("接受并用本机显示"), undefined);
   } finally { view.close(); }
 });
+
+test("a failed acceptance remains visible on another page after the sender cancels", async t => {
+  const advance = fakeClock(t);
+  let cancelled = false;
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_status") {
+      return remoteStatus(!cancelled && args.endpoint.peerId === peerB.id ? "offer" : null);
+    }
+    cancelled = true;
+    throw "对方已结束这次扩展邀请。";
+  };
+  const view = mount({ endpoint: { peerId: peerA.id }, peers: [peerA, peerB],
+    showCard: false, canProvide: false, canReceive: true });
+  try {
+    await settle();
+    await view.button("接受并用本机显示").props.onClick(); await settle();
+    await advance(4000);
+    assert.equal(view.button("接受并用本机显示"), undefined);
+    assert.match(view.text(), /办公室.*对方已结束这次扩展邀请/);
+    await view.button("关闭提示").props.onClick(); await settle();
+    await advance(4000);
+    assert.doesNotMatch(view.text(), /对方已结束/);
+  } finally { view.close(); }
+});
+
+test("a receiver exit before the first frame survives polling without a selected device", async t => {
+  const advance = fakeClock(t);
+  let attempts = 0, failed = false;
+  globalThis.extensionTestInvoke = async command => {
+    if (command === "display_extension_action") { attempts++; return; }
+    if (attempts === 1 && !failed) {
+      failed = true;
+      throw "副屏连接失败，请检查图形桌面、视频解码器和源设备的录屏权限。";
+    }
+    return attempts === 2 ? { ...remoteStatus(null), receiving: "retry" } : remoteStatus(attempts ? "retry" : "first");
+  };
+  const view = mount({ endpoint: { peerId: "" }, peers: [peerB],
+    showCard: false, canProvide: false, canReceive: true });
+  try {
+    await settle();
+    await view.button("接受并用本机显示").props.onClick(); await settle();
+    assert.match(view.text(), /办公室.*副屏连接失败/);
+    await advance(4000);
+    assert.match(view.text(), /副屏连接失败/);
+    await view.button("接受并用本机显示").props.onClick(); await settle();
+    assert.doesNotMatch(view.text(), /副屏连接失败/);
+    assert.equal(attempts, 2);
+  } finally { view.close(); }
+});

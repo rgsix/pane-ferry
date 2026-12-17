@@ -39,9 +39,17 @@ fn offer_id(value: Option<&str>) -> Result<&str, String> {
 
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 impl Service {
-    fn current(&self) -> Result<std::sync::MutexGuard<'_, Option<Receiver>>, String> {
+    fn current(
+        &self,
+        check_exit_for: Option<&str>,
+    ) -> Result<std::sync::MutexGuard<'_, Option<Receiver>>, String> {
         let mut current = self.receiver.lock().map_err(|_| "副屏状态读取失败。")?;
-        if let Some(r) = current.as_mut() {
+        // Reaping a failed child reports its error only once. A background
+        // query for a different peer must not consume that notification.
+        if let Some(r) = current
+            .as_mut()
+            .filter(|r| check_exit_for.is_none_or(|peer| r.peer == peer))
+        {
             if let Some(exit) = r.process.try_wait().map_err(|_| "副屏状态读取失败。")? {
                 *current = None;
                 if !exit.success() {
@@ -53,8 +61,15 @@ impl Service {
         }
         Ok(current)
     }
+    fn receiving(&self, peer: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .current(Some(peer))?
+            .as_ref()
+            .filter(|r| r.peer == peer)
+            .map(|r| r.offer.clone()))
+    }
     fn accept(&self, script: &Path, peer: &str, offer: &str) -> Result<(), String> {
-        let mut current = self.current()?;
+        let mut current = self.current(None)?;
         if let Some(r) = current.as_ref() {
             return if r.peer == peer && r.offer == offer {
                 Ok(())
@@ -80,7 +95,7 @@ impl Service {
         Ok(())
     }
     fn detach(&self, peer: &str, offer: &str) -> Result<(), String> {
-        let mut current = self.current()?;
+        let mut current = self.current(Some(peer))?;
         if let Some(r) = current.as_mut() {
             if r.peer != peer || r.offer != offer {
                 return Err("当前设备已切换，请刷新。".into());
@@ -90,7 +105,7 @@ impl Service {
         Ok(())
     }
     fn forget(&self, peer: &str) {
-        if let Ok(mut current) = self.current() {
+        if let Ok(mut current) = self.current(Some(peer)) {
             if let Some(r) = current.as_mut().filter(|r| r.peer == peer) {
                 drop(r.process.stdin.take());
             }
@@ -145,11 +160,7 @@ pub async fn display_extension_status(
     #[cfg(not(target_os = "macos"))]
     let local = Value::Null;
     #[cfg(target_os = "linux")]
-    let receiving = service
-        .current()?
-        .as_ref()
-        .filter(|r| r.peer == endpoint.peer_id)
-        .map(|r| r.offer.clone());
+    let receiving = service.receiving(&endpoint.peer_id)?;
     #[cfg(not(target_os = "linux"))]
     let receiving: Option<String> = {
         let _ = &service;
@@ -217,23 +228,46 @@ pub async fn display_extension_action(
 mod tests {
     use super::*;
     #[test]
+    fn another_peer_cannot_consume_a_receiver_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fixture.py");
+        std::fs::write(&script, "raise SystemExit(1)\n").unwrap();
+        let service = Service::default();
+        service.accept(&script, "a", "one").unwrap();
+        {
+            let mut slot = service.receiver.lock().unwrap();
+            assert!(!slot.as_mut().unwrap().process.wait().unwrap().success());
+        }
+        assert_eq!(service.receiving("b").unwrap(), None);
+        service.forget("b");
+        assert!(service.receiving("a").unwrap_err().contains("副屏连接失败"));
+        assert_eq!(service.receiving("a").unwrap(), None);
+    }
+
+    #[test]
     fn receiver_is_owned_by_one_peer_and_offer_until_it_exits() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fixture.py");
         std::fs::write(&script, "import sys\nsys.stdin.buffer.read()\n").unwrap();
         let service = Service::default();
         service.accept(&script, "a", "one").unwrap();
-        let pid = service.current().unwrap().as_ref().unwrap().process.id();
+        let pid = || {
+            service
+                .current(None)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .process
+                .id()
+        };
+        let first = pid();
         service.accept(&script, "a", "one").unwrap();
-        assert_eq!(
-            service.current().unwrap().as_ref().unwrap().process.id(),
-            pid
-        );
+        assert_eq!(pid(), first);
         assert!(service.accept(&script, "b", "one").is_err());
         assert!(service.detach("a", "two").is_err());
         service.forget("b");
         assert!(service
-            .current()
+            .current(None)
             .unwrap()
             .as_ref()
             .unwrap()
@@ -242,10 +276,10 @@ mod tests {
             .is_some());
         service.detach("a", "one").unwrap();
         service
-            .current()
+            .current(None)
             .unwrap()
             .as_mut()
             .map(|r| r.process.wait().unwrap());
-        assert!(service.current().unwrap().is_none());
+        assert!(service.current(None).unwrap().is_none());
     }
 }

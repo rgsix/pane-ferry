@@ -25,6 +25,13 @@ const entries = reactive(new Map<string, Entry>());
 const selected = computed(() => entries.get(props.endpoint.peerId));
 const peer = computed(() => props.peers.find(p => p.id === props.endpoint.peerId));
 const working = ref(false);
+// The invitation and the selected device card may both disappear before
+// the receiver starts. Keep failures visible until dismissed or retried.
+const receiverError = ref<{ name: string; message: string }>();
+function reportReceiverError(entry: Entry, error: unknown) {
+  const name = props.peers.find(p => p.id === entry.id)?.name ?? "对方设备";
+  receiverError.value = { name, message: String(error) };
+}
 const now = ref(performance.now());
 let clock: ReturnType<typeof setInterval> | undefined;
 function deadline(offer: Offer | null, started: number) {
@@ -129,8 +136,9 @@ async function refresh(entry: Entry) {
     entry.remoteUntil = deadline(value.remote, started);
   } catch (e) {
     if (entry.revision !== current) return;
+    if (entry.status?.receiving) reportReceiverError(entry, e);
+    else entry.statusError = String(e);
     entry.status = undefined;
-    entry.statusError = String(e);
     entry.localUntil = undefined;
     entry.remoteUntil = undefined;
   } finally {
@@ -174,6 +182,7 @@ async function act(entry: Entry, action: Action, offer?: string | null) {
   clearTimeout(entry.timer);
   queue.delete(entry);
   entry.actionError = "";
+  if (action === "accept") receiverError.value = undefined;
   try {
     await invoke("display_extension_action", { endpoint: { peerId: entry.id }, action, offer: offer ?? null });
     if (action === "stop") entry.localUntil = undefined;
@@ -181,8 +190,10 @@ async function act(entry: Entry, action: Action, offer?: string | null) {
       entry.status.receiving = offer;
       entry.remoteUntil = undefined;
     }
-  } catch (e) { entry.actionError = String(e); }
-  finally {
+  } catch (e) {
+    if (action === "accept" || action === "detach") reportReceiverError(entry, e);
+    else entry.actionError = String(e);
+  } finally {
     working.value = false;
     if (entries.get(entry.id) === entry) enqueue(entry);
   }
@@ -201,7 +212,14 @@ async function act(entry: Entry, action: Action, offer?: string | null) {
     <button v-if="status?.receiving" :disabled="working" @click="act(selected, 'detach', status.receiving)">退出副屏</button>
     <p v-if="selected.actionError || selected.statusError" class="hint" role="alert">{{ selected.actionError || selected.statusError }}</p>
   </section>
-  <div v-if="invitations.length" class="extension-invitations" aria-label="屏幕扩展邀请">
+  <div v-if="receiverError || invitations.length" class="extension-invitations" aria-label="屏幕扩展邀请">
+    <section v-if="receiverError" class="extension-invite">
+      <div class="extension-header">
+        <h2>屏幕扩展 · {{ receiverError.name }}</h2>
+        <button @click="receiverError = undefined">关闭提示</button>
+      </div>
+      <p role="alert">{{ receiverError.message }}</p>
+    </section>
     <section v-for="{ peer: from, entry, offer } in invitations" :key="from.id + offer" class="extension-invite">
       <button v-if="entry.collapsed === offer" class="extension-expand" @click="entry.collapsed = undefined">查看来自 {{ from.name }} 的屏幕扩展邀请</button>
       <template v-else>
@@ -211,7 +229,6 @@ async function act(entry: Entry, action: Action, offer?: string | null) {
         </div>
         <p role="status"><strong>{{ from.name }}</strong> 想用这块屏幕显示扩展桌面。</p>
         <p class="hint">{{ from.address }} · 接受后将全屏显示，可随时退出。</p>
-        <p v-if="entry.actionError" class="hint" role="alert">{{ entry.actionError }}</p>
         <div class="extension-buttons">
           <button :disabled="working" @click="entry.collapsed = offer">收起</button>
           <button class="primary-action" :disabled="working" @click="act(entry, 'accept', offer)">接受并用本机显示</button>
