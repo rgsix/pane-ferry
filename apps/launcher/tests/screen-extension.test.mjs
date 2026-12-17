@@ -294,3 +294,107 @@ test("a receiver exit before the first frame survives polling without a selected
     assert.equal(attempts, 2);
   } finally { view.close(); }
 });
+
+test("the receiver stays bound during acceptance, disconnect and a failed status read until it exits", async t => {
+  const advance = fakeClock(t);
+  const actions = [], reads = [];
+  let accepted, exited = false, failRead = false;
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_action") {
+      actions.push(args);
+      if (args.action === "accept") return new Promise(resolve => { accepted = resolve; });
+      return;
+    }
+    reads.push(args.endpoint.peerId);
+    if (args.endpoint.peerId === peerB.id) return remoteStatus(accepted ? "offer-b" : null);
+    if (!accepted) return remoteStatus("offer-a");
+    if (failRead) throw "副屏状态读取失败。";
+    return { local: null, remote: null, receiving: exited ? null : "offer-a" };
+  };
+  const view = mount({ endpoint: { peerId: peerB.id }, peers: [peerA, peerB], canProvide: false, canReceive: true });
+  try {
+    await settle();
+    const accepting = view.button("接受并用本机显示").props.onClick();
+    view.state.peers = [{ ...peerA, connected: false }, peerB]; await settle();
+    reads.length = 0;
+    accepted(); await accepting; await settle();
+    assert.deepEqual(reads, [peerA.id]);
+    assert.match(view.hint(), /书房/);
+    view.state.peers = [peerB];
+    view.state.showCard = false;
+    await settle();
+    failRead = true;
+    await advance(4000);
+    assert.equal(view.button("接受并用本机显示"), undefined);
+    failRead = false;
+    await advance(4000);
+    assert.deepEqual(reads, [peerA.id, peerA.id, peerA.id]);
+    await view.button("退出副屏").props.onClick(); await settle();
+    assert.deepEqual(actions, [
+      { endpoint: { peerId: peerA.id }, action: "accept", offer: "offer-a" },
+      { endpoint: { peerId: peerA.id }, action: "detach", offer: "offer-a" },
+    ]);
+    assert.equal(view.button("接受并用本机显示"), undefined);
+    exited = true;
+    await advance(4000);
+    assert.equal(view.button("退出副屏"), undefined);
+    assert.match(view.text(), /办公室/);
+    assert.ok(view.button("接受并用本机显示"));
+  } finally { view.close(); }
+});
+
+test("a late reply from before a different session cannot reopen a cancelled invitation", async t => {
+  const advance = fakeClock(t);
+  let oldReply, freshReply, phase = "pending", attention = 0;
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_action") { phase = "active"; return; }
+    if (args.endpoint.peerId === peerA.id) {
+      return new Promise(resolve => {
+        if (!oldReply) oldReply = resolve;
+        else freshReply = resolve;
+      });
+    }
+    if (phase === "active") return { ...remoteStatus(null), receiving: "b" };
+    return remoteStatus(phase === "pending" ? "b" : null);
+  };
+  const view = mount({ endpoint: { peerId: "" }, peers: [peerA, peerB], canProvide: false,
+    canReceive: true, showCard: false, onAttention: () => attention++ });
+  try {
+    await settle();
+    await view.button("接受并用本机显示").props.onClick(); await settle();
+    await advance(2700);
+    oldReply(remoteStatus("cancelled", 60000)); await settle();
+    phase = "ended";
+    await advance(1300);
+    assert.doesNotMatch(view.text(), /接受并用本机显示/);
+    assert.equal(attention, 1);
+    freshReply(remoteStatus("new", 60000)); await settle();
+    assert.match(view.text(), /书房/);
+    assert.equal(attention, 2);
+  } finally { view.close(); }
+});
+
+test("a cached invitation stays hidden after a short session until a new query confirms it", async () => {
+  let phase = "pending", recheck, attention = 0;
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_action") { phase = args.action; return; }
+    if (args.endpoint.peerId === peerA.id) {
+      if (phase === "pending") return remoteStatus("a");
+      return new Promise(resolve => { recheck = resolve; });
+    }
+    return { ...remoteStatus(phase === "pending" ? "b" : null), receiving: phase === "accept" ? "b" : null };
+  };
+  const view = mount({ endpoint: { peerId: peerB.id }, peers: [peerA, peerB],
+    canProvide: false, canReceive: true, onAttention: () => attention++ });
+  try {
+    await settle();
+    await view.button("收起").props.onClick(); await settle();
+    await view.button("接受并用本机显示").props.onClick(); await settle();
+    await view.button("退出副屏").props.onClick(); await settle();
+    assert.doesNotMatch(view.text(), /书房/);
+    const previous = attention;
+    recheck(remoteStatus("a")); await settle();
+    assert.ok(view.button("查看来自 书房 的屏幕扩展邀请"));
+    assert.equal(attention, previous);
+  } finally { view.close(); }
+});

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref, watch } from "vue";
+import { computed, onUnmounted, reactive, ref, shallowRef, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { Endpoint } from "./launcher-types";
 
@@ -25,12 +25,13 @@ const entries = reactive(new Map<string, Entry>());
 const selected = computed(() => entries.get(props.endpoint.peerId));
 const peer = computed(() => props.peers.find(p => p.id === props.endpoint.peerId));
 const working = ref(false);
+// The local receiver can keep reconnecting after its peer goes offline.
+const receiver = shallowRef<{ entry: Entry; name: string; offer: string }>();
 // The invitation and the selected device card may both disappear before
 // the receiver starts. Keep failures visible until dismissed or retried.
 const receiverError = ref<{ name: string; message: string }>();
-function reportReceiverError(entry: Entry, error: unknown) {
-  const name = props.peers.find(p => p.id === entry.id)?.name ?? "对方设备";
-  receiverError.value = { name, message: String(error) };
+function reportReceiverError(error: unknown) {
+  receiverError.value = { name: receiver.value?.name ?? "对方设备", message: String(error) };
 }
 const now = ref(performance.now());
 let clock: ReturnType<typeof setInterval> | undefined;
@@ -48,9 +49,8 @@ watch(() => [...entries.values()].some(e => e.localUntil != null || e.remoteUnti
   if (ticking) clock = setInterval(() => { now.value = performance.now(); }, 250);
 });
 
-const receiving = computed(() => [...entries.values()].find(e => e.status?.receiving));
 const invitations = computed(() => {
-  if (!props.canReceive || receiving.value) return [];
+  if (!props.canReceive || receiver.value) return [];
   return props.peers.flatMap(p => {
     const entry = entries.get(p.id);
     const remote = entry?.status?.remote;
@@ -71,10 +71,16 @@ const status = computed(() => selected.value?.status);
 const localOffer = computed(() => status.value?.local?.offer);
 const pending = computed(() => status.value?.local?.state === "pending");
 const hint = computed(() => {
+  const current = receiver.value;
+  if (current) {
+    const from = `「${current.name}」`;
+    if (current.entry.statusError) return `正在确认与${from}的副屏连接状态。`;
+    if (!current.entry.status?.receiving) return `正在连接${from}…`;
+    if (!props.peers.some(p => p.id === current.entry.id && p.connected)) return `正在等待${from}重新连接。`;
+    return current.entry === selected.value ? "本机正在接收扩展画面。" : `本机正在显示另一台设备${from}的扩展桌面。`;
+  }
   const value = status.value;
-  if (receiving.value && receiving.value !== selected.value) return "本机正在显示另一台设备的扩展桌面。";
   if (!value) return "正在读取设备能力…";
-  if (value.receiving) return "本机正在接收扩展画面。";
   switch (value.local?.state) {
     case "busy": return "本机桌面正在扩展到其他设备。";
     case "pending": {
@@ -100,7 +106,29 @@ const hint = computed(() => {
 // concurrency so a slow peer cannot stall every other invitation.
 const queue = new Set<Entry>();
 let running = 0;
+function cancelPoll(entry: Entry) {
+  entry.revision++;
+  clearTimeout(entry.timer);
+  queue.delete(entry);
+}
+function bindReceiver(entry: Entry, offer: string) {
+  const name = props.peers.find(p => p.id === entry.id)?.name ?? "对方设备";
+  receiver.value = { entry, name, offer };
+  // Discard both cached and in-flight invitations, but remember which
+  // ones the user collapsed or already received a notification for.
+  for (const other of entries.values()) {
+    if (other === entry) continue;
+    cancelPoll(other);
+    other.status = undefined;
+    other.localUntil = other.remoteUntil = undefined;
+  }
+}
+function releaseReceiver(entry: Entry) {
+  receiver.value = undefined;
+  for (const other of entries.values()) if (other !== entry) enqueue(other);
+}
 function enqueue(entry: Entry) {
+  if (receiver.value && receiver.value.entry !== entry) return;
   clearTimeout(entry.timer);
   queue.add(entry);
   pump();
@@ -117,15 +145,10 @@ async function refresh(entry: Entry) {
   const current = ++entry.revision;
   const started = performance.now();
   try {
-    // An invitation may have been cancelled while a different peer owned
-    // the screen. Require a new query before showing it again.
-    if (receiving.value && receiving.value !== entry && !props.canProvide) {
-      entry.status = undefined;
-      entry.remoteUntil = undefined;
-      return;
-    }
     const value = await invoke<Status>("display_extension_status", { endpoint: { peerId: entry.id } });
     if (entry.revision !== current) return;
+    if (value.receiving && receiver.value?.offer !== value.receiving) bindReceiver(entry, value.receiving);
+    if (value.receiving === null && receiver.value?.entry === entry) releaseReceiver(entry);
     now.value = performance.now();
     if (entry.status?.remote?.offer !== value.remote?.offer) entry.actionError = "";
     if (value.local?.state === "idle" && entry.localUntil != null) entry.expired = entry.localUntil <= now.value;
@@ -136,8 +159,9 @@ async function refresh(entry: Entry) {
     entry.remoteUntil = deadline(value.remote, started);
   } catch (e) {
     if (entry.revision !== current) return;
-    if (entry.status?.receiving) reportReceiverError(entry, e);
-    else entry.statusError = String(e);
+    // A failed read cannot confirm that the native receiver has exited.
+    if (receiver.value?.entry === entry && entry.statusError !== String(e)) reportReceiverError(e);
+    entry.statusError = String(e);
     entry.status = undefined;
     entry.localUntil = undefined;
     entry.remoteUntil = undefined;
@@ -150,13 +174,12 @@ async function refresh(entry: Entry) {
   }
 }
 function remove(entry: Entry) {
-  entry.revision++;
-  clearTimeout(entry.timer);
-  queue.delete(entry);
+  cancelPoll(entry);
   entries.delete(entry.id);
 }
 watch(() => {
   const ids = new Set<string>();
+  if (receiver.value) ids.add(receiver.value.entry.id);
   if (props.endpoint.peerId && (props.showCard || props.canProvide)) ids.add(props.endpoint.peerId);
   if (props.canReceive) for (const p of props.peers) if (p.connected) ids.add(p.id);
   return ids;
@@ -175,24 +198,26 @@ onUnmounted(() => {
 
 async function act(entry: Entry, action: Action, offer?: string | null) {
   if (working.value || entries.get(entry.id) !== entry) return;
-  if (action === "accept" && (!invitations.value.some(item => item.entry === entry && item.offer === offer) ||
-      (entry.remoteUntil != null && entry.remoteUntil <= performance.now()))) return;
+  if (action === "detach" && (receiver.value?.entry !== entry || receiver.value.offer !== offer)) return;
+  if (action === "accept") {
+    if (!offer || !invitations.value.some(item => item.entry === entry && item.offer === offer) ||
+        (entry.remoteUntil != null && entry.remoteUntil <= performance.now())) return;
+    bindReceiver(entry, offer);
+    receiverError.value = undefined;
+    entry.status = undefined;
+    entry.remoteUntil = undefined;
+  }
   working.value = true;
-  entry.revision++;
-  clearTimeout(entry.timer);
-  queue.delete(entry);
+  cancelPoll(entry);
   entry.actionError = "";
-  if (action === "accept") receiverError.value = undefined;
   try {
     await invoke("display_extension_action", { endpoint: { peerId: entry.id }, action, offer: offer ?? null });
     if (action === "stop") entry.localUntil = undefined;
-    if (action === "accept" && entry.status && offer) {
-      entry.status.receiving = offer;
-      entry.remoteUntil = undefined;
-    }
   } catch (e) {
-    if (action === "accept" || action === "detach") reportReceiverError(entry, e);
-    else entry.actionError = String(e);
+    if (action === "accept" || action === "detach") {
+      reportReceiverError(e);
+      if (action === "accept") releaseReceiver(entry);
+    } else entry.actionError = String(e);
   } finally {
     working.value = false;
     if (entries.get(entry.id) === entry) enqueue(entry);
@@ -201,16 +226,18 @@ async function act(entry: Entry, action: Action, offer?: string | null) {
 </script>
 
 <template>
-  <section v-if="showCard && selected" class="quick-action screen-extension" aria-labelledby="extension-title">
+  <section v-if="receiver || (showCard && selected)" class="quick-action screen-extension" aria-labelledby="extension-title">
     <div class="quick-action-heading">
       <span class="action-symbol" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="14" height="11" rx="2"/><path d="M9 15v4m-3 0h6M19 7h2a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-5"/></svg></span>
       <div><h2 id="extension-title">屏幕扩展</h2><p class="hint" role="status">{{ hint }}</p></div>
     </div>
-    <span v-if="pending && selected.localUntil != null" class="extension-time" role="timer">剩余 {{ remaining(selected.localUntil) }}</span>
-    <button v-if="localOffer" :disabled="working" @click="act(selected, 'stop', localOffer)">{{ pending ? "取消邀请" : "结束屏幕扩展" }}</button>
-    <button v-else-if="canProvide" :disabled="working || !status?.remote?.receive || status?.local?.state !== 'idle'" @click="act(selected, 'offer')">{{ selected.expired ? "重新发送邀请" : "将本机桌面扩展到此设备" }}</button>
-    <button v-if="status?.receiving" :disabled="working" @click="act(selected, 'detach', status.receiving)">退出副屏</button>
-    <p v-if="selected.actionError || selected.statusError" class="hint" role="alert">{{ selected.actionError || selected.statusError }}</p>
+    <button v-if="receiver" :disabled="working" @click="act(receiver.entry, 'detach', receiver.offer)">退出副屏</button>
+    <template v-else-if="selected">
+      <span v-if="pending && selected.localUntil != null" class="extension-time" role="timer">剩余 {{ remaining(selected.localUntil) }}</span>
+      <button v-if="localOffer" :disabled="working" @click="act(selected, 'stop', localOffer)">{{ pending ? "取消邀请" : "结束屏幕扩展" }}</button>
+      <button v-else-if="canProvide" :disabled="working || !status?.remote?.receive || status?.local?.state !== 'idle'" @click="act(selected, 'offer')">{{ selected.expired ? "重新发送邀请" : "将本机桌面扩展到此设备" }}</button>
+      <p v-if="selected.actionError || selected.statusError" class="hint" role="alert">{{ selected.actionError || selected.statusError }}</p>
+    </template>
   </section>
   <div v-if="receiverError || invitations.length" class="extension-invitations" aria-label="屏幕扩展邀请">
     <section v-if="receiverError" class="extension-invite">
