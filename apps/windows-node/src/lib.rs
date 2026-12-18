@@ -222,7 +222,7 @@ impl Client {
             Request::Info => {
                 let value = {
                     let state = self.state.lock().unwrap();
-                    json!({"type":"node.info","device_id":state.device_id,"name":std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),"platform":"windows","publishing_supported":true,"receiving_supported":true,"sharing_enabled":state.sharing,"session_count":state.sessions.len()})
+                    json!({"type":"node.info","device_id":state.device_id,"name":std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),"platform":"windows","publishing_supported":true,"receiving_supported":true,"display_extension_receive":true,"sharing_enabled":state.sharing,"session_count":state.sessions.len()})
                 };
                 self.send(write, value).await?;
             }
@@ -726,7 +726,7 @@ pub async fn client(
         revision: 0,
         video_epoch: 0,
     };
-    client.send(&mut write,json!({"type":"hello","capabilities":["audio.system.opus.v1","native.h264","video.color.444-atlas-v1","video.color.444-atlas-v2","video.keyframe","video.qos","video.feedback.timing.v1","platform.windows","desktop.list","desktop.start","node.info","input.key.logical","input.text.commit","clipboard.remote-only","window.list","session.list","session.resume"],"video_max_fps":paneferry_protocol::MAX_VIDEO_FPS})).await?;
+    client.send(&mut write,json!({"type":"hello","capabilities":["audio.system.opus.v1","native.h264","video.color.444-atlas-v1","video.color.444-atlas-v2","video.keyframe","video.qos","video.feedback.timing.v1","platform.windows","display.extension.receive.v1","desktop.list","desktop.start","node.info","input.key.logical","input.text.commit","clipboard.remote-only","window.list","session.list","session.resume"],"video_max_fps":paneferry_protocol::MAX_VIDEO_FPS})).await?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
     // Dedicated reader preserves partially read JSON when a capture timer fires.
     let _reader = Reader(tokio::spawn(async move {

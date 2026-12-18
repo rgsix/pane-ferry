@@ -110,14 +110,7 @@ pub fn spawn(
             }
         };
     // The publisher must never recursively publish a received remote window.
-    let marked = window.hwnd().is_ok_and(|hwnd| unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(
-            hwnd.0 as _,
-            windows_sys::w!("PaneFerry.RemoteWindow.1"),
-            1usize as _,
-        ) != 0
-    });
-    if !marked {
+    if !mark_received(&window) {
         let _ = window.destroy();
         remove(&label);
         return Err("无法标记接收窗口，远端会话已保留。".into());
@@ -144,6 +137,15 @@ pub fn spawn(
         });
     }
     Ok(std::process::id())
+}
+pub(crate) fn mark_received(window: &tauri::WebviewWindow) -> bool {
+    window.hwnd().is_ok_and(|hwnd| unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(
+            hwnd.0 as _,
+            windows_sys::w!("PaneFerry.RemoteWindow.1"),
+            1usize as _,
+        ) != 0
+    })
 }
 pub fn disconnect(label: &str) {
     if let Some(entry) = entries().lock().unwrap().get_mut(label) {

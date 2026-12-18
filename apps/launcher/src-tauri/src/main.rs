@@ -25,7 +25,7 @@ mod receiver;
 mod window_host;
 #[cfg(windows)]
 use receiver as host_group;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[path = "windows/rpc.rs"]
 mod local_rpc;
 #[tauri::command]
@@ -697,6 +697,10 @@ fn main() {
             #[cfg(target_os = "linux")]
             let _ = (window, event);
             #[cfg(windows)]
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<screen_extension::Service>().shutdown();
+            }
+            #[cfg(windows)]
             if window.label().starts_with("receiver-") {
                 if matches!(event, tauri::WindowEvent::Destroyed) {
                     receiver::remove(window.label());
@@ -709,36 +713,49 @@ fn main() {
                 let _ = window.hide();
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            screen_extension::display_extension_status,
-            screen_extension::display_extension_action,
-            audio::device_audio_status,
-            audio::set_device_audio,
-            display_settings::picture_mode,
-            display_settings::set_picture_mode,
-            display_settings::video_color,
-            display_settings::set_video_color,
-            list_apps,
-            list_desktop_windows,
-            list_desktop_monitors,
-            list_sessions,
-            launch_app,
-            start_desktop,
-            resume_session,
-            auto_connect::automatic_window_status,
-            auto_connect::set_automatic_window_rule,
-            auto_connect::set_device_window_takeover,
-            auto_connect::disconnect_device_windows,
-            local_node_info,
-            set_local_sharing,
-            request_local_permissions,
-            reveal_local_component,
-            network_action,
-            receiver_open,
-            receiver_next,
-            receiver_send,
-            receiver_disconnect
-        ])
+        .invoke_handler(|invoke| {
+            // Passive display windows have no application, input, clipboard,
+            // network management or invitation commands.
+            #[cfg(windows)]
+            if invoke.message.webview_ref().label().starts_with("display-") {
+                let display: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
+                    screen_extension::windows::display_next,
+                    screen_extension::windows::display_notice
+                ];
+                return display(invoke);
+            }
+            let launcher: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
+                screen_extension::display_extension_status,
+                screen_extension::display_extension_action,
+                audio::device_audio_status,
+                audio::set_device_audio,
+                display_settings::picture_mode,
+                display_settings::set_picture_mode,
+                display_settings::video_color,
+                display_settings::set_video_color,
+                list_apps,
+                list_desktop_windows,
+                list_desktop_monitors,
+                list_sessions,
+                launch_app,
+                start_desktop,
+                resume_session,
+                auto_connect::automatic_window_status,
+                auto_connect::set_automatic_window_rule,
+                auto_connect::set_device_window_takeover,
+                auto_connect::disconnect_device_windows,
+                local_node_info,
+                set_local_sharing,
+                request_local_permissions,
+                reveal_local_component,
+                network_action,
+                receiver_open,
+                receiver_next,
+                receiver_send,
+                receiver_disconnect
+            ];
+            launcher(invoke)
+        })
         .build(tauri::generate_context!())
         .expect("launcher startup failed")
         .run(|app, event| {

@@ -37,6 +37,7 @@ pub async fn write<W: tokio::io::AsyncWrite + Unpin>(
         .map_err(|_| "发送超时。")?
         .map_err(|_| "连接中断。".into())
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn exchange(path: &Path, body: Value, hello: bool) -> Result<Value, String> {
     let path = path.to_owned();
     // The launcher calls this from both sync and async commands. A dedicated

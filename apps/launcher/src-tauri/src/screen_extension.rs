@@ -4,6 +4,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::AppHandle;
 
+#[cfg(any(windows, test))]
+mod slot;
+#[cfg(any(windows, test))]
+mod stream;
+#[cfg(windows)]
+pub(crate) mod windows;
+
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 use std::{
     io::Read,
@@ -14,6 +21,8 @@ use std::{
 };
 #[derive(Default)]
 pub struct Service {
+    #[cfg(windows)]
+    windows: std::sync::Mutex<slot::Slot>,
     #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     receiver: Mutex<Option<Receiver>>,
 }
@@ -152,7 +161,12 @@ pub fn forget(app: &AppHandle, peer: &str) {
         app.state::<Service>().forget(peer);
     }
     #[cfg(windows)]
-    let _ = (app, peer);
+    {
+        use tauri::Manager;
+        if let Ok(mut slot) = app.state::<Service>().windows.lock() {
+            slot.forget(peer);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -185,14 +199,14 @@ pub async fn display_extension_status(
     let local = source(&app, "local", &endpoint.peer_id, None).unwrap_or(Value::Null);
     #[cfg(not(target_os = "macos"))]
     let local = Value::Null;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if let Some((offer, phase)) = service.receiving(&endpoint.peer_id)? {
         // A failed network probe must not delay the local retry or exit UI.
         return Ok(
             json!({"local":local, "remote":null, "receiving":offer, "receiver_state":phase}),
         );
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = &service;
     let remote = tokio::time::timeout(
         std::time::Duration::from_secs(3),
@@ -233,20 +247,31 @@ pub async fn display_extension_action(
             )?;
             Ok(())
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Action::Accept => {
             let id = offer_id(offer.as_deref())?;
-            if peer_status(&app, &endpoint).await?.offer.as_deref() != Some(id) {
+            let target = network::target(&app, &endpoint).map_err(|e| e.to_string())?;
+            let remote = transport::display_extension_peer(&target)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !remote.source || remote.offer.as_deref() != Some(id) {
                 return Err("对方已结束这次扩展邀请。".into());
             }
-            let installation = crate::linux::runtime::installation(&app)?;
-            let script = installation.receiver.with_file_name("screen_extension.py");
-            if !script.is_file() || std::env::var_os("DISPLAY").is_none() {
-                return Err("接收副屏需要本机图形桌面和 X11 或 XWayland。".into());
+            #[cfg(windows)]
+            {
+                service.accept(&app, &endpoint.peer_id, id, target.socket)
             }
-            service.accept(&script, &endpoint.peer_id, id)
+            #[cfg(target_os = "linux")]
+            {
+                let installation = crate::linux::runtime::installation(&app)?;
+                let script = installation.receiver.with_file_name("screen_extension.py");
+                if !script.is_file() || std::env::var_os("DISPLAY").is_none() {
+                    return Err("接收副屏需要本机图形桌面和 X11 或 XWayland。".into());
+                }
+                service.accept(&script, &endpoint.peer_id, id)
+            }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Action::Detach => service.detach(&endpoint.peer_id, offer_id(offer.as_deref())?),
         _ => Err("本机暂不支持此屏幕扩展操作。".into()),
     }

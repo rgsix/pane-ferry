@@ -1,0 +1,392 @@
+//! Passive RWP receiver. Only the native side knows the paired route, offer
+//! and attachment identity. The renderer can acknowledge a local ticket, but
+//! cannot construct requests, choose another stream or forward input.
+use crate::local_rpc;
+use paneferry_platform::ipc::LocalStream;
+#[cfg(test)]
+mod tests;
+use serde_json::{json, Value};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufRead, AsyncWrite, BufReader, ReadHalf, WriteHalf},
+    sync::{mpsc, watch, Mutex as AsyncMutex},
+    time::{sleep, sleep_until, timeout, timeout_at, Instant},
+};
+
+pub(super) struct Receiver {
+    pub peer: String,
+    pub offer: String,
+    pub label: String,
+    phase: Mutex<&'static str>,
+    frames: AsyncMutex<mpsc::Receiver<Value>>,
+    painted: watch::Sender<u64>,
+    stop: watch::Sender<Option<bool>>,
+}
+
+pub(super) struct Driver {
+    display: Arc<Receiver>,
+    route: PathBuf,
+    frames: mpsc::Sender<Value>,
+    painted: watch::Receiver<u64>,
+    stop: watch::Receiver<Option<bool>>,
+    ticket: u64,
+    receiver_id: uuid::Uuid,
+    attempt: u64,
+    attached: bool,
+}
+
+impl Receiver {
+    pub fn new(peer: String, offer: String, route: PathBuf) -> (Arc<Self>, Driver) {
+        let (frames, queue) = mpsc::channel(2);
+        let (paint, painted) = watch::channel(0);
+        let (cancel, stop) = watch::channel(None);
+        let display = Arc::new(Self {
+            peer,
+            offer,
+            label: format!("display-{}", uuid::Uuid::new_v4()),
+            phase: Mutex::new("connecting"),
+            frames: AsyncMutex::new(queue),
+            painted: paint,
+            stop: cancel,
+        });
+        let driver = Driver {
+            display: display.clone(),
+            route,
+            frames,
+            painted,
+            stop,
+            ticket: 0,
+            receiver_id: uuid::Uuid::new_v4(),
+            attempt: 0,
+            attached: false,
+        };
+        (display, driver)
+    }
+
+    pub fn phase(&self) -> &'static str {
+        *self.phase.lock().unwrap()
+    }
+
+    pub async fn next(&self) -> Option<Value> {
+        self.frames.lock().await.recv().await
+    }
+
+    pub fn painted(&self, ticket: u64) {
+        // The newest painted frame also retires earlier ones. Delayed callbacks
+        // cannot acknowledge another attachment: tickets never restart.
+        self.painted.send_if_modified(|last| {
+            if ticket <= *last {
+                return false;
+            }
+            *last = ticket;
+            true
+        });
+    }
+
+    pub fn close(&self, failed: bool) {
+        self.stop.send_if_modified(|value| {
+            if value.is_some() {
+                return false;
+            }
+            *value = Some(failed);
+            true
+        });
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Failure {
+    Retry,
+    Invalid,
+    Rejected,
+}
+type Result<T> = std::result::Result<T, Failure>;
+
+async fn send(out: &mut (impl AsyncWrite + Unpin), body: Value) -> Result<()> {
+    local_rpc::write(out, &body)
+        .await
+        .map_err(|_| Failure::Retry)
+}
+
+async fn receive(input: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
+    let msg = local_rpc::read(input).await.map_err(|_| Failure::Retry)?;
+    if msg["version"] != 1 {
+        return Err(Failure::Invalid);
+    }
+    if msg["type"] == "error" {
+        return Err(if msg["code"] == "session_controlled" {
+            Failure::Retry
+        } else {
+            Failure::Rejected
+        });
+    }
+    Ok(msg)
+}
+
+async fn hello(
+    input: &mut (impl AsyncBufRead + Unpin),
+    out: &mut (impl AsyncWrite + Unpin),
+) -> Result<Value> {
+    send(out, json!({"type":"hello","version":1})).await?;
+    let hello = receive(input).await?;
+    if hello["type"] != "hello" || !supports(&hello, "display.extension.source.v1") {
+        return Err(Failure::Rejected);
+    }
+    Ok(hello)
+}
+
+fn supports(hello: &Value, capability: &str) -> bool {
+    hello["capabilities"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|v| v == capability))
+}
+
+struct Surface {
+    id: u64,
+    revision: u64,
+    width: u64,
+    height: u64,
+}
+impl Surface {
+    fn parse(msg: &Value, offer: &str) -> Result<Self> {
+        let windows = msg["windows"].as_array().ok_or(Failure::Invalid)?;
+        if msg["session_id"] != offer
+            || msg["type"] != "session.snapshot"
+            || msg["mode"] != "extension"
+            || windows.len() != 1
+            || windows[0]["role"] != "desktop"
+        {
+            return Err(Failure::Invalid);
+        }
+        let w = &windows[0];
+        let number = |key: &str, max| {
+            w[key]
+                .as_u64()
+                .filter(|n| (1..=max).contains(n))
+                .ok_or(Failure::Invalid)
+        };
+        let width = number("width", 4096)?;
+        let height = number("height", 4096)?;
+        if width * height > 8_000_000 {
+            return Err(Failure::Invalid);
+        }
+        Ok(Self {
+            id: number("window_id", u32::MAX as u64)?,
+            revision: number("geometry_revision", u32::MAX as u64)?,
+            width,
+            height,
+        })
+    }
+
+    fn validate(&self, frame: &Value) -> Result<()> {
+        if frame["type"] != "frame"
+            || frame["codec"] != "h264"
+            || frame["window_id"] != self.id
+            || frame["geometry_revision"] != self.revision
+            || frame["width"] != self.width
+            || frame["height"] != self.height
+            || !frame["key_frame"].is_boolean()
+            || !frame["stream_id"].as_u64().is_some_and(|n| n > 0)
+            || !frame["data"].is_string()
+        {
+            return Err(Failure::Invalid);
+        }
+        Ok(())
+    }
+}
+
+impl Driver {
+    fn identity(&self, body: &mut Value) {
+        if self.attempt > 0 {
+            body["receiver_id"] = json!(self.receiver_id.to_string());
+        }
+    }
+
+    async fn release(&self) -> Result<()> {
+        // Confirm release on a separate connection. Closing the media pipe
+        // immediately after writing can drop the request in the local router.
+        let stream = LocalStream::connect(&self.route)
+            .await
+            .map_err(|_| Failure::Retry)?;
+        let (input, mut out) = tokio::io::split(stream);
+        let mut input = BufReader::new(input);
+        hello(&mut input, &mut out).await?;
+        let mut body =
+            json!({"type":"display.extension.release","version":1,"offer":self.display.offer});
+        self.identity(&mut body);
+        send(&mut out, body).await?;
+        receive(&mut input).await?;
+        Ok(())
+    }
+
+    async fn deliver(&self, event: Value) -> Result<()> {
+        timeout(Duration::from_secs(4), self.frames.send(event))
+            .await
+            .map_err(|_| Failure::Invalid)?
+            .map_err(|_| Failure::Invalid)
+    }
+
+    async fn negotiate(
+        &mut self,
+    ) -> Result<(
+        BufReader<ReadHalf<LocalStream>>,
+        WriteHalf<LocalStream>,
+        Surface,
+        bool,
+    )> {
+        let stream = LocalStream::connect(&self.route)
+            .await
+            .map_err(|_| Failure::Retry)?;
+        let (input, mut out) = tokio::io::split(stream);
+        let mut input = BufReader::new(input);
+        let greeting = hello(&mut input, &mut out).await?;
+        let feedback = supports(&greeting, "video.qos")
+            && supports(&greeting, "display.extension.feedback.v1");
+        let fps = greeting["video_max_fps"]
+            .as_u64()
+            .filter(|v| *v > 0)
+            .unwrap_or(60)
+            .min(60);
+        let mut enable = json!({"version":1,"type":"video.enable","codec":"h264","max_fps":fps});
+        if feedback {
+            enable["feedback"] = json!(true);
+        }
+        send(&mut out, enable).await?;
+        let ready = receive(&mut input).await?;
+        if ready["type"] != "video.ready" || ready["codec"] != "h264" {
+            return Err(Failure::Invalid);
+        }
+        let mut attach =
+            json!({"type":"display.extension.attach","version":1,"offer":self.display.offer});
+        if supports(&greeting, "display.extension.resume.v1") {
+            self.attempt += 1;
+            self.identity(&mut attach);
+            attach["attempt"] = json!(self.attempt);
+        } else if self.attempt != 0 {
+            return Err(Failure::Rejected);
+        }
+        send(&mut out, attach).await?;
+        let snapshot = receive(&mut input).await?;
+        self.attached = true;
+        let surface = Surface::parse(&snapshot, &self.display.offer)?;
+        Ok((input, out, surface, feedback))
+    }
+
+    async fn attach(&mut self, until: Instant) -> Result<()> {
+        let (mut input, mut out, surface, feedback) = timeout_at(
+            until.min(Instant::now() + Duration::from_secs(8)),
+            self.negotiate(),
+        )
+        .await
+        .map_err(|_| Failure::Retry)??;
+        let mut pending: VecDeque<(u64, Option<u64>)> = VecDeque::new();
+        let mut active = false;
+        let mut previous_stream = None;
+        let mut stream_tag = 0;
+        loop {
+            // Do not cancel a partial record when an acknowledgement arrives.
+            let read = receive(&mut input);
+            tokio::pin!(read);
+            let mut msg = loop {
+                tokio::select! {
+                    value = &mut read => break value?,
+                    _ = sleep_until(until), if !active => return Err(Failure::Retry),
+                    _ = self.painted.changed() => {
+                        let ticket = *self.painted.borrow_and_update();
+                        let Some(index) = pending.iter().position(|(n, _)| *n == ticket) else { continue; };
+                        let (_, id) = pending.drain(..=index).last().unwrap();
+                        active = true;
+                        *self.display.phase.lock().unwrap() = "active";
+                        if let Some(id) = id {
+                            send(&mut out,json!({"version":1,"type":"video.feedback","frame_id":id})).await?;
+                        }
+                    }
+                }
+            };
+            if msg["session_id"] != self.display.offer {
+                return Err(Failure::Invalid);
+            }
+            if msg["type"] == "session.exited" {
+                return Ok(());
+            }
+            surface.validate(&msg)?;
+            if pending.len() >= 64 {
+                return Err(Failure::Invalid);
+            }
+            self.ticket += 1;
+            let id = msg["frame_id"].as_u64().filter(|id| feedback && *id > 0);
+            pending.push_back((self.ticket, id));
+            // RWP stream and frame IDs are u64. Never round them through a
+            // JavaScript number, including when two IDs differ by just one.
+            let stream = msg["stream_id"].as_u64();
+            if previous_stream != stream {
+                previous_stream = stream;
+                stream_tag = self.ticket;
+            }
+            msg.as_object_mut().unwrap().retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "type"
+                        | "codec"
+                        | "data"
+                        | "key_frame"
+                        | "window_id"
+                        | "geometry_revision"
+                        | "width"
+                        | "height"
+                        | "encoded_width"
+                        | "encoded_height"
+                )
+            });
+            msg["stream_id"] = json!(stream_tag);
+            msg["ticket"] = json!(self.ticket);
+            self.deliver(msg).await?;
+        }
+    }
+
+    async fn receive_until_closed(&mut self) -> Result<()> {
+        let mut until = Instant::now() + Duration::from_secs(18);
+        let mut delay = Duration::from_millis(250);
+        loop {
+            let before = self.ticket;
+            match self.attach(until).await {
+                Err(Failure::Retry) => (),
+                other => return other,
+            }
+            if self.display.phase() == "active" {
+                until =
+                    Instant::now() + Duration::from_secs(if self.attempt == 0 { 35 } else { 18 });
+                delay = Duration::from_millis(250);
+            }
+            if Instant::now() + delay >= until {
+                return Err(Failure::Retry);
+            }
+            // A retry can fail after queuing a picture but before its paint
+            // acknowledgement. Retire that decoder even if the phase did not change.
+            if self.ticket != before || self.display.phase() != "reconnecting" {
+                *self.display.phase.lock().unwrap() = "reconnecting";
+                self.deliver(json!({"type":"reconnecting"})).await?;
+            }
+            sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+    }
+
+    pub async fn run(mut self) -> bool {
+        let mut stop = self.stop.clone();
+        let result = tokio::select! {
+            biased;
+            failed = stop.wait_for(Option::is_some) => Some(failed.ok().and_then(|v| *v).unwrap_or(false)),
+            result = self.receive_until_closed() => result.err().map(|_| true),
+        };
+        if result.is_some() && (self.attached || self.attempt != 0) {
+            let _ = timeout(Duration::from_secs(2), self.release()).await;
+        }
+        result.unwrap_or(false)
+    }
+}

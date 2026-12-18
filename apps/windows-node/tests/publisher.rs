@@ -289,6 +289,18 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
         .path()
         .join("receiver")
         .join(format!("r-{}.sock", source.id()));
+    let (mut info_in, mut info_out) = handshake(connect(&route).await).await;
+    send(&mut info_out, json!({"type":"node.info"})).await;
+    let info = read_value(&mut info_in).await;
+    assert_eq!(info["display_extension_receive"], true);
+    assert_ne!(info["display_extension_source"], true);
+    drop((info_in, info_out));
+    let display = paneferry_transport::display_extension_peer(&paneferry_transport::Target {
+        socket: route.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(display.receive && !display.source && display.offer.is_none());
     let (mut rd, mut wr) = handshake(connect(&route).await).await;
     send(&mut wr, json!({"type":"sharing.set","enabled":false})).await;
     // QUIC rejects local management and closes this connection.
