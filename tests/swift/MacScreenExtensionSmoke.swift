@@ -44,6 +44,38 @@ private func expectError(_ expected: NodeError, _ perform: () throws -> Void) th
     print("PASS device-bound offers and stale cancellation")
 }
 
+private func checkReceiverContinuity() throws {
+    let id = UUID().uuidString.lowercased()
+    let legacy = try DisplayAttachment.parse([:])
+    precondition(legacy == nil)
+    for invalid: [String: Any] in [
+        ["attempt": 1], ["receiver_id": id], ["receiver_id": "x", "attempt": 2],
+        ["receiver_id": id, "attempt": true], ["receiver_id": id, "attempt": 0],
+        ["receiver_id": id, "attempt": -1], ["receiver_id": id, "attempt": 1.1]
+    ] {
+        try expectError(.invalid_request) { _ = try DisplayAttachment.parse(invalid) }
+    }
+    let first = try DisplayAttachment.parse(["receiver_id": id, "attempt": 1])!
+    let next = try DisplayAttachment.parse(["receiver_id": id, "attempt": 3])!
+    let other = DisplayAttachment(receiver: UUID(), attempt: 4)
+    try DisplayAttachment.validate(first, after: nil, occupied: false)
+    try DisplayAttachment.validate(next, after: first, occupied: true)
+    try DisplayAttachment.validate(next, after: first, occupied: false)
+    for stale in [first, next, other, legacy] {
+        try expectError(.session_controlled) {
+            try DisplayAttachment.validate(stale, after: next, occupied: true)
+        }
+    }
+    try expectError(.session_controlled) {
+        try DisplayAttachment.validate(first, after: next, occupied: false)
+    }
+    try expectError(.session_controlled) {
+        try DisplayAttachment.validate(first, after: nil, occupied: true)
+    }
+    try DisplayAttachment.validate(legacy, after: nil, occupied: false)
+    print("PASS same-receiver reattachment, stale attempts, legacy exclusivity and invalid identities")
+}
+
 @MainActor private func checkWindowServer() async throws {
     func active() -> Set<CGDirectDisplayID> {
         var list = [CGDirectDisplayID](repeating: 0, count: 64), count: UInt32 = 0
@@ -139,6 +171,7 @@ private func expectError(_ expected: NodeError, _ perform: () throws -> Void) th
     }
     @MainActor static func main() throws {
         try checkOffers()
+        try checkReceiverContinuity()
         let env = ProcessInfo.processInfo.environment
         guard env["PANEFERRY_TEST_VIRTUAL_DISPLAY"] == "1" || env["PANEFERRY_TEST_EXTENSION_CAPTURE"] == "1" else { return }
         let app = NSApplication.shared

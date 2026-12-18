@@ -5,7 +5,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / 'apps/linux-client'))
 import wire, clipboard
-from display_stream import DisplayFeedback, receive_display
+from display_stream import DisplayFeedback, DisplayResume, receive_display
 from threading import Event
 from unittest.mock import Mock
 source = ast.parse((root/'apps/linux-client/windowhost.py').read_text())
@@ -69,6 +69,27 @@ for extras, expected in [([], False), (['video.qos'], False),
     assert (opened[0] is not None) == expected
     if expected:
         assert opened[0].closed
+
+# The receiver owns one identity even if the first snapshot is lost. Old
+# sources reject unknown fields, including on a separate release connection.
+resume = DisplayResume()
+legacy = Mock(capabilities=['display.extension.source.v1'])
+legacy.until.side_effect = [{'codec':'h264'}, snapshot]
+legacy.read.return_value = dict(type='session.exited', session_id='offer')
+receive_display(legacy, 'offer', Event(), lambda _: Mock(), resume=resume)
+assert legacy.send.call_args_list[1].kwargs == dict(type='display.extension.attach', offer='offer')
+assert resume.release_fields() == {}
+for attempt in (1, 2):
+    stream = Mock(capabilities=['display.extension.source.v1', 'display.extension.resume.v1'])
+    stream.until.side_effect = [{'codec':'h264'}, EOFError() if attempt == 1 else snapshot]
+    stream.read.return_value = dict(type='session.exited', session_id='offer')
+    try: receive_display(stream, 'offer', Event(), lambda _: Mock(), resume=resume)
+    except EOFError: assert attempt == 1
+    assert stream.send.call_args_list[1].kwargs == dict(type='display.extension.attach', offer='offer',
+                                                       receiver_id=resume.receiver_id, attempt=attempt)
+assert resume.release_fields() == dict(receiver_id=resume.receiver_id)
+assert resume.receiver_id != DisplayResume().receiver_id
+print('PASS receiver identity, lost snapshot retry and legacy attach/release')
 
 # Simulate a stalled transport while GTK finishes painting two more frames.
 entered, resume, complete = Event(), Event(), Event()

@@ -56,7 +56,7 @@ class PublisherFixture:
         try:
             for line in wire:
                 event=json.loads(line);kind=event['type'];self.events.append(event)
-                if kind=='hello':send('hello',capabilities=['native.h264','display.extension.source.v1']+(['input.key','clipboard.copy','clipboard.bundle'] if self.legacy else ['input.key.logical'])+(['video.qos','video.activity','display.extension.feedback.v1'] if self.qos else [])+(['clipboard.remote-only'] if self.remote_only else []),**({'video_max_fps':75} if self.qos else {}))
+                if kind=='hello':send('hello',capabilities=['native.h264','display.extension.source.v1','display.extension.resume.v1']+(['input.key','clipboard.copy','clipboard.bundle'] if self.legacy else ['input.key.logical'])+(['video.qos','video.activity','display.extension.feedback.v1'] if self.qos else [])+(['clipboard.remote-only'] if self.remote_only else []),**({'video_max_fps':75} if self.qos else {}))
                 elif kind=='node.info':send('node.info',sharing_enabled=True)
                 elif kind=='video.enable':send('video.ready',codec='h264')
                 elif kind=='display.extension.attach':
@@ -168,7 +168,10 @@ try:
             until(lambda:any(e['type']=='video.feedback' and e['frame_id']==601 for e in events))
             assert len(attempts) == 2 and attempts[0] is not attempts[1]
             assert attempts[0].socket.fileno() == -1 and secondary.wire is attempts[1]
-            assert [e['offer'] for e in events if e['type']=='display.extension.attach'] == [offer, offer]
+            attaches = [e for e in events if e['type']=='display.extension.attach']
+            assert [e['offer'] for e in attaches] == [offer, offer]
+            assert [e['attempt'] for e in attaches] == [1, 2]
+            assert {e['receiver_id'] for e in attaches} == {secondary.resume.receiver_id}
             print('PASS: feedback timeout on an idle display reattaches the same offer and resumes drawing')
         surface = secondary.window.get_window()
         assert surface.get_cursor() == secondary.blank_cursor
@@ -201,7 +204,8 @@ try:
         secondary.close()
     assert surface.get_cursor() is None and secondary.cursor_timeout is None
     print('PASS: receiver hides only its local pointer, renews idle timeout and restores on exit')
-    until(lambda:any(e['type']=='display.extension.release' and e['offer']==offer for e in events))
+    until(lambda:any(e['type']=='display.extension.release' and e['offer']==offer and
+                     e.get('receiver_id')==secondary.resume.receiver_id for e in events))
     assert sum(e['type']=='video.feedback' and e['frame_id']==601 for e in events)==1
     print('PASS: display-extension acknowledgement follows GTK drawing and is not replayed on redraw')
     assert viewer.ready and not viewer.closed.is_set()

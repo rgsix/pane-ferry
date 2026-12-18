@@ -1,7 +1,24 @@
 """Receive one paired extended display using the existing H.264 decoder."""
 import threading
+import uuid
 
 from video_color import carrier_size
+
+
+class DisplayResume:
+    """One instance per accepted offer, shared by its successive connections."""
+    def __init__(self):
+        self.receiver_id = str(uuid.uuid4())
+        self.attempt = 0
+
+    def attach_fields(self, capabilities):
+        if 'display.extension.resume.v1' not in capabilities:
+            return {}
+        self.attempt += 1
+        return dict(receiver_id=self.receiver_id, attempt=self.attempt)
+
+    def release_fields(self):
+        return dict(receiver_id=self.receiver_id) if self.attempt else {}
 
 
 class DisplayFeedback:
@@ -49,7 +66,7 @@ class DisplayFeedback:
                 return
 
 
-def receive_display(wire, offer, stopped, open_video):
+def receive_display(wire, offer, stopped, open_video, *, resume=None):
     if 'display.extension.source.v1' not in wire.capabilities:
         raise ValueError('display_extension_unavailable')
     # Earlier sources advertised video.qos for application windows only.
@@ -61,7 +78,8 @@ def receive_display(wire, offer, stopped, open_video):
         raise ValueError('invalid_extension_codec')
     if stopped.is_set():
         return
-    wire.send(type='display.extension.attach', offer=offer)
+    fields = resume.attach_fields(wire.capabilities) if resume is not None else {}
+    wire.send(type='display.extension.attach', offer=offer, **fields)
     snapshot = wire.until('session.snapshot')
     windows = snapshot.get('windows')
     if (snapshot.get('session_id') != offer or snapshot.get('mode') != 'extension'

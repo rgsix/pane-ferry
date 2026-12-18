@@ -10,7 +10,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from runtime import register_receiver
 from wire import Wire, request
-from display_stream import receive_display
+from display_stream import DisplayResume, receive_display
 from windowhost import Gtk, Gdk, GLib, Video
 import gi
 gi.require_version('GdkX11', '3.0')
@@ -20,6 +20,7 @@ from gi.repository import GdkX11, Gio
 class ScreenReceiver:
     def __init__(self, peer, offer):
         self.peer, self.offer = 'quic:' + peer, offer
+        self.resume = DisplayResume()
         self.stopped = threading.Event()
         self.lock = threading.Lock()
         self.wire = None
@@ -190,6 +191,7 @@ class ScreenReceiver:
 
     def run(self):
         reconnect_until = None
+        retry_delay = 0.25
         while not self.stopped.is_set():
             wire = None
             try:
@@ -200,21 +202,23 @@ class ScreenReceiver:
                 generation = self.generation
                 receive_display(wire, self.offer, self.stopped,
                                 lambda feedback: Video(lambda pixels, frame, epoch=generation:
-                                                       self.image(pixels, epoch, feedback, frame)))
+                                                       self.image(pixels, epoch, feedback, frame)),
+                                resume=self.resume)
                 break
             except (OSError, EOFError, ValueError, GLib.Error, KeyError, TypeError) as error:
                 if self.stopped.is_set():
                     break
-                if isinstance(error, (OSError, EOFError)) or str(error) == 'session_controlled':
-                    if reconnect_until is None or self.received_picture:
-                        reconnect_until = time.monotonic() + 18
-                    if time.monotonic() < reconnect_until:
-                        self.received_picture = False
-                        GLib.idle_add(self.reconnect_notice.show)
-                        self.stopped.wait(1)
-                        continue
-                self.failed = True
-                break
+                if not isinstance(error, (OSError, EOFError)) and str(error) != 'session_controlled':
+                    self.failed = True
+                    break
+                if reconnect_until is None or self.received_picture:
+                    # Older sources can keep the previous QUIC connection
+                    # occupied for its full 30-second idle timeout.
+                    legacy = self.received_picture and not self.resume.attempt
+                    reconnect_until = time.monotonic() + (35 if legacy else 18)
+                    retry_delay = 0.25
+                    GLib.idle_add(self.reconnect_notice.show)
+                self.received_picture = False
             finally:
                 self.wire = None
                 if wire:
@@ -222,6 +226,13 @@ class ScreenReceiver:
                 with self.lock:
                     self.generation += 1
                     self.pending = None
+                    self.paint_queued = False
+            remaining = reconnect_until - time.monotonic()
+            if remaining <= retry_delay:
+                self.failed = True
+                break
+            self.stopped.wait(retry_delay)
+            retry_delay = min(1.0, retry_delay * 2)
         if not self.stopped.is_set():
             GLib.idle_add(self.finish)
 
@@ -248,7 +259,8 @@ class ScreenReceiver:
         # release, with a short bound if the device has disappeared.
         def release():
             try:
-                request(self.peer, 'display.extension.release', 'display.extension.status', offer=self.offer)
+                request(self.peer, 'display.extension.release', 'display.extension.status',
+                        offer=self.offer, **self.resume.release_fields())
             except (OSError, EOFError, ValueError):
                 pass
             GLib.idle_add(self.finish)

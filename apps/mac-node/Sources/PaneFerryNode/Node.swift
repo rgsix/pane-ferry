@@ -60,7 +60,8 @@ final class Client {
                         guard let hello=try wire.read(),hello["type"] as? String == "hello",hello.count==2 else { throw NodeError.invalid_request }
                         var capabilities = ["native.h264","video.keyframe","video.qos","node.info","platform.macos","input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list","app.discovery","window.list"]
                         if ScreenExtension.available {
-                            capabilities += ["display.extension.source.v1", "display.extension.feedback.v1"]
+                            capabilities += ["display.extension.source.v1", "display.extension.feedback.v1",
+                                             "display.extension.resume.v1"]
                         }
                         wire.send(["type":"hello","capabilities":capabilities,"video_max_fps":90])
                         while let request=try wire.read() {
@@ -191,7 +192,8 @@ final class Client {
         let schemas:[String:Set<String>] = [
             "display.extension.local":["peer_id"], "display.extension.query":["peer_id"], "display.extension.shutdown":[],
             "display.extension.offer":["peer_id"], "display.extension.stop":["peer_id","offer"],
-            "display.extension.attach":["peer_id","offer"], "display.extension.release":["peer_id","offer"],
+            "display.extension.attach":["peer_id","offer","receiver_id","attempt"],
+            "display.extension.release":["peer_id","offer","receiver_id"],
             "node.info":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":[],"session.list":[],
             "video.enable":["codec","max_fps","feedback"],"video.configure":["max_fps"],"video.feedback":["frame_id"],"video.keyframe":["window_id"],
             "app.launch":["app_id","request_id","backend","attach","scale_factor"],"session.resume":["session_id"],"session.detach":[],
@@ -222,9 +224,13 @@ final class Client {
             switch type {
             case "display.extension.offer": try screenExtension.offer(to: peer)
             case "display.extension.attach":
-                try await screenExtension.attach(peer: peer, id: request["offer"] as? String ?? "", client: client)
+                try await screenExtension.attach(peer: peer, id: request["offer"] as? String ?? "",
+                                                 client: client, attachment: DisplayAttachment.parse(request))
                 return
-            case "display.extension.stop", "display.extension.release":
+            case "display.extension.release":
+                try screenExtension.release(peer: peer, id: request["offer"] as? String ?? "",
+                                            receiver: DisplayAttachment.receiverID(request), client: client)
+            case "display.extension.stop":
                 try screenExtension.stop(peer: peer, id: request["offer"] as? String ?? "")
             default: break
             }

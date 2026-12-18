@@ -2,6 +2,36 @@ import AppKit
 import DisplayHardware
 import ScreenCaptureKit
 
+// One receiver process keeps its identity across transports. A delayed attach
+// must not displace a newer connection, even for the same paired device.
+struct DisplayAttachment {
+    let receiver: UUID
+    let attempt: UInt64
+
+    static func receiverID(_ request: [String: Any]) throws -> UUID? {
+        guard let value = request["receiver_id"] else { return nil }
+        guard let text = value as? String, let id = UUID(uuidString: text),
+              text == id.uuidString.lowercased() else { throw NodeError.invalid_request }
+        return id
+    }
+    static func parse(_ request: [String: Any]) throws -> Self? {
+        guard request["receiver_id"] != nil || request["attempt"] != nil else { return nil }
+        guard let receiver = try receiverID(request), let number = request["attempt"] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let attempt = UInt64(number.stringValue), attempt > 0 else { throw NodeError.invalid_request }
+        return Self(receiver: receiver, attempt: attempt)
+    }
+    static func validate(_ next: Self?, after previous: Self?, occupied: Bool) throws {
+        if let previous {
+            guard let next, next.receiver == previous.receiver, next.attempt > previous.attempt
+            else { throw NodeError.session_controlled }
+        } else if occupied {
+            // A legacy stream has no receiver identity to prove continuity.
+            throw NodeError.session_controlled
+        }
+    }
+}
+
 /// A local offer grants one paired device access to a newly created output.
 /// The offer is kept outside the application/session catalogue.
 @MainActor final class ScreenExtension {
@@ -11,6 +41,7 @@ import ScreenCaptureKit
         var deadline: TimeInterval?
         var display: PFExtensionDisplay?
         var client: Client?
+        var attachment: DisplayAttachment?
         var capture: WindowCapture?
         var ready = false
 
@@ -81,6 +112,11 @@ import ScreenCaptureKit
         guard offer.peer == peer, offer.id == id else { throw NodeError.session_expired }
         stop()
     }
+    func release(peer: UUID, id: String, receiver: UUID?, client: Client) throws {
+        guard let offer = current, offer.attachment?.receiver == receiver,
+              !client.extensionOnly || offer.client === client else { throw NodeError.session_expired }
+        try stop(peer: peer, id: id)
+    }
     func stop(reason: NodeError? = nil) {
         guard let offer = current else { return }
         current = nil
@@ -119,12 +155,19 @@ import ScreenCaptureKit
         // ScreenCaptureKit at every rate change would interrupt capture.
         offer.capture?.acknowledgeDisplay(frame)
     }
-    func attach(peer: UUID, id: String, client: Client) async throws {
+    func attach(peer: UUID, id: String, client: Client, attachment: DisplayAttachment? = nil) async throws {
         expire(at: uptime())
         guard let offer = current, offer.id == id, offer.peer == peer else { throw NodeError.session_expired }
-        guard offer.client == nil else { throw NodeError.session_controlled }
         guard !client.local, client.session == nil, !client.extensionOnly, client.video else { throw NodeError.invalid_request }
+        try DisplayAttachment.validate(attachment, after: offer.attachment, occupied: offer.client != nil)
         guard !desktopLocked(), CGPreflightScreenCaptureAccess() else { throw NodeError.screen_recording_required }
+        // A restarted peer may reconnect before the old QUIC stream expires.
+        // Retire its capture and wire, retaining the same virtual display.
+        if let old = offer.client {
+            disconnected(old)
+            old.wire.finish()
+        }
+        offer.attachment = attachment
         offer.client = client
         client.extensionOnly = true
         offer.deadline = uptime() + 10
