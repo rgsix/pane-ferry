@@ -86,6 +86,10 @@ impl Receiver {
         *self.phase.lock().unwrap()
     }
 
+    pub fn closing(&self) -> bool {
+        self.stop.borrow().is_some()
+    }
+
     pub async fn next(&self) -> Option<Value> {
         self.frames.lock().await.recv().await
     }

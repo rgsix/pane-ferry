@@ -309,6 +309,49 @@ async fn device_offer_and_window_ownership_survive_cancellation_until_finish() {
 }
 
 #[tokio::test]
+async fn shutdown_cancels_a_pending_probe_and_prevents_a_late_window() {
+    let mut slot = Slot::default();
+    let (respond, response) = tokio::sync::oneshot::channel::<()>();
+    let probe = slot.while_open(async move { response.await.map_err(|e| e.to_string()) });
+    tokio::pin!(probe);
+    // Poll once, then close the workbench while the peer is still silent.
+    tokio::select! {
+        biased;
+        _ = &mut probe => panic!("query completed before a reply"),
+        _ = std::future::ready(()) => (),
+    }
+    slot.shutdown();
+    assert!(timeout(Duration::from_secs(1), &mut probe)
+        .await
+        .unwrap()
+        .is_err());
+    assert!(respond.send(()).is_err());
+    assert!(slot.while_open(async { Ok(()) }).await.is_err());
+    assert!(slot.reserve("a", OFFER, "unused".into()).is_err());
+    assert!(slot.status("a").unwrap().is_none());
+
+    // A valid reply that won the race must not bypass the guard at reserve.
+    let mut slot = Slot::default();
+    let offer = slot.while_open(async { Ok(OFFER) }).await.unwrap();
+    slot.shutdown();
+    assert!(slot.reserve("a", offer, "unused".into()).is_err());
+}
+
+#[tokio::test]
+async fn shutdown_during_hidden_window_creation_prevents_show_and_attachment() {
+    let mut slot = Slot::default();
+    let (display, driver) = slot.reserve("a", OFFER, "unused".into()).unwrap().unwrap();
+    assert!(!display.closing());
+    slot.shutdown();
+    assert!(display.closing());
+    let stopped = driver.run().await;
+    assert!(!stopped.failed);
+    let release = stopped.release.unwrap();
+    assert_eq!(release.offer, OFFER);
+    assert_eq!(release.receiver_id, None);
+}
+
+#[tokio::test]
 async fn exit_while_retrying_releases_even_when_no_snapshot_arrived() {
     let (_dir, listener, display, driver) = setup();
     let task = tokio::spawn(run(driver));

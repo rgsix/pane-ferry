@@ -258,9 +258,14 @@ pub async fn display_extension_action(
         Action::Accept => {
             let id = offer_id(offer.as_deref())?;
             let target = network::target(&app, &endpoint).map_err(|e| e.to_string())?;
-            let remote = transport::display_extension_peer(&target)
-                .await
-                .map_err(|e| e.to_string())?;
+            let query = async {
+                transport::display_extension_peer(&target)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            #[cfg(windows)]
+            let query = service.slot()?.while_open(query);
+            let remote = query.await?;
             if !remote.source || remote.offer.as_deref() != Some(id) {
                 return Err("对方已结束这次扩展邀请。".into());
             }

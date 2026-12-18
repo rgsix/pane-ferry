@@ -74,6 +74,7 @@ fn create_window(
             .decorations(false)
             .fullscreen(true)
             .visible(false)
+            .focused(false)
             .build()
             .map_err(|_| "无法创建副屏窗口。")?;
     // Mark the hidden HWND before showing it, just like remote app windows.
@@ -90,11 +91,26 @@ fn create_window(
         WindowEvent::Destroyed => session.close(false),
         _ => (),
     });
-    if window.show().is_err() {
+    // WebView2 creation may have overlapped shutdown. Serialize the final
+    // check, show and focus with the workbench's Destroyed event.
+    let visible = window.clone();
+    let session = display.clone();
+    if window
+        .run_on_main_thread(move || {
+            if session.closing() {
+                return;
+            }
+            if visible.show().is_err() {
+                session.close(true);
+                return;
+            }
+            let _ = visible.set_focus();
+        })
+        .is_err()
+    {
         let _ = window.destroy();
         return Err("无法显示副屏窗口。".into());
     }
-    let _ = window.set_focus();
     Ok(window)
 }
 

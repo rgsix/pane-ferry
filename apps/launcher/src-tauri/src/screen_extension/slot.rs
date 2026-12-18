@@ -1,12 +1,13 @@
 use super::stream::{Driver, Receiver, Stopped};
 use paneferry_transport::DisplayExtensionPeer;
 use std::{collections::HashMap, future::Future, path::PathBuf, sync::Arc};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 /// Keep the reservation through reconnect. After exit, a source may still
 /// advertise the old offer until it receives the release or times out.
 #[derive(Default)]
 pub(super) struct Slot {
+    closed: watch::Sender<bool>,
     current: Option<Arc<Receiver>>,
     revoked: bool,
     failure: Option<String>,
@@ -20,6 +21,22 @@ struct Retired {
 }
 
 impl Slot {
+    // The workbench can close while another remote window keeps Tauri alive.
+    // Subscribe under the lock, then drop the lock before polling the network.
+    pub fn while_open<T>(
+        &self,
+        query: impl Future<Output = Result<T, String>>,
+    ) -> impl Future<Output = Result<T, String>> {
+        let mut closed = self.closed.subscribe();
+        async move {
+            tokio::select! {
+                biased;
+                _ = closed.wait_for(|v| *v) => Err("工作台已关闭。".into()),
+                response = query => response,
+            }
+        }
+    }
+
     fn retired(&self, peer: &str, offer: &str) -> bool {
         self.retired.get(peer).is_some_and(|r| r.offer == offer)
     }
@@ -41,6 +58,10 @@ impl Slot {
         offer: &str,
         route: PathBuf,
     ) -> Result<Option<(Arc<Receiver>, Driver)>, String> {
+        // Shutdown may also occur after the query but before reservation.
+        if *self.closed.borrow() {
+            return Err("工作台已关闭。".into());
+        }
         if self.retired(peer, offer) {
             return Err("这次副屏连接已退出，请等待对方重新邀请。".into());
         }
@@ -103,6 +124,7 @@ impl Slot {
     }
 
     pub fn shutdown(&self) {
+        self.closed.send_replace(true);
         if let Some(receiver) = &self.current {
             receiver.close(false);
         }
