@@ -154,6 +154,52 @@ async fn anonymous_platform_reconnects_after_lost_snapshot_and_picture_then_rele
 }
 
 #[tokio::test]
+async fn consecutive_h264_frames_keep_one_stream_and_ack_the_original_frame_ids() {
+    let fixture: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../tests/fixtures/native-video.json"
+    )))
+    .unwrap();
+    let frames = fixture["frames"].as_array().unwrap();
+    assert!(frames.len() >= 3);
+    let (_dir, listener, display, driver) = setup();
+    let task = tokio::spawn(run(driver));
+    let mut source = Source::accept(&listener, CAPS).await;
+    source.attach(true).await;
+    source.write(snapshot()).await;
+
+    // Push a whole GOP without waiting for the renderer between writes.
+    let first_id = u64::MAX - (frames.len() - 1) as u64;
+    for (i, data) in frames.iter().enumerate() {
+        let mut msg = frame(u64::MAX);
+        msg["frame_id"] = json!(first_id + i as u64);
+        msg["key_frame"] = json!(i == 0);
+        msg["data"] = data.clone();
+        source.write(msg).await;
+    }
+    for (i, data) in frames.iter().enumerate() {
+        let picture = next(&display).await;
+        let ticket = i as u64 + 1;
+        assert_eq!(picture["ticket"], ticket);
+        assert_eq!(picture["stream_id"], 1);
+        assert_eq!(picture["key_frame"], i == 0);
+        assert_eq!(&picture["data"], data);
+    }
+    // Drain the bounded IPC queue before waiting synchronously for feedback.
+    for i in 0..frames.len() {
+        display.painted(i as u64 + 1);
+        assert_eq!(
+            source.read().await,
+            json!({"version":1,"type":"video.feedback","frame_id":first_id + i as u64})
+        );
+    }
+    source
+        .write(json!({"version":1,"type":"session.exited","session_id":OFFER}))
+        .await;
+    assert!(!task.await.unwrap());
+}
+
+#[tokio::test]
 async fn legacy_source_has_no_resume_or_extension_feedback_fields_and_can_end_the_session() {
     let (_dir, listener, display, driver) = setup();
     let task = tokio::spawn(run(driver));

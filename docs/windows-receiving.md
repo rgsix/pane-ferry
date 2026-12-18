@@ -35,8 +35,8 @@ Windows 工作台和本机组件需一同更新。对端声明 `display.extensio
 
 ### 验证方法
 
-- 运行 `cargo test --locked --manifest-path apps/launcher/src-tauri/Cargo.toml screen_extension::stream`，检查无平台标识的发送端、旧版兼容、首个响应丢失、重连和退出。
-- 在 `apps/launcher` 运行 `npm run dev`，用支持 WebCodecs 的浏览器打开 `/tests/display-smoke.html`。默认检查画面恢复和按钮退出，附加 `?mode=escape` 检查指针隐藏与 Esc 退出，附加 `?mode=delta` 检查重连后拒绝缺少关键帧的视频。页面使用模拟 IPC 和仓库自带的 H.264 片段，成功时标题为 `PASS`。
+- 运行 `cargo test --locked --manifest-path apps/launcher/src-tauri/Cargo.toml screen_extension::stream`，检查无平台标识的发送端、旧版兼容、连续帧与绘制反馈、重连、断网退出、握手时取消和工作台关闭。
+- 在 `apps/launcher` 运行 `npm run dev`，用支持 WebCodecs 的浏览器打开 `/tests/display-smoke.html`。默认在重连前后分别播放同一视频流中的一张关键帧和七张连续差分帧，逐帧核对画布像素和绘制回执，再用按钮退出。附加 `?mode=escape` 检查指针隐藏与 Esc 退出，附加 `?mode=delta` 检查重连后拒绝缺少关键帧的视频。页面使用模拟 IPC 和仓库自带的 H.264 片段，成功时标题为 `PASS`。
 - Windows 真机验收需验证实际 WebView2 全屏、不同 DPI 下的等比显示、窗口被排除在本机共享之外、断开后无需再次接受即可恢复，以及两端退出后的显示器回收。
 
 ## 当前边界与验收

@@ -13,10 +13,10 @@ function push(event: Record<string, unknown>) {
   waiting = undefined;
   resume(event);
 }
-function picture(ticket: number, delta = false) {
-  push({type:"frame", window_id:7, codec:"h264", stream_id:ticket, geometry_revision:2,
-    width:640, height:480, encoded_width:640, encoded_height:480, key_frame:!delta,
-    data:fixture.frames[delta ? 1 : 0], ticket});
+function picture(stream: number, ticket: number, index: number) {
+  push({type:"frame", window_id:7, codec:"h264", stream_id:stream, geometry_revision:2,
+    width:640, height:480, encoded_width:640, encoded_height:480, key_frame:index === 0,
+    data:fixture.frames[index], ticket});
 }
 mockWindows("display-test");
 mockIPC((command, args) => {
@@ -33,6 +33,32 @@ async function until(check: () => boolean, message: string) {
     await new Promise(resolve => setTimeout(resolve, 15));
   }
 }
+function localInput(canvas: HTMLCanvasElement) {
+  canvas.dispatchEvent(new KeyboardEvent("keydown", {key:"a", bubbles:true}));
+  canvas.dispatchEvent(new ClipboardEvent("paste", {bubbles:true}));
+  canvas.dispatchEvent(new PointerEvent("pointermove", {bubbles:true, movementX:4}));
+  canvas.dispatchEvent(new PointerEvent("pointerdown", {bubbles:true}));
+}
+
+async function play(canvas: HTMLCanvasElement, status: HTMLElement, firstTicket: number) {
+  const context = canvas.getContext("2d")!;
+  check(fixture.frames.length >= 3, "expected a keyframe and multiple dependent frames");
+  for (const index of fixture.frames.keys()) {
+    const ticket = firstTicket + index;
+    // All frames are red. Clear the sample so an old picture can't count
+    // as a new paint. Pace by ACK to exclude legitimate coalesced feedback.
+    context.clearRect(320, 240, 1, 1);
+    picture(firstTicket, ticket, index);
+    await until(() => notices.length >= ticket, "no paint for ticket " + ticket);
+    const notice = notices[ticket - 1];
+    check(notice.kind === "painted" && notice.ticket === ticket, "out-of-order paint " + ticket);
+    const pixel = context.getImageData(320, 240, 1, 1).data;
+    check(pixel[0]>200 && pixel[1]<30 && pixel[2]<30 && status.hidden, "missing picture " + ticket);
+    if (index === 1) localInput(canvas);
+  }
+  return firstTicket + fixture.frames.length;
+}
+
 async function run() {
   await import("../src/display");
   const canvas = document.querySelector("canvas")!;
@@ -41,26 +67,18 @@ async function run() {
   const root = document.querySelector<HTMLElement>("#app")!;
   check(getComputedStyle(root).cursor === "none", "cursor visible at rest");
   check(getComputedStyle(canvas).objectFit === "contain", "aspect ratio is not preserved");
-  picture(1);
-  await until(() => notices.some(n => n.kind === "painted" && n.ticket === 1), "no decoded picture");
-  const pixel = canvas.getContext("2d")!.getImageData(320, 240, 1, 1).data;
-  check(pixel[0]>200 && pixel[1]<30 && pixel[2]<30 && status.hidden, "expected a painted red fixture");
+  const next = await play(canvas, status, 1);
   push({type:"reconnecting"});
   await until(() => !status.hidden && status.textContent!.includes("重连"), "no reconnect notice");
-  window.dispatchEvent(new KeyboardEvent("keydown",{key:"a"}));
-  window.dispatchEvent(new ClipboardEvent("paste"));
-  canvas.dispatchEvent(new PointerEvent("pointermove",{bubbles:true,movementX:4}));
-  canvas.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));
+  localInput(canvas);
   check(getComputedStyle(button).opacity === "1", "exit control is hidden on movement");
   const mode = new URL(location.href).searchParams.get("mode");
   if (mode === "delta") {
-    picture(2, true);
+    picture(next, next, 1);
     await until(() => notices.some(n => n.kind === "failed"), "accepted dependent frame after reconnect");
-    check(!notices.some(n => n.ticket === 2), "invalid frame acknowledged");
+    check(!notices.some(n => n.ticket === next), "invalid frame acknowledged");
   } else {
-    picture(2);
-    await until(() => notices.some(n => n.kind === "painted" && n.ticket === 2), "no picture after reconnect");
-    check(status.hidden, "notice remained over recovered video");
+    await play(canvas, status, next);
     if (mode === "escape") {
       await until(() => getComputedStyle(root).cursor === "none", "idle pointer did not disappear");
       window.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape"}));
