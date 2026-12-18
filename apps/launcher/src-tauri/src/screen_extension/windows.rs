@@ -10,7 +10,7 @@ impl Service {
         }
     }
 
-    fn slot(&self) -> Result<MutexGuard<'_, Slot>, String> {
+    pub(super) fn slot(&self) -> Result<MutexGuard<'_, Slot>, String> {
         self.windows.lock().map_err(|_| "副屏状态读取失败。".into())
     }
 
@@ -35,17 +35,29 @@ impl Service {
         let window = match create_window(app, &display) {
             Ok(w) => w,
             Err(e) => {
-                self.slot()?.finish(&display.label, false);
+                self.slot()?.finish(&display.label, Default::default());
                 return Err(e);
             }
         };
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            let failed = driver.run().await;
-            let _ = window.destroy();
-            if let Ok(mut slot) = app.state::<Service>().slot() {
-                slot.finish(&display.label, failed);
+            let stopped = driver.run().await;
+            let _ = window.hide();
+            let cleanup = app
+                .state::<Service>()
+                .slot()
+                .ok()
+                .and_then(|mut slot| slot.finish(&display.label, stopped));
+            if let Some(cleanup) = cleanup {
+                // Give the first request a chance even if this is the last
+                // window. Further retries must not keep the application alive.
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    tauri::async_runtime::spawn(cleanup),
+                )
+                .await;
             }
+            let _ = window.destroy();
         });
         Ok(())
     }

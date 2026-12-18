@@ -215,6 +215,13 @@ pub async fn display_extension_status(
     .await
     .ok()
     .and_then(Result::ok);
+    #[cfg(windows)]
+    let remote = if let Some(mut remote) = remote {
+        service.slot()?.filter_offer(&endpoint.peer_id, &mut remote);
+        Some(remote)
+    } else {
+        None
+    };
     Ok(json!({"local":local, "remote":remote, "receiving":null}))
 }
 

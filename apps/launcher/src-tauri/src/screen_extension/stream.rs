@@ -40,6 +40,20 @@ pub(super) struct Driver {
     attached: bool,
 }
 
+#[derive(Default)]
+pub(super) struct Stopped {
+    pub failed: bool,
+    pub release: Option<Release>,
+}
+
+// Only keep the addressing information while retrying. The decoder, media
+// connection, frame queue and fullscreen window can all go away immediately.
+pub(super) struct Release {
+    route: PathBuf,
+    offer: String,
+    receiver_id: Option<uuid::Uuid>,
+}
+
 impl Receiver {
     pub fn new(peer: String, offer: String, route: PathBuf) -> (Arc<Self>, Driver) {
         let (frames, queue) = mpsc::channel(2);
@@ -200,14 +214,8 @@ impl Surface {
     }
 }
 
-impl Driver {
-    fn identity(&self, body: &mut Value) {
-        if self.attempt > 0 {
-            body["receiver_id"] = json!(self.receiver_id.to_string());
-        }
-    }
-
-    async fn release(&self) -> Result<()> {
+impl Release {
+    async fn once(&self) -> Result<()> {
         // Confirm release on a separate connection. Closing the media pipe
         // immediately after writing can drop the request in the local router.
         let stream = LocalStream::connect(&self.route)
@@ -216,14 +224,49 @@ impl Driver {
         let (input, mut out) = tokio::io::split(stream);
         let mut input = BufReader::new(input);
         hello(&mut input, &mut out).await?;
-        let mut body =
-            json!({"type":"display.extension.release","version":1,"offer":self.display.offer});
-        self.identity(&mut body);
+        let mut body = json!({"type":"display.extension.release","version":1,"offer":self.offer});
+        if let Some(id) = self.receiver_id {
+            body["receiver_id"] = json!(id.to_string());
+        }
         send(&mut out, body).await?;
-        receive(&mut input).await?;
-        Ok(())
+        let reply = receive(&mut input).await?;
+        if reply["type"] == "display.extension.status" {
+            match reply.get("offer") {
+                Some(Value::Null) => return Ok(()),
+                Some(Value::String(id))
+                    if id != &self.offer && super::offer_id(Some(id)).is_ok() =>
+                {
+                    return Ok(());
+                }
+                _ => (),
+            }
+        }
+        Err(Failure::Retry)
     }
 
+    pub async fn run(self) {
+        // A short outage may outlast the first control connection. Bound both
+        // a silent request and the total work, including backoff.
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut delay = Duration::from_millis(250);
+        loop {
+            let attempt = until.min(Instant::now() + Duration::from_secs(2));
+            match timeout_at(attempt, self.once()).await {
+                Ok(Err(Failure::Retry)) | Err(_) => (),
+                // A rejected/expired release must never be retried with a
+                // different identity or against a different invitation.
+                _ => return,
+            }
+            if Instant::now() + delay >= until {
+                return;
+            }
+            sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(2));
+        }
+    }
+}
+
+impl Driver {
     async fn deliver(&self, event: Value) -> Result<()> {
         timeout(Duration::from_secs(4), self.frames.send(event))
             .await
@@ -265,7 +308,7 @@ impl Driver {
             json!({"type":"display.extension.attach","version":1,"offer":self.display.offer});
         if supports(&greeting, "display.extension.resume.v1") {
             self.attempt += 1;
-            self.identity(&mut attach);
+            attach["receiver_id"] = json!(self.receiver_id.to_string());
             attach["attempt"] = json!(self.attempt);
         } else if self.attempt != 0 {
             return Err(Failure::Rejected);
@@ -377,16 +420,21 @@ impl Driver {
         }
     }
 
-    pub async fn run(mut self) -> bool {
+    pub async fn run(mut self) -> Stopped {
         let mut stop = self.stop.clone();
         let result = tokio::select! {
             biased;
             failed = stop.wait_for(Option::is_some) => Some(failed.ok().and_then(|v| *v).unwrap_or(false)),
             result = self.receive_until_closed() => result.err().map(|_| true),
         };
-        if result.is_some() && (self.attached || self.attempt != 0) {
-            let _ = timeout(Duration::from_secs(2), self.release()).await;
+        let release = result.is_some() && (self.attached || self.attempt != 0);
+        Stopped {
+            failed: result.unwrap_or(false),
+            release: release.then(|| Release {
+                route: self.route,
+                offer: self.display.offer.clone(),
+                receiver_id: (self.attempt != 0).then_some(self.receiver_id),
+            }),
         }
-        result.unwrap_or(false)
     }
 }

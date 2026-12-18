@@ -78,6 +78,14 @@ fn setup() -> (tempfile::TempDir, LocalListener, Arc<Receiver>, Driver) {
     (dir, listener, display, driver)
 }
 
+async fn run(driver: Driver) -> bool {
+    let stopped = driver.run().await;
+    if let Some(release) = stopped.release {
+        release.run().await;
+    }
+    stopped.failed
+}
+
 async fn next(display: &Receiver) -> Value {
     timeout(Duration::from_secs(3), display.next())
         .await
@@ -88,7 +96,7 @@ async fn next(display: &Receiver) -> Value {
 #[tokio::test]
 async fn anonymous_platform_reconnects_after_lost_snapshot_and_picture_then_releases() {
     let (_dir, listener, display, driver) = setup();
-    let task = tokio::spawn(driver.run());
+    let task = tokio::spawn(run(driver));
     let mut first = Source::accept(&listener, CAPS).await;
     let attach = first.attach(true).await;
     let identity = attach["receiver_id"].as_str().unwrap();
@@ -148,7 +156,7 @@ async fn anonymous_platform_reconnects_after_lost_snapshot_and_picture_then_rele
 #[tokio::test]
 async fn legacy_source_has_no_resume_or_extension_feedback_fields_and_can_end_the_session() {
     let (_dir, listener, display, driver) = setup();
-    let task = tokio::spawn(driver.run());
+    let task = tokio::spawn(run(driver));
     let mut source = Source::accept(&listener, &[SOURCE, "video.qos"]).await;
     assert_eq!(
         source.attach(false).await,
@@ -176,7 +184,7 @@ async fn legacy_source_has_no_resume_or_extension_feedback_fields_and_can_end_th
 #[tokio::test]
 async fn source_capability_required_and_cancel_interrupts_a_silent_handshake() {
     let (_dir, listener, _display, driver) = setup();
-    let task = tokio::spawn(driver.run());
+    let task = tokio::spawn(run(driver));
     let _source = Source::accept(
         &listener,
         &["platform.macos", "native.h264", "desktop.start"],
@@ -188,7 +196,7 @@ async fn source_capability_required_and_cancel_interrupts_a_silent_handshake() {
         .unwrap());
 
     let (_dir, listener, display, driver) = setup();
-    let task = tokio::spawn(driver.run());
+    let task = tokio::spawn(run(driver));
     let _socket = listener.accept().await.unwrap();
     display.close(false);
     assert!(!timeout(Duration::from_secs(1), task)
@@ -244,25 +252,26 @@ async fn device_offer_and_window_ownership_survive_cancellation_until_finish() {
     assert!(slot.detach("b", OFFER).is_err());
     assert!(slot.detach("a", "another").is_err());
     slot.forget("b");
-    slot.finish("stale", true);
+    assert!(slot.finish("stale", Stopped::default()).is_none());
     assert!(slot.status("b").unwrap().is_none());
     assert_eq!(slot.status("a").unwrap().unwrap().1, "connecting");
-    slot.forget("a");
-    assert!(!driver.run().await);
+    display.close(true);
+    let stopped = driver.run().await;
+    assert!(stopped.failed);
     assert!(slot.reserve("b", OFFER, "unused".into()).is_err());
-    slot.finish(&display.label, true);
+    assert!(slot.finish(&display.label, stopped).is_none());
     assert!(slot.status("b").unwrap().is_none());
     assert!(slot.status("a").is_err());
     assert!(slot.status("a").unwrap().is_none());
     let (_, replacement) = slot.reserve("b", OFFER, "unused".into()).unwrap().unwrap();
     slot.shutdown();
-    assert!(!replacement.run().await);
+    assert!(!replacement.run().await.failed);
 }
 
 #[tokio::test]
 async fn exit_while_retrying_releases_even_when_no_snapshot_arrived() {
     let (_dir, listener, display, driver) = setup();
-    let task = tokio::spawn(driver.run());
+    let task = tokio::spawn(run(driver));
     let mut source = Source::accept(&listener, CAPS).await;
     let attach = source.attach(true).await;
     drop(source);
@@ -278,4 +287,95 @@ async fn exit_while_retrying_releases_even_when_no_snapshot_arrived() {
         .write(json!({"version":1,"type":"display.extension.status","offer":null}))
         .await;
     assert!(!task.await.unwrap());
+}
+
+#[tokio::test]
+async fn offline_exit_frees_window_but_retries_the_same_attachment_and_filters_old_offers() {
+    let dir = tempfile::tempdir().unwrap();
+    let route = dir.path().join("s");
+    let listener = ipc::bind(&route).unwrap();
+    let mut slot = Slot::default();
+    let (display, driver) = slot.reserve("a", OFFER, route.clone()).unwrap().unwrap();
+    let task = tokio::spawn(driver.run());
+    let mut source = Source::accept(&listener, CAPS).await;
+    let attach = source.attach(true).await;
+    source.write(snapshot()).await;
+    source.write(frame(1)).await;
+    display.painted(next(&display).await["ticket"].as_u64().unwrap());
+    assert_eq!(source.read().await["type"], "video.feedback");
+    drop(source);
+    assert_eq!(next(&display).await["type"], "reconnecting");
+    slot.detach("a", OFFER).unwrap();
+    let stopped = timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stopped.failed);
+    let cleanup = tokio::spawn(slot.finish(&display.label, stopped).unwrap());
+    assert!(slot.status("a").unwrap().is_none());
+    assert!(slot.window(&display.label).is_err());
+
+    let mut remote = paneferry_transport::DisplayExtensionPeer {
+        receive: true,
+        source: true,
+        offer: Some(OFFER.into()),
+        pending_ms: Some(8000),
+    };
+    slot.filter_offer("b", &mut remote);
+    assert_eq!(remote.offer.as_deref(), Some(OFFER));
+    slot.filter_offer("a", &mut remote);
+    assert!(remote.offer.is_none() && remote.pending_ms.is_none());
+    assert!(remote.source && remote.receive);
+    assert!(slot.reserve("a", OFFER, route.clone()).is_err());
+    let (other, _) = slot.reserve("b", OFFER, route.clone()).unwrap().unwrap();
+    assert!(slot.finish(&other.label, Stopped::default()).is_none());
+
+    let expected = json!({"type":"display.extension.release","version":1,
+        "offer":OFFER,"receiver_id":attach["receiver_id"]});
+    for reply in [
+        None, // Link dropped during release.
+        Some(json!({"version":1,"type":"display.extension.status","offer":OFFER})),
+        Some(json!({"version":1,"type":"unrelated","offer":null})),
+        Some(json!({"version":1,"type":"display.extension.status","offer":null})),
+    ] {
+        let mut control = Source::accept(&listener, CAPS).await;
+        assert_eq!(control.read().await, expected);
+        if let Some(reply) = reply {
+            control.write(reply).await;
+        }
+    }
+    timeout(Duration::from_secs(1), cleanup)
+        .await
+        .unwrap()
+        .unwrap();
+    let new_offer = uuid::Uuid::new_v4().to_string();
+    remote.offer = Some(new_offer.clone());
+    slot.filter_offer("a", &mut remote);
+    assert_eq!(remote.offer.as_deref(), Some(new_offer.as_str()));
+    assert!(slot.reserve("a", &new_offer, route).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn forgetting_or_replacing_a_peer_cancels_outstanding_release() {
+    for forget in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let route = dir.path().join("s");
+        let listener = ipc::bind(&route).unwrap();
+        let mut slot = Slot::default();
+        let (display, mut driver) = slot.reserve("a", OFFER, route.clone()).unwrap().unwrap();
+        driver.attempt = 1;
+        display.close(false);
+        let cleanup = tokio::spawn(slot.finish(&display.label, driver.run().await).unwrap());
+        let mut control = Source::accept(&listener, CAPS).await;
+        assert_eq!(control.read().await["type"], "display.extension.release");
+        if forget {
+            slot.forget("a");
+        } else {
+            assert!(slot.reserve("a", "new", route).unwrap().is_some());
+        }
+        timeout(Duration::from_secs(1), cleanup)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }

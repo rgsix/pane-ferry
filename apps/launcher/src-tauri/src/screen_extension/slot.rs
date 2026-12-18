@@ -1,21 +1,49 @@
-use super::stream::{Driver, Receiver};
-use std::{path::PathBuf, sync::Arc};
+use super::stream::{Driver, Receiver, Stopped};
+use paneferry_transport::DisplayExtensionPeer;
+use std::{collections::HashMap, future::Future, path::PathBuf, sync::Arc};
+use tokio::sync::oneshot;
 
-/// Keep the reservation through reconnect, window teardown and confirmed
-/// release. Never hold the lock while creating a webview or doing I/O.
+/// Keep the reservation through reconnect. After exit, a source may still
+/// advertise the old offer until it receives the release or times out.
 #[derive(Default)]
 pub(super) struct Slot {
     current: Option<Arc<Receiver>>,
+    revoked: bool,
     failure: Option<String>,
+    retired: HashMap<String, Retired>,
+}
+
+struct Retired {
+    offer: String,
+    // Dropping this entry on unpair or replacement cancels the retry loop.
+    _cancel: oneshot::Sender<()>,
 }
 
 impl Slot {
+    fn retired(&self, peer: &str, offer: &str) -> bool {
+        self.retired.get(peer).is_some_and(|r| r.offer == offer)
+    }
+
+    pub fn filter_offer(&self, peer: &str, remote: &mut DisplayExtensionPeer) {
+        if remote
+            .offer
+            .as_deref()
+            .is_some_and(|id| self.retired(peer, id))
+        {
+            remote.offer = None;
+            remote.pending_ms = None;
+        }
+    }
+
     pub fn reserve(
         &mut self,
         peer: &str,
         offer: &str,
         route: PathBuf,
     ) -> Result<Option<(Arc<Receiver>, Driver)>, String> {
+        if self.retired(peer, offer) {
+            return Err("这次副屏连接已退出，请等待对方重新邀请。".into());
+        }
         if let Some(current) = &self.current {
             return if current.peer == peer && current.offer == offer {
                 Ok(None)
@@ -23,6 +51,7 @@ impl Slot {
                 Err("本机屏幕正在显示另一条扩展连接。".into())
             };
         }
+        self.retired.remove(peer);
         self.failure = None;
         let (receiver, driver) = Receiver::new(peer.into(), offer.into(), route);
         self.current = Some(receiver.clone());
@@ -63,7 +92,9 @@ impl Slot {
     }
 
     pub fn forget(&mut self, peer: &str) {
+        self.retired.remove(peer);
         if let Some(r) = self.current.as_ref().filter(|r| r.peer == peer) {
+            self.revoked = true;
             r.close(false);
         }
         if self.failure.as_deref() == Some(peer) {
@@ -77,10 +108,31 @@ impl Slot {
         }
     }
 
-    pub fn finish(&mut self, label: &str, failed: bool) {
-        if let Some(r) = self.current.as_ref().filter(|r| r.label == label) {
-            self.failure = failed.then(|| r.peer.clone());
-            self.current = None;
+    pub fn finish(
+        &mut self,
+        label: &str,
+        stopped: Stopped,
+    ) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let r = self.current.take_if(|r| r.label == label)?;
+        if std::mem::take(&mut self.revoked) {
+            return None;
         }
+        self.failure = stopped.failed.then(|| r.peer.clone());
+        let release = stopped.release?;
+        let (cancel, cancelled) = oneshot::channel();
+        self.retired.insert(
+            r.peer.clone(),
+            Retired {
+                offer: r.offer.clone(),
+                _cancel: cancel,
+            },
+        );
+        Some(async move {
+            tokio::select! {
+                biased;
+                _ = cancelled => (),
+                _ = release.run() => (),
+            }
+        })
     }
 }
