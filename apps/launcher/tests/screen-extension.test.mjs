@@ -98,6 +98,24 @@ function fakeClock(t) {
   return async ms => { time += ms; t.mock.timers.tick(ms); await settle(); };
 }
 
+test("a connected peer can lose video and resume without losing the exit button", async t => {
+  const advance = fakeClock(t);
+  let phase = "connecting";
+  globalThis.extensionTestInvoke = async () => ({
+    local: null, remote: null, receiving: "one", receiver_state: phase,
+  });
+  const view = mount({ endpoint: { peerId: peerA.id }, peers: [peerA], canProvide: false, canReceive: true });
+  try {
+    await settle();
+    assert.match(view.hint(), /正在连接/);
+    for (phase of ["active", "reconnecting", "active"]) {
+      await advance(500);
+      assert.match(view.hint(), phase === "active" ? /正在接收/ : /正在重连「书房」/);
+      assert.ok(view.button("退出副屏"));
+    }
+  } finally { view.close(); }
+});
+
 test("count down the original source lifetime, expire, send a fresh invitation and end active sharing", async t => {
   const advance = fakeClock(t);
   let local = { state: "pending", offer: "first", pending_ms: 2300 };

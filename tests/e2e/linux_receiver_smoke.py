@@ -165,7 +165,9 @@ try:
             until(lambda: secondary.window.get_visible() and secondary.pixels is not None)
             assert not secondary.window.get_accept_focus()
             assert (secondary.pixels.get_width(),secondary.pixels.get_height())==(640,480)
+            until(lambda: secondary.last_status == b'R' and secondary.reconnect_notice.get_visible())
             until(lambda:any(e['type']=='video.feedback' and e['frame_id']==601 for e in events))
+            assert secondary.last_status == b'A' and not secondary.reconnect_notice.get_visible()
             assert len(attempts) == 2 and attempts[0] is not attempts[1]
             assert attempts[0].socket.fileno() == -1 and secondary.wire is attempts[1]
             attaches = [e for e in events if e['type']=='display.extension.attach']

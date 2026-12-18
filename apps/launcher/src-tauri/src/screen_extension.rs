@@ -6,6 +6,8 @@ use tauri::AppHandle;
 
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 use std::{
+    io::Read,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     path::Path,
     process::{Child, Command, Stdio},
     sync::Mutex,
@@ -20,6 +22,8 @@ struct Receiver {
     peer: String,
     offer: String,
     process: Child,
+    status: UnixStream,
+    phase: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -61,12 +65,24 @@ impl Service {
         }
         Ok(current)
     }
-    fn receiving(&self, peer: &str) -> Result<Option<String>, String> {
-        Ok(self
-            .current(Some(peer))?
-            .as_ref()
-            .filter(|r| r.peer == peer)
-            .map(|r| r.offer.clone()))
+    fn receiving(&self, peer: &str) -> Result<Option<(String, &'static str)>, String> {
+        let mut current = self.current(Some(peer))?;
+        let Some(r) = current.as_mut().filter(|r| r.peer == peer) else {
+            return Ok(None);
+        };
+        // Read only transitions from our own child. Process exit, not a
+        // missing status update, determines when ownership ends.
+        let mut bytes = [0; 256];
+        if let Ok(n) = r.status.read(&mut bytes) {
+            for byte in &bytes[..n] {
+                match byte {
+                    b'A' => r.phase = "active",
+                    b'R' => r.phase = "reconnecting",
+                    _ => (),
+                }
+            }
+        }
+        Ok(Some((r.offer.clone(), r.phase)))
     }
     fn accept(&self, script: &Path, peer: &str, offer: &str) -> Result<(), String> {
         let mut current = self.current(None)?;
@@ -77,13 +93,21 @@ impl Service {
                 Err("本机屏幕正在显示另一条扩展连接。".into())
             };
         }
+        let (status, output) = UnixStream::pair()
+            .and_then(|(status, output)| {
+                status.set_nonblocking(true)?;
+                output.set_nonblocking(true)?;
+                Ok((status, output))
+            })
+            .map_err(|_| "副屏状态通道创建失败。")?;
         let process = Command::new("/usr/bin/python3")
             .arg("-I")
             .arg(script)
             .args([peer, offer])
             .env("GDK_BACKEND", "x11")
+            .env("PANEFERRY_DISPLAY_STATUS", "1")
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::from(OwnedFd::from(output)))
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "副屏接收器未能启动。")?;
@@ -91,6 +115,8 @@ impl Service {
             peer: peer.into(),
             offer: offer.into(),
             process,
+            status,
+            phase: "connecting",
         });
         Ok(())
     }
@@ -160,12 +186,14 @@ pub async fn display_extension_status(
     #[cfg(not(target_os = "macos"))]
     let local = Value::Null;
     #[cfg(target_os = "linux")]
-    let receiving = service.receiving(&endpoint.peer_id)?;
+    if let Some((offer, phase)) = service.receiving(&endpoint.peer_id)? {
+        // A failed network probe must not delay the local retry or exit UI.
+        return Ok(
+            json!({"local":local, "remote":null, "receiving":offer, "receiver_state":phase}),
+        );
+    }
     #[cfg(not(target_os = "linux"))]
-    let receiving: Option<String> = {
-        let _ = &service;
-        None
-    };
+    let _ = &service;
     let remote = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         peer_status(&app, &endpoint),
@@ -173,7 +201,7 @@ pub async fn display_extension_status(
     .await
     .ok()
     .and_then(Result::ok);
-    Ok(json!({"local":local, "remote":remote, "receiving":receiving}))
+    Ok(json!({"local":local, "remote":remote, "receiving":null}))
 }
 
 #[tauri::command]
@@ -227,6 +255,52 @@ pub async fn display_extension_action(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn receiver_reports_transitions_only_to_its_owner_and_keeps_stdin_for_detach() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fixture.py");
+        std::fs::write(&script, "import os\nassert os.environ['PANEFERRY_DISPLAY_STATUS']=='1'\nwhile data := os.read(0, 1):\n    os.write(1, data)\n").unwrap();
+        let service = Service::default();
+        service.accept(&script, "a", "one").unwrap();
+        assert_eq!(
+            service.receiving("a").unwrap(),
+            Some(("one".into(), "connecting"))
+        );
+        for (byte, phase) in [(b'A', "active"), (b'R', "reconnecting"), (b'A', "active")] {
+            service
+                .current(None)
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .process
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(&[byte])
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(3);
+            assert!(service.receiving("b").unwrap().is_none());
+            while service.receiving("a").unwrap() != Some(("one".into(), phase)) {
+                assert!(Instant::now() < until, "missing {phase}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        service.detach("a", "one").unwrap();
+        assert!(service
+            .receiver
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .process
+            .wait()
+            .unwrap()
+            .success());
+        assert!(service.receiving("a").unwrap().is_none());
+    }
+
     #[test]
     fn another_peer_cannot_consume_a_receiver_failure() {
         let dir = tempfile::tempdir().unwrap();

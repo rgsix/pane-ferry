@@ -13,6 +13,7 @@ type Status = {
   local: (Offer & { state: "idle" | "busy" | "pending" | "connecting" | "active" | "reconnecting" }) | null;
   remote: (Offer & { source: boolean; receive: boolean }) | null;
   receiving: string | null;
+  receiver_state?: "connecting" | "active" | "reconnecting";
 };
 type Action = "offer" | "stop" | "accept" | "detach";
 type Entry = {
@@ -75,8 +76,10 @@ const hint = computed(() => {
   if (current) {
     const from = `「${current.name}」`;
     if (current.entry.statusError) return `正在确认与${from}的副屏连接状态。`;
-    if (!current.entry.status?.receiving) return `正在连接${from}…`;
-    if (!props.peers.some(p => p.id === current.entry.id && p.connected)) return `正在等待${from}重新连接。`;
+    const phase = current.entry.status?.receiver_state;
+    if (!current.entry.status?.receiving || phase === "connecting") return `正在连接${from}…`;
+    if (phase === "reconnecting") return `连接中断，正在重连${from}…`;
+    if (!phase && !props.peers.some(p => p.id === current.entry.id && p.connected)) return `正在等待${from}重新连接。`;
     return current.entry === selected.value ? "本机正在接收扩展画面。" : `本机正在显示另一台设备${from}的扩展桌面。`;
   }
   const value = status.value;
@@ -168,6 +171,7 @@ async function refresh(entry: Entry) {
   } finally {
     if (entry.revision === current) {
       let delay = entry.status?.local?.state === "pending" ? 1500 : 4000;
+      if (entry.status?.receiver_state) delay = 500;
       if (entry.localUntil != null) delay = Math.max(250, Math.min(delay, entry.localUntil - performance.now() + 50));
       entry.timer = setTimeout(() => enqueue(entry), delay);
     }

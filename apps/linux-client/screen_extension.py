@@ -28,6 +28,7 @@ class ScreenReceiver:
         self.presentation = None
         self.paint_queued = False
         self.received_picture = False
+        self.last_status = None
         self.generation = 0
         self.failed = False
         self.exit_timeout = None
@@ -176,6 +177,23 @@ class ScreenReceiver:
             self.paint_queued = True
         GLib.idle_add(self.paint)
 
+    def report_status(self, status):
+        # The launcher reads only transitions from this private, nonblocking
+        # socket. An absent or closed launcher must never stall GTK.
+        if status == self.last_status or self.stopped.is_set():
+            return False
+        self.last_status = status
+        if status == b'R':
+            self.reconnect_notice.show()
+        else:
+            self.reconnect_notice.hide()
+        if os.environ.get('PANEFERRY_DISPLAY_STATUS') == '1':
+            try:
+                os.write(1, status)
+            except OSError:
+                pass
+        return False
+
     def paint(self):
         with self.lock:
             pending, self.pending = self.pending, None
@@ -183,7 +201,7 @@ class ScreenReceiver:
         if pending is not None and not self.stopped.is_set():
             self.pixels, feedback, frame_id = pending
             self.presentation = (feedback, frame_id) if feedback and frame_id is not None else None
-            self.reconnect_notice.hide()
+            self.report_status(b'A')
             if not self.window.get_visible():
                 self.window.show_all()
             self.view.queue_draw()
@@ -217,7 +235,7 @@ class ScreenReceiver:
                     legacy = self.received_picture and not self.resume.attempt
                     reconnect_until = time.monotonic() + (35 if legacy else 18)
                     retry_delay = 0.25
-                    GLib.idle_add(self.reconnect_notice.show)
+                    GLib.idle_add(self.report_status, b'R')
                 self.received_picture = False
             finally:
                 self.wire = None
