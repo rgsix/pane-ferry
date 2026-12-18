@@ -427,7 +427,15 @@ impl Driver {
             failed = stop.wait_for(Option::is_some) => Some(failed.ok().and_then(|v| *v).unwrap_or(false)),
             result = self.receive_until_closed() => result.err().map(|_| true),
         };
-        let release = result.is_some() && (self.attached || self.attempt != 0);
+        let release = match result {
+            // The source ended the session itself.
+            None => false,
+            // Explicit exit also cancels a pending invitation. Until the
+            // first attach the source has no receiver_id bound to the offer.
+            Some(false) => true,
+            // An unsuccessful handshake alone must not consume an invitation.
+            Some(true) => self.attached || self.attempt != 0,
+        };
         Stopped {
             failed: result.unwrap_or(false),
             release: release.then(|| Release {

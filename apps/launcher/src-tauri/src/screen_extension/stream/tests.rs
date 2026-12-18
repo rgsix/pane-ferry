@@ -182,7 +182,7 @@ async fn legacy_source_has_no_resume_or_extension_feedback_fields_and_can_end_th
 }
 
 #[tokio::test]
-async fn source_capability_required_and_cancel_interrupts_a_silent_handshake() {
+async fn missing_source_capability_fails_without_cancelling_a_pending_offer() {
     let (_dir, listener, _display, driver) = setup();
     let task = tokio::spawn(run(driver));
     let _source = Source::accept(
@@ -194,15 +194,55 @@ async fn source_capability_required_and_cancel_interrupts_a_silent_handshake() {
         .await
         .unwrap()
         .unwrap());
+}
 
-    let (_dir, listener, display, driver) = setup();
-    let task = tokio::spawn(run(driver));
-    let _socket = listener.accept().await.unwrap();
-    display.close(false);
-    assert!(!timeout(Duration::from_secs(1), task)
-        .await
-        .unwrap()
-        .unwrap());
+#[tokio::test]
+async fn explicit_exit_cancels_pending_offer_before_hello_or_video_ready() {
+    for stage in ["before_start", "hello", "video_ready"] {
+        let (_dir, listener, display, driver) = setup();
+        if stage == "before_start" {
+            display.close(false);
+        }
+        let task = tokio::spawn(driver.run());
+        // Keep the original connection silent until the cancellation completes.
+        let _hello = if stage == "hello" {
+            Some(
+                timeout(Duration::from_secs(3), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let _video = if stage == "video_ready" {
+            let mut source = Source::accept(&listener, CAPS).await;
+            assert_eq!(source.read().await["type"], "video.enable");
+            Some(source)
+        } else {
+            None
+        };
+        display.close(false);
+        let stopped = timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stopped.failed);
+        let release = tokio::spawn(stopped.release.expect(stage).run());
+        let mut control = Source::accept(&listener, CAPS).await;
+        assert_eq!(
+            control.read().await,
+            json!({"version":1,"type":"display.extension.release","offer":OFFER}),
+            "{stage}"
+        );
+        control
+            .write(json!({"version":1,"type":"display.extension.status","offer":null}))
+            .await;
+        timeout(Duration::from_secs(1), release)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
 
 #[test]
