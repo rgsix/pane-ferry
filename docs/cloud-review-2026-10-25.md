@@ -4,7 +4,7 @@
 
 ## 范围与状态
 
-- 仓库：`https://github.com/chenrgSix/pane-ferry`
+- 仓库：`https://github.com/rgsix/pane-ferry`
 - 基准：`006615a96035497d9b899e2e1578bfa0b1850529`。本次在独立云端检出上修改，没有推送、合并、部署或修改用户电脑。
 - 检查了 Rust Agent/窗口生命周期/采集编码队列、QUIC/协议/传输、GTK 接收管理、Tauri/Vue 状态流、macOS 发布与接收边界、Windows 发布状态机。已有历史验收记录仅作背景，不算本次测试结果。
 - **这是待原生验证的源码补丁，不是已验收的安装包。** 本环境没有 Cargo/rustc、Swift/macOS SDK；Rust 构建、Rust 新回归与 Swift 新回归尚未执行。前端和可独立运行的 Python/JavaScript 门禁已执行。

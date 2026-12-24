@@ -37,7 +37,7 @@ def online(match):
     target = match[1]
     if '://' in target or target.startswith('#'):
         return match[0]
-    return '](' + 'https://github.com/chenrgSix/pane-ferry/blob/main/' + posixpath.normpath('docs/' + target) + ')'
+    return '](' + 'https://github.com/rgsix/pane-ferry/blob/main/' + posixpath.normpath('docs/' + target) + ')'
 Path(sys.argv[1]).write_text(re.sub(r'\]\(([^)]+)\)', online, Path('docs/usage.md').read_text()))
 PY
 sed 's|ExecStart=%h/.local/bin/paneferry-agent serve|ExecStart=/usr/lib/paneferry/paneferry-agent serve|' \
@@ -66,7 +66,7 @@ cat > "$stage/debian/control" <<EOF
 Source: paneferry
 Section: net
 Priority: optional
-Maintainer: chenrgSix <chenrgSix@users.noreply.github.com>
+Maintainer: rgsix <129177025+rgsix@users.noreply.github.com>
 
 Package: paneferry
 Architecture: $architecture
@@ -81,8 +81,8 @@ Version: $version-$revision
 Architecture: $architecture
 Section: net
 Priority: optional
-Maintainer: chenrgSix <chenrgSix@users.noreply.github.com>
-Homepage: https://github.com/chenrgSix/pane-ferry
+Maintainer: rgsix <129177025+rgsix@users.noreply.github.com>
+Homepage: https://github.com/rgsix/pane-ferry
 Installed-Size: $size
 Depends: $shlibs, python3 (>= 3.10), python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-pipewire, gstreamer1.0-tools, pulseaudio-utils, xvfb, openbox, xauth, dbus-x11, xdg-dbus-proxy, libei1, libxkbcommon0, libx11-6, xdg-desktop-portal
 Recommends: xdg-desktop-portal-gnome, gnome-shell-extension-prefs

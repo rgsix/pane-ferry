@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {readFileSync, statSync} from 'node:fs';
 
 const site = new URL('../../website/', import.meta.url);
-const base = new URL('https://chenrgsix.github.io/pane-ferry/');
+const owner = 'rgsix';
+const base = new URL(`https://${owner}.github.io/pane-ferry/`);
+const repository = `https://github.com/${owner}/pane-ferry`;
 const read = path => readFileSync(new URL(path, site), 'utf8');
 const routes = ['', 'guide/', 'faq/', 'download/'];
 const urls = routes.map(route => new URL(route, base).href);
@@ -14,6 +16,16 @@ const summary = read('llms.txt');
 const titles = new Set();
 const descriptions = new Set();
 const homepage = read('index.html');
+
+// Links on a previous Pages domain would otherwise pass as external links.
+function checkProjectLinks(text) {
+  for (const [root] of text.matchAll(/https?:\/\/(?:[\w-]+\.github\.io|github\.com\/[\w-]+)\/pane-ferry\b/gi)) {
+    assert.ok(root + '/' === base.href || root === repository, root);
+  }
+}
+const readme = read('../README.md');
+assert.ok(readme.includes(`[官网](${base.href})`));
+for (const text of [readme, summary, read('robots.txt')]) checkProjectLinks(text);
 
 // Resolve URLs against the deployed path so absolute links escaping the repository fail.
 function checkLink(value, page) {
@@ -30,6 +42,7 @@ function checkLink(value, page) {
 for (const route of [...routes, '404.html']) {
   const url = new URL(route, base).href;
   const html = read(route + (route.endsWith('.html') ? '' : 'index.html'));
+  checkProjectLinks(html);
   for (const [, value] of html.matchAll(/\s(?:href|src)="([^"]+)"/g)) checkLink(value, url);
   assert.equal(html.match(/<h1\b/g)?.length, 1, url);
   if (route === '404.html') {
@@ -60,7 +73,7 @@ for (const route of [...routes, '404.html']) {
     const tag = 'v' + app.softwareVersion;
     assert.ok(html.includes('>' + tag + '<') && summary.includes(tag));
     const downloads = read('download/index.html');
-    const packages = [...downloads.matchAll(/href="https:\/\/github.com\/chenrgSix\/pane-ferry\/releases\/download\/([^/]+)\/([^"]+)"/g)];
+    const packages = [...downloads.matchAll(/href="https:\/\/github\.com\/[\w-]+\/pane-ferry\/releases\/download\/([^/]+)\/([^"]+)"/g)];
     assert.equal(packages.length, 5);
     for (const [, version, name] of packages) {
       assert.equal(version, tag);

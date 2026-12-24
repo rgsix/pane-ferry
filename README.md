@@ -2,7 +2,7 @@
 
 窗渡让你在局域网内的 Mac、Windows 和 Ubuntu 之间共享应用窗口。例如，在 Mac 上接入 Ubuntu 已经打开的 Firefox，就能继续使用原来的标签页和登录状态。窗口显示在 Mac 上，应用仍在 Ubuntu 上运行，下载的文件也保存在 Ubuntu。
 
-**[官网](https://chenrgsix.github.io/pane-ferry/) · [下载各平台安装包](https://github.com/chenrgSix/pane-ferry/releases) · [快速开始](#快速开始) · [产品功能](#产品功能) · [完整使用教程](docs/usage.md) · [版本记录](CHANGELOG.md)**
+**[官网](https://rgsix.github.io/pane-ferry/) · [下载各平台安装包](https://github.com/rgsix/pane-ferry/releases) · [快速开始](#快速开始) · [产品功能](#产品功能) · [完整使用教程](docs/usage.md) · [版本记录](CHANGELOG.md)**
 
 许可证：[PolyForm Noncommercial 1.0.0](LICENSE)。商业用途须符合许可证的明确授权范围或另行取得授权，详见下方[许可证与商业授权](#许可证与商业授权)。
 
@@ -71,7 +71,7 @@ Ubuntu Agent 以当前用户身份读取应用名称、图标和可接管的窗�
 - `crates/network`：两端共用的 QUIC、配对、设备路由和二进制流组件。
 - `crates/`：协议、传输和 Linux 后端等 Rust 组件。
 - `deploy/`：人工审核并安装的 Linux 用户服务、白名单示例。
-- `website/` 存放[项目官网](https://chenrgsix.github.io/pane-ferry/)的静态文件，详见[维护与发布说明](docs/website.md)。
+- `website/` 存放[项目官网](https://rgsix.github.io/pane-ferry/)的静态文件，详见[维护与发布说明](docs/website.md)。
 - `docs/design-v1.md`：产品设计与阶段规划。
 - `docs/wire-contract.md`：当前 RWP/1 本机业务契约。
 - `docs/architecture.md`：实现与设计差异。
@@ -108,7 +108,7 @@ Windows 安装包支持应用窗口、源端弹窗与菜单合成、按显示器
 
 该许可证允许在其规定的用途范围内使用、修改和分发。除一般非商业用途外，`Personal Uses` 和 `Noncommercial Organizations` 条款还明确列出允许的个人用途及特定机构用途；这些条款仍完整适用，不能将本说明理解为无例外的全面禁商用。
 
-不在许可证明确许可范围内的商业用途，须事先取得相关著作权人的单独书面授权。可通过[项目仓库](https://github.com/chenrgSix/pane-ferry)联系维护者申请；申请本身不构成授权。分发副本时须遵守原文的 `Notices` 条款，提供许可证副本或其官方链接，并保留适用的 `Required Notice:` 通知。
+不在许可证明确许可范围内的商业用途，须事先取得相关著作权人的单独书面授权。可通过[项目仓库](https://github.com/rgsix/pane-ferry)联系维护者申请；申请本身不构成授权。分发副本时须遵守原文的 `Notices` 条款，提供许可证副本或其官方链接，并保留适用的 `Required Notice:` 通知。
 
 这是限制商业用途的**源码可用许可证**，不符合 [OSI 开源定义](https://opensource.org/osd)中不得限制商业领域使用的要求。第三方依赖及单独标注的文件继续遵循各自的许可证，本项目许可证不替代其条款。以上中文内容仅作说明，具体权利和义务以 [LICENSE](LICENSE) 原文为准。
 

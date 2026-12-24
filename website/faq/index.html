@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="../assets/site.css">
   <script src="../assets/site.js" defer></script>
   <meta name="description" content="窗渡 PaneFerry 能跨公网使用吗？找不到应用、键鼠没有反应时怎么办？按现象排查设备配对、窗口接管和剪贴板问题，查看整桌面与系统声音的支持范围。">
-  <link rel="canonical" href="https://chenrgsix.github.io/pane-ferry/faq/">
+  <link rel="canonical" href="https://rgsix.github.io/pane-ferry/faq/">
   <link rel="sitemap" type="application/xml" href="../sitemap.xml">
   <link rel="alternate" type="text/plain" title="窗渡 PaneFerry 项目概要" href="../llms.txt">
   <meta property="og:locale" content="zh_CN">
@@ -18,8 +18,8 @@
   <meta property="og:site_name" content="窗渡 PaneFerry">
   <meta property="og:title" content="常见问题 · 窗口共享、配对和剪贴板 | 窗渡 PaneFerry">
   <meta property="og:description" content="窗渡 PaneFerry 能跨公网使用吗？找不到应用、键鼠没有反应时怎么办？按现象排查设备配对、窗口接管和剪贴板问题，查看整桌面与系统声音的支持范围。">
-  <meta property="og:url" content="https://chenrgsix.github.io/pane-ferry/faq/">
-  <meta property="og:image" content="https://chenrgsix.github.io/pane-ferry/assets/preview.jpg">
+  <meta property="og:url" content="https://rgsix.github.io/pane-ferry/faq/">
+  <meta property="og:image" content="https://rgsix.github.io/pane-ferry/assets/preview.jpg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="窗渡 PaneFerry，蓝色湖面上的渡船穿过应用窗口">
@@ -30,35 +30,35 @@
     "@graph": [
       {
         "@type": "WebPage",
-        "url": "https://chenrgsix.github.io/pane-ferry/faq/",
+        "url": "https://rgsix.github.io/pane-ferry/faq/",
         "name": "常见问题 · 窗口共享、配对和剪贴板 | 窗渡 PaneFerry",
         "description": "窗渡 PaneFerry 能跨公网使用吗？找不到应用、键鼠没有反应时怎么办？按现象排查设备配对、窗口接管和剪贴板问题，查看整桌面与系统声音的支持范围。",
         "inLanguage": "zh-CN",
         "isPartOf": {
-          "@id": "https://chenrgsix.github.io/pane-ferry/#website"
+          "@id": "https://rgsix.github.io/pane-ferry/#website"
         },
         "about": {
-          "@id": "https://chenrgsix.github.io/pane-ferry/#app"
+          "@id": "https://rgsix.github.io/pane-ferry/#app"
         },
         "breadcrumb": {
-          "@id": "https://chenrgsix.github.io/pane-ferry/faq/#breadcrumb"
+          "@id": "https://rgsix.github.io/pane-ferry/faq/#breadcrumb"
         }
       },
       {
         "@type": "BreadcrumbList",
-        "@id": "https://chenrgsix.github.io/pane-ferry/faq/#breadcrumb",
+        "@id": "https://rgsix.github.io/pane-ferry/faq/#breadcrumb",
         "itemListElement": [
           {
             "@type": "ListItem",
             "position": 1,
             "name": "首页",
-            "item": "https://chenrgsix.github.io/pane-ferry/"
+            "item": "https://rgsix.github.io/pane-ferry/"
           },
           {
             "@type": "ListItem",
             "position": 2,
             "name": "常见问题",
-            "item": "https://chenrgsix.github.io/pane-ferry/faq/"
+            "item": "https://rgsix.github.io/pane-ferry/faq/"
           }
         ]
       }
@@ -77,7 +77,7 @@
         <a href="../faq/" aria-current="page">常见问题</a>
         <a href="../download/">下载</a>
       </nav>
-      <a class="github" href="https://github.com/chenrgSix/pane-ferry"><svg class="icon" aria-hidden="true"><use href="../assets/icons.svg#github"></use></svg> GitHub <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
+      <a class="github" href="https://github.com/rgsix/pane-ferry"><svg class="icon" aria-hidden="true"><use href="../assets/icons.svg#github"></use></svg> GitHub <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
       <button type="button" class="toggle" aria-label="菜单" aria-expanded="false" aria-controls="navigation" hidden><svg class="icon" aria-hidden="true"><use href="../assets/icons.svg#menu"></use></svg></button>
     </div>
   </header>
@@ -135,15 +135,15 @@
           <h2>文件、画面与声音</h2>
           <details>
             <summary>文件保存在哪里？剪贴板会自动同步吗？</summary>
-            <p>文件保存在运行应用的电脑上。跨设备剪贴板只在主动复制或粘贴时传输。Mac 与 Ubuntu 的 X11 / XWayland 窗口支持双向复制文本、截图、文件和文件夹，Windows 窗口使用远端剪贴板。<a href="https://github.com/chenrgSix/pane-ferry/blob/v0.1.5/docs/clipboard.md">查看格式与大小限制</a></p>
+            <p>文件保存在运行应用的电脑上。跨设备剪贴板只在主动复制或粘贴时传输。Mac 与 Ubuntu 的 X11 / XWayland 窗口支持双向复制文本、截图、文件和文件夹，Windows 窗口使用远端剪贴板。<a href="https://github.com/rgsix/pane-ferry/blob/v0.1.5/docs/clipboard.md">查看格式与大小限制</a></p>
           </details>
           <details>
             <summary>可以连接整个桌面吗？</summary>
-            <p>可以。v0.1.5 的整桌面功能仍处于实验阶段。可在「整桌面」选择显示器，连接 Ubuntu GNOME / Wayland 或 Windows 已登录的桌面。调整接收窗口只改变本机画面大小。<a href="https://github.com/chenrgSix/pane-ferry/blob/v0.1.5/docs/desktop-mode.md">整桌面使用说明</a></p>
+            <p>可以。v0.1.5 的整桌面功能仍处于实验阶段。可在「整桌面」选择显示器，连接 Ubuntu GNOME / Wayland 或 Windows 已登录的桌面。调整接收窗口只改变本机画面大小。<a href="https://github.com/rgsix/pane-ferry/blob/v0.1.5/docs/desktop-mode.md">整桌面使用说明</a></p>
           </details>
           <details>
             <summary>为什么连接后没有声音？</summary>
-            <p>系统声音默认关闭。接收 Windows 或 Ubuntu 的系统播放声音时，在「设备管理」开启「接收这台设备的系统声音」。声音开关独立于应用窗口，关掉画面后要停止收听，请关闭此开关。<a href="https://github.com/chenrgSix/pane-ferry/blob/v0.1.5/docs/system-audio.md">系统声音说明</a></p>
+            <p>系统声音默认关闭。接收 Windows 或 Ubuntu 的系统播放声音时，在「设备管理」开启「接收这台设备的系统声音」。声音开关独立于应用窗口，关掉画面后要停止收听，请关闭此开关。<a href="https://github.com/rgsix/pane-ferry/blob/v0.1.5/docs/system-audio.md">系统声音说明</a></p>
           </details>
         </section>
         <section id="license">
@@ -154,11 +154,11 @@
           </details>
           <details>
             <summary>窗渡可以用于商业项目吗？</summary>
-            <p>窗渡 PaneFerry 采用 <a href="https://github.com/chenrgSix/pane-ferry/blob/v0.1.5/LICENSE">PolyForm Noncommercial 1.0.0</a> 源码可用许可证。请核对原文中有关许可用途、个人用途和非商业机构的条款。超出许可范围的商业用途须事先取得单独书面授权。可通过<a href="https://github.com/chenrgSix/pane-ferry">项目仓库</a>联系维护者。</p>
+            <p>窗渡 PaneFerry 采用 <a href="https://github.com/rgsix/pane-ferry/blob/v0.1.5/LICENSE">PolyForm Noncommercial 1.0.0</a> 源码可用许可证。请核对原文中有关许可用途、个人用途和非商业机构的条款。超出许可范围的商业用途须事先取得单独书面授权。可通过<a href="https://github.com/rgsix/pane-ferry">项目仓库</a>联系维护者。</p>
           </details>
         </section>
         <div class="continuation">
-          <a class="next" href="https://github.com/chenrgSix/pane-ferry/issues">在 GitHub 反馈问题 <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
+          <a class="next" href="https://github.com/rgsix/pane-ferry/issues">在 GitHub 反馈问题 <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
           <a href="../download/">查看安装包和校验值 <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#arrow"></use></svg></a>
         </div>
       </div>
@@ -173,12 +173,12 @@
           <a href="../download/">下载</a>
           <a href="../guide/">快速开始</a>
           <a href="../faq/">常见问题</a>
-          <a href="https://github.com/chenrgSix/pane-ferry/releases">版本记录 <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
-          <a href="https://github.com/chenrgSix/pane-ferry/issues">反馈问题 <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
+          <a href="https://github.com/rgsix/pane-ferry/releases">版本记录 <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
+          <a href="https://github.com/rgsix/pane-ferry/issues">反馈问题 <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
         </nav>
       </div>
       <div class="fine">
-        <span>在 <a href="https://github.com/chenrgSix/pane-ferry/blob/v0.1.5/LICENSE">PolyForm Noncommercial 1.0.0</a> 许可范围内免费使用。</span>
+        <span>在 <a href="https://github.com/rgsix/pane-ferry/blob/v0.1.5/LICENSE">PolyForm Noncommercial 1.0.0</a> 许可范围内免费使用。</span>
         <div><a href="../llms.txt">项目概要</a><a href="../sitemap.xml">站点地图</a></div>
       </div>
     </div>

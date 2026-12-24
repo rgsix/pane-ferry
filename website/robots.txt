@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://chenrgsix.github.io/pane-ferry/sitemap.xml
+Sitemap: https://rgsix.github.io/pane-ferry/sitemap.xml

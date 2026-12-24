@@ -4,7 +4,7 @@
 
 ## 1. 下载与安装
 
-从 [v0.1.5 发布页](https://github.com/chenrgSix/pane-ferry/releases/tag/v0.1.5) 下载对应安装包和 `SHA256SUMS`：
+从 [v0.1.5 发布页](https://github.com/rgsix/pane-ferry/releases/tag/v0.1.5) 下载对应安装包和 `SHA256SUMS`：
 
 | 设备 | 安装包 | 支持范围 |
 | --- | --- | --- |
