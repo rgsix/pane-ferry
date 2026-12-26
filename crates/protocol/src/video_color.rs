@@ -84,8 +84,11 @@ pub fn atlas_into_mode(
     } else {
         area
     };
+    // Reuse the three active ranges without clearing them. V1 can leave a
+    // gap at the end of Y; V3 leaves the entire NV12 chroma plane unused.
     output.resize(area * 3 / 2, 128);
-    output.fill(128);
+    output[2 * count..v].fill(128);
+    output[v + count..].fill(128);
     for y in 0..h {
         for x in 0..w {
             let offset = (y.min(height - 1) * width + x.min(width - 1)) as usize * 4;
@@ -113,7 +116,24 @@ pub fn atlas_from_y444_into(
     height: u32,
     output: &mut Vec<u8>,
 ) -> Result<()> {
+    let (ew, _) = mode.dimensions(width, height)?;
+    atlas_from_y444_into_strided(mode, planes, stride, width, height, ew as usize, output)
+}
+
+/// Write the negotiated carrier directly at a consumer's NV12 row stride.
+/// Both Y and UV use the same stride. Padding never counts as atlas samples.
+pub fn atlas_from_y444_into_strided(
+    mode: ColorMode,
+    planes: [&[u8]; 3],
+    stride: usize,
+    width: u32,
+    height: u32,
+    output_stride: usize,
+    output: &mut Vec<u8>,
+) -> Result<()> {
     let (ew, eh) = mode.dimensions(width, height)?;
+    let (ew, eh) = (ew as usize, eh as usize);
+    ensure!((ew..=8192).contains(&output_stride), "invalid atlas stride");
     ensure!(mode.is_full(), "atlas requires full chroma");
     ensure!(
         stride >= width as usize && stride <= 8192,
@@ -124,28 +144,49 @@ pub fn atlas_from_y444_into(
         planes.iter().all(|p| p.len() >= required),
         "incomplete chroma plane"
     );
-    let (w, h) = (width + width % 2, height + height % 2);
-    let count = (w * h) as usize;
-    let area = (ew * eh) as usize;
-    let v = if mode.uses_luma_planes(width, height) {
-        count * 2
-    } else {
-        area
-    };
-    output.resize(area * 3 / 2, 128);
-    output.fill(128);
+    let luma_v = mode.uses_luma_planes(width, height);
+    let (width, height) = (width as usize, height as usize);
+    let total = output_stride * eh * 3 / 2;
+    output.clear();
+    output.reserve(total);
+    let padding = output_stride - ew;
+    let mut column = 0;
     for (index, plane) in planes.into_iter().enumerate() {
-        let start = [0, count, v][index];
-        for row in 0..h {
-            let source = row.min(height - 1) as usize * stride;
-            let target = start + row as usize * w as usize;
-            output[target..target + width as usize]
-                .copy_from_slice(&plane[source..source + width as usize]);
-            if width != w {
-                output[target + width as usize] = plane[source + width as usize - 1];
+        if index == 2 && !luma_v {
+            // V starts on the first UV row even if Y+U ended mid-row.
+            output.resize(output_stride * eh, 128);
+            column = 0;
+        }
+        for row in 0..height.next_multiple_of(2) {
+            let source = row.min(height - 1) * stride;
+            let pixels = &plane[source..source + width];
+            if padding == 0 {
+                output.extend_from_slice(pixels);
+            } else {
+                // A clamped v1 carrier can split a source row across two
+                // carrier rows. The even padded source width never exceeds ew.
+                let first = width.min(ew - column);
+                output.extend_from_slice(&pixels[..first]);
+                column += first;
+                if column == ew {
+                    output.resize(output.len() + padding, 128);
+                    output.extend_from_slice(&pixels[first..]);
+                    column = width - first;
+                }
+            }
+            if width % 2 != 0 {
+                output.push(pixels[width - 1]);
+                if padding != 0 {
+                    column += 1;
+                    if column == ew {
+                        output.resize(output.len() + padding, 128);
+                        column = 0;
+                    }
+                }
             }
         }
     }
+    output.resize(total, 128);
     Ok(())
 }
 
@@ -155,7 +196,16 @@ mod tests {
     #[test]
     fn padded_planar_input_matches_rgb_atlas_and_replicates_only_visible_edges() {
         for mode in [ColorMode::Full, ColorMode::FullAligned, ColorMode::FullLuma] {
-            for (width, height) in [(3, 5), (64, 48), (35, 2049), (641, 483)] {
+            for (width, height) in [
+                (1, 1),
+                (3, 5),
+                (5, 3),
+                (64, 48),
+                (35, 2049),
+                (641, 483),
+                (2051, 7),
+                (4095, 2),
+            ] {
                 let stride = width as usize + 9;
                 let mut planes = vec![vec![17u8; stride * height as usize]; 3];
                 let mut rgb = Vec::new();
@@ -173,8 +223,21 @@ mod tests {
                         }
                     }
                 }
-                let (mut expected, mut actual) = (Vec::new(), Vec::new());
+                let (ew, eh) = mode.dimensions(width, height).unwrap();
+                let (ew, eh) = (ew as usize, eh as usize);
+                let mut expected = vec![0xee; ew * eh * 3 / 2];
+                let mut actual = Vec::new();
                 atlas_into_mode(mode, &rgb, width, height, &mut expected).unwrap();
+                let count = (width.next_multiple_of(2) * height.next_multiple_of(2)) as usize;
+                let v = if mode.uses_luma_planes(width, height) {
+                    2 * count
+                } else {
+                    ew * eh
+                };
+                assert!(expected[2 * count..v]
+                    .iter()
+                    .chain(&expected[v + count..])
+                    .all(|&x| x == 128));
                 atlas_from_y444_into(
                     mode,
                     [&planes[0], &planes[1], &planes[2]],
@@ -185,6 +248,40 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(actual, expected, "{width}x{height} {mode:?}");
+                let source = [&planes[0][..], &planes[1][..], &planes[2][..]];
+                for dst in [ew.next_multiple_of(4), ew + 5] {
+                    actual.resize(dst * eh * 3 / 2, 0xee);
+                    actual.fill(0xee);
+                    let allocation = actual.as_ptr();
+                    atlas_from_y444_into_strided(
+                        mode,
+                        source,
+                        stride,
+                        width,
+                        height,
+                        dst,
+                        &mut actual,
+                    )
+                    .unwrap();
+                    assert_eq!(actual.as_ptr(), allocation);
+                    assert_eq!(actual.len(), dst * eh * 3 / 2);
+                    for (row, packed) in actual.chunks_exact(dst).zip(expected.chunks_exact(ew)) {
+                        assert_eq!(&row[..ew], packed, "{width}x{height} {mode:?} stride={dst}");
+                        assert!(row[ew..].iter().all(|&x| x == 128));
+                    }
+                }
+                for invalid in [ew - 1, usize::MAX] {
+                    assert!(atlas_from_y444_into_strided(
+                        mode,
+                        source,
+                        stride,
+                        width,
+                        height,
+                        invalid,
+                        &mut actual
+                    )
+                    .is_err());
+                }
                 assert!(atlas_from_y444_into(
                     mode,
                     [&planes[0], &planes[1], &planes[2]],

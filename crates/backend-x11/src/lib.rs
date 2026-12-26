@@ -438,21 +438,24 @@ impl Backend {
             .take(512)
             .collect();
         ids.extend(self.windows.keys().copied());
-        for id in self
+        // Queue the whole bounded scan before waiting for the first reply.
+        // Windows destroyed between QueryTree and the reply are still skipped.
+        let attributes: Vec<_> = self
             .conn
             .query_tree(self.root)?
             .reply()?
             .children
             .into_iter()
             .take(512)
-        {
-            if self
-                .conn
-                .get_window_attributes(id)
-                .ok()
-                .and_then(|r| r.reply().ok())
-                .is_some_and(|a| a.override_redirect)
-            {
+            .filter_map(|id| {
+                self.conn
+                    .get_window_attributes(id)
+                    .ok()
+                    .map(|cookie| (id, cookie))
+            })
+            .collect();
+        for (id, cookie) in attributes {
+            if cookie.reply().is_ok_and(|a| a.override_redirect) {
                 ids.push(id);
             }
         }

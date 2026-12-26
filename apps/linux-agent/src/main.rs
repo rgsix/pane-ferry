@@ -9,6 +9,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, OpenOptions},
     io::{BufReader, Read, Write},
+    os::fd::AsRawFd,
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
@@ -362,6 +363,12 @@ struct LaunchRequest {
     scale_factor: u8,
     mode: LaunchMode,
 }
+#[derive(Default)]
+struct WindowInventory {
+    x11: HashMap<String, discovery::RunningWindow>,
+    wayland: HashMap<String, wayland::Target>,
+}
+
 #[derive(Clone)]
 struct State {
     operations: Arc<Mutex<()>>,
@@ -370,12 +377,11 @@ struct State {
     sessions: HashMap<String, Arc<Mutex<Session>>>,
     requests: HashMap<String, LaunchRequest>,
     desktop_requests: HashMap<String, (String, String)>,
-    apps: Vec<App>,
-    desktop_apps: Vec<discovery::DesktopApp>,
+    apps: Arc<Vec<App>>,
+    desktop_apps: Arc<Vec<discovery::DesktopApp>>,
     desktop_catalog_initialized: bool,
     desktop: Option<discovery::Desktop>,
-    running: HashMap<String, discovery::RunningWindow>,
-    wayland_running: HashMap<String, wayland::Target>,
+    inventory: Arc<WindowInventory>,
     runtime: PathBuf,
     desktop_input: desktop_input::Manager,
 }
@@ -413,6 +419,10 @@ fn catalog_operation<T>(
     if !work.sharing {
         bail!("sharing disabled")
     }
+    // Discovery publishes immutable snapshots. Retain their identities, not
+    // copies of all icon data, while the launch runs without the state lock.
+    let original_apps = work.desktop_apps.clone();
+    let original_windows = work.inventory.clone();
     let result = operation(&mut work);
     let mut current = state.lock().unwrap();
     if STOP.load(Ordering::SeqCst) {
@@ -421,10 +431,19 @@ fn catalog_operation<T>(
     let retired = std::mem::replace(&mut current.sessions, work.sessions);
     current.requests = work.requests;
     current.desktop_requests = work.desktop_requests;
-    current.running = work.running;
-    current.wayland_running = work.wayland_running;
-    current.desktop_apps = work.desktop_apps;
-    current.desktop_catalog_initialized = work.desktop_catalog_initialized;
+    // Only launches mutate sessions and request bindings under the gate.
+    // List/Windows can publish fresher catalogs while a launch is waiting.
+    if Arc::ptr_eq(&current.desktop_apps, &original_apps) {
+        if !Arc::ptr_eq(&work.desktop_apps, &original_apps) {
+            current.desktop_apps = work.desktop_apps;
+            current.desktop_catalog_initialized = work.desktop_catalog_initialized;
+        }
+        if Arc::ptr_eq(&current.inventory, &original_windows)
+            && !Arc::ptr_eq(&work.inventory, &original_windows)
+        {
+            current.inventory = work.inventory;
+        }
+    }
     let sharing = current.sharing;
     drop(current);
     // Last-owner Session drops may wait for child processes. Keep those waits
@@ -527,6 +546,33 @@ fn bridge() -> Result<()> {
     drop(t);
     Ok(())
 }
+fn wait_for_connection(listener: &UnixListener, stop: &UnixStream) -> std::io::Result<bool> {
+    let mut fds = [listener.as_raw_fd(), stop.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    loop {
+        // Both descriptors remain borrowed for the entire blocking call.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if fds[1].revents != 0 {
+            return Ok(false);
+        }
+        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(std::io::Error::other("agent listener unavailable"));
+        }
+        if fds[0].revents & libc::POLLIN != 0 {
+            return Ok(true);
+        }
+    }
+}
+
 fn serve() -> Result<()> {
     configured_video_fps_limit()?;
     let desktop = discovery::environment();
@@ -545,15 +591,9 @@ fn serve() -> Result<()> {
     let apps = catalog()?;
     let listener = UnixListener::bind(&sock)?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
-    let mut signals = signal_hook::iterator::Signals::new([
-        signal_hook::consts::SIGINT,
-        signal_hook::consts::SIGTERM,
-    ])?;
-    thread::spawn(move || {
-        if signals.forever().next().is_some() {
-            STOP.store(true, Ordering::SeqCst);
-        }
-    });
+    let (stop, wake) = UnixStream::pair()?;
+    signal_hook::low_level::pipe::register(signal_hook::consts::SIGINT, wake.try_clone()?)?;
+    signal_hook::low_level::pipe::register(signal_hook::consts::SIGTERM, wake)?;
     listener.set_nonblocking(true)?;
     let state = Arc::new(Mutex::new(State {
         operations: Arc::new(Mutex::new(())),
@@ -562,17 +602,16 @@ fn serve() -> Result<()> {
         sessions: HashMap::new(),
         requests: HashMap::new(),
         desktop_requests: HashMap::new(),
-        apps,
-        desktop_apps: vec![],
+        apps: Arc::new(apps),
+        desktop_apps: Arc::default(),
         desktop_catalog_initialized: false,
         desktop,
-        running: HashMap::new(),
-        wayland_running: HashMap::new(),
+        inventory: Arc::default(),
         desktop_input: desktop_input::Manager::new(dir.clone()),
         runtime: dir,
     }));
     eprintln!("paneferry-agent listening on private user socket");
-    while !STOP.load(Ordering::SeqCst) {
+    while wait_for_connection(&listener, &stop)? {
         match listener.accept() {
             Ok((s, _)) => {
                 // Leave discovery/control slots available when all 16 video
@@ -595,12 +634,18 @@ fn serve() -> Result<()> {
                     }
                 });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(100))
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue
             }
             Err(e) => return Err(e.into()),
         }
     }
+    STOP.store(true, Ordering::SeqCst);
     {
         let mut st = state.lock().unwrap();
         for session in st.sessions.values() {
@@ -712,7 +757,11 @@ fn start_desktop(st: &mut State, monitor_id: &str, req: &str) -> Result<Arc<Mute
     st.sessions.insert(id, session.clone());
     Ok(session)
 }
-fn running_application(st: &mut State, app_id: &str) -> Result<(Option<String>, Option<String>)> {
+fn running_application(
+    st: &mut State,
+    app_id: &str,
+    discovery: &mut wayland::ApplicationDiscovery,
+) -> Result<(Option<String>, Option<String>)> {
     let sources = discovery::desktops(&st.desktop, &st.apps);
     let excluded = st
         .sessions
@@ -722,21 +771,24 @@ fn running_application(st: &mut State, app_id: &str) -> Result<(Option<String>, 
             (s.existing.is_none() && s.desktop_monitor.is_none()).then_some(s.display)
         })
         .collect::<Vec<_>>();
-    st.running = discovery::running(&sources, &st.desktop_apps, &excluded)?.0;
-    let native_inventory = wayland::inventory(&st.desktop_apps);
+    let x11 = discovery::running(&sources, &st.desktop_apps, &excluded)?.0;
+    let native_inventory = discovery.inventory(&st.desktop_apps);
     let native_error = native_inventory.as_ref().err().map(ToString::to_string);
-    st.wayland_running = native_inventory
+    let wayland = native_inventory
         .unwrap_or_default()
         .into_iter()
         .map(|target| (target.id(), target))
         .collect();
+    st.inventory = Arc::new(WindowInventory { x11, wayland });
     let candidate = launch_policy::unique(
-        st.running
+        st.inventory
+            .x11
             .values()
             .filter(|target| target.app_id.as_deref() == Some(app_id))
             .map(|target| target.id.clone())
             .chain(
-                st.wayland_running
+                st.inventory
+                    .wayland
                     .values()
                     .filter(|t| t.catalog_id.as_deref() == Some(app_id))
                     .map(|t| t.id()),
@@ -819,7 +871,8 @@ fn launch(
             // Do not retire a detached raw-X11 session until the requested
             // compositor presentation has passed its read-only capability check.
             let source = st
-                .running
+                .inventory
+                .x11
                 .get(app_id)
                 .context("application_scene_unavailable")?;
             let desktop = discovery::desktops(&st.desktop, &[])
@@ -838,7 +891,7 @@ fn launch(
         drop(retired_backend);
     }
     if app_id.starts_with("desktop-") && !st.desktop_apps.iter().any(|a| a.id == app_id) {
-        st.desktop_apps = discovery::applications()?;
+        st.desktop_apps = Arc::new(discovery::applications()?);
         st.desktop_catalog_initialized = true;
     }
     let discovered = st
@@ -850,19 +903,20 @@ fn launch(
     let target_id = if mode == LaunchMode::Isolated {
         None
     } else if let Some(app) = &discovered {
-        let (mut candidate, native_error) = running_application(st, app_id)?;
+        let mut discovery = wayland::ApplicationDiscovery::default();
+        let (mut candidate, native_error) = running_application(st, app_id, &mut discovery)?;
         if mode == LaunchMode::Desktop && candidate.is_none() {
             if st.sessions.len() >= 16 {
                 bail!("active session limit reached")
             }
             if !st.requests.contains_key(req) {
-                wayland::activate_application(&app.desktop_id)?;
+                discovery.activate_application(&app.desktop_id)?;
                 st.remember_launch(req, app_id, scale_factor, scene, mode, None);
             }
             let deadline = Instant::now() + Duration::from_secs(6);
             while candidate.is_none() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(150));
-                candidate = running_application(st, app_id)?.0;
+                candidate = running_application(st, app_id, &mut discovery)?.0;
             }
             if candidate.is_none() {
                 bail!("application window pending")
@@ -882,12 +936,12 @@ fn launch(
     };
     let native_target = target_id
         .as_ref()
-        .and_then(|id| st.wayland_running.get(id))
+        .and_then(|id| st.inventory.wayland.get(id))
         .cloned();
     let scene_source = if scene.is_some() && native_target.is_none() {
         target_id
             .as_ref()
-            .and_then(|id| st.running.get(id))
+            .and_then(|id| st.inventory.x11.get(id))
             .cloned()
     } else {
         None
@@ -982,7 +1036,7 @@ fn launch(
     if scene.is_some() {
         bail!("application_scene_unavailable")
     }
-    let target = target_id.as_ref().and_then(|id| st.running.get(id));
+    let target = target_id.as_ref().and_then(|id| st.inventory.x11.get(id));
     let root_window = target.map(|target| target.window_id);
     let app = if let Some(target) = target {
         if process_identity(target.identity.pid).ok().as_ref() != Some(&target.identity) {
@@ -1429,6 +1483,9 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
         }
     }
     let _shutdown = Shutdown(out.try_clone()?);
+    // Darwin inherits O_NONBLOCK from the listener. The dedicated reader
+    // must wait for the next request rather than treating EAGAIN as EOF.
+    out.set_nonblocking(false)?;
     out.set_write_timeout(Some(Duration::from_secs(3)))?;
     let input = out.try_clone()?;
     let (tx, rx) = mpsc::sync_channel(16);
@@ -1753,9 +1810,9 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                     }
                     Request::VideoFeedback { frame_id } => out.video_feedback(frame_id),
                     Request::Sessions {} => {
-                        let st = state.lock().unwrap().clone();
+                        let active = state.lock().unwrap().sessions.clone();
                         let mut sessions = Vec::new();
-                        for session in st.sessions.values() {
+                        for session in active.values() {
                             let mut s = session.lock().unwrap();
                             if let Some(summary) = s.listed()? {
                                 sessions.push(summary);
@@ -1779,15 +1836,16 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                             .as_ref()
                             .err()
                             .map(|_| "application_discovery_unavailable");
-                        let st = {
+                        let desktop_apps = Arc::new(result.unwrap_or_default());
+                        let configured = {
                             let mut current = state.lock().unwrap();
-                            current.desktop_apps = result.unwrap_or_default();
+                            current.desktop_apps = desktop_apps.clone();
                             current.desktop_catalog_initialized = true;
-                            current.clone()
+                            current.apps.clone()
                         };
                         let mut apps: Vec<_> =
-                            st.desktop_apps.iter().map(|app| app.public()).collect();
-                        apps.extend(st.apps.iter().map(|a| {
+                            desktop_apps.iter().map(|app| app.public()).collect();
+                        apps.extend(configured.iter().map(|a| {
                             let launch_modes = if a.existing.is_none() { vec![LaunchMode::Isolated] } else { vec![] };
                             json!({"id":a.id,"name":a.name,"description":a.description,
                             "source":"custom","unavailable_reason":existing_unavailable_reason(a),"launch_modes":launch_modes})
@@ -1816,27 +1874,32 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                         )?;
                     }
                     Request::Windows {} => {
-                        if !state.lock().unwrap().sharing {
-                            bail!("sharing disabled")
-                        }
-                        let mut st = state.lock().unwrap().clone();
-                        if !st.desktop_catalog_initialized {
-                            // A restored controller catalog may skip app.list.
-                            // Resolve application identities before publishing
-                            // the first window inventory, once per Agent run.
-                            st.desktop_apps = discovery::applications().unwrap_or_default();
-                            st.desktop_catalog_initialized = true;
+                        let (desktop, configured, sessions, catalog) = {
+                            let st = state.lock().unwrap();
+                            if !st.sharing {
+                                bail!("sharing disabled")
+                            }
+                            (
+                                st.desktop.clone(),
+                                st.apps.clone(),
+                                st.sessions.clone(),
+                                st.desktop_catalog_initialized
+                                    .then(|| st.desktop_apps.clone()),
+                            )
+                        };
+                        let desktop_apps = catalog.unwrap_or_else(|| {
+                            // A restored controller may skip app.list. Prefer any
+                            // catalog published while this slow discovery ran.
+                            let apps = Arc::new(discovery::applications().unwrap_or_default());
                             let mut current = state.lock().unwrap();
                             if !current.desktop_catalog_initialized {
-                                current.desktop_apps = st.desktop_apps.clone();
+                                current.desktop_apps = apps;
                                 current.desktop_catalog_initialized = true;
-                            } else {
-                                st.desktop_apps = current.desktop_apps.clone();
                             }
-                        }
-                        let sources = discovery::desktops(&st.desktop, &st.apps);
-                        let excluded: Vec<_> = st
-                            .sessions
+                            current.desktop_apps.clone()
+                        });
+                        let sources = discovery::desktops(&desktop, &configured);
+                        let excluded: Vec<_> = sessions
                             .values()
                             .filter_map(|session| {
                                 let session = session.lock().unwrap();
@@ -1845,21 +1908,15 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                             })
                             .collect();
                         let (running, connected) =
-                            discovery::running(&sources, &st.desktop_apps, &excluded)?;
-                        let native = wayland::compositor_inventory(&st.desktop_apps);
+                            discovery::running(&sources, &desktop_apps, &excluded)?;
+                        let native = wayland::compositor_inventory(&desktop_apps);
                         let native_connected = native.is_ok();
                         let all_compositor = native.unwrap_or_default();
-                        let graphical = discovery::desktops(&st.desktop, &[]).into_iter().next();
+                        let graphical = discovery::desktops(&desktop, &[]).into_iter().next();
                         let x11_scenes: HashMap<_, _> = all_compositor
                             .iter()
                             .filter(|t| !t.info.native)
                             .filter_map(|t| t.info.xwindow.map(|xid| (xid, t)))
-                            .collect();
-                        st.wayland_running = all_compositor
-                            .iter()
-                            .filter(|t| t.info.native)
-                            .cloned()
-                            .map(|t| (t.id(), t))
                             .collect();
                         let mut windows: Vec<_> = running
                             .values()
@@ -1868,7 +1925,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                                     t.identity == target.identity
                                         && graphical.as_ref() == Some(&target.desktop)
                                 });
-                                let existing_session = st.sessions.values().find_map(|session| {
+                                let existing_session = sessions.values().find_map(|session| {
                                     let session = session.lock().unwrap();
                                     (session.desktop_monitor.is_none()
                                         && (if session.wayland {
@@ -1902,8 +1959,13 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                                 value
                             })
                             .collect();
-                        windows.extend(st.wayland_running.values().map(|target| {
-                            let session = st.sessions.values().find_map(|session| {
+                        let wayland: HashMap<_, _> = all_compositor
+                            .into_iter()
+                            .filter(|t| t.info.native)
+                            .map(|t| (t.id(), t))
+                            .collect();
+                        windows.extend(wayland.values().map(|target| {
+                            let session = sessions.values().find_map(|session| {
                                 let s = session.lock().unwrap();
                                 // The backend's acquired compositor scope also
                                 // includes dialogs owned by a different process.
@@ -1925,11 +1987,10 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                                 .then(a["title"].as_str().cmp(&b["title"].as_str()))
                         });
                         windows.truncate(128);
-                        {
-                            let mut current = state.lock().unwrap();
-                            current.running = running;
-                            current.wayland_running = st.wayland_running;
-                        }
+                        state.lock().unwrap().inventory = Arc::new(WindowInventory {
+                            x11: running,
+                            wayland,
+                        });
                         send(
                             &mut out,
                             json!({"type":"window.list","windows":windows,
@@ -2466,6 +2527,96 @@ mod tests {
             copy_request_id: None,
         }));
     }
+    fn test_catalog() -> State {
+        State {
+            operations: Arc::new(Mutex::new(())),
+            device_id: "test-device".into(),
+            sharing: true,
+            sessions: HashMap::new(),
+            requests: HashMap::new(),
+            desktop_requests: HashMap::new(),
+            apps: Arc::default(),
+            desktop_apps: Arc::default(),
+            desktop_catalog_initialized: false,
+            desktop: None,
+            inventory: Arc::default(),
+            runtime: PathBuf::from("/unused"),
+            desktop_input: desktop_input::Manager::new(PathBuf::from("/unused")),
+        }
+    }
+
+    #[test]
+    fn launch_keeps_concurrent_list_and_windows_snapshots() {
+        for refresh_apps in [false, true] {
+            let state = Arc::new(Mutex::new(test_catalog()));
+            let new_apps = Arc::new(Vec::new());
+            let new_windows = Arc::new(WindowInventory::default());
+            catalog_operation(&state, |work| {
+                // The launch itself rescanned both catalogs. Publish competing
+                // results while it is outside the lock, before its commit.
+                assert!(Arc::ptr_eq(
+                    &work.desktop_apps,
+                    &state.lock().unwrap().desktop_apps
+                ));
+                work.desktop_apps = Arc::new(Vec::new());
+                work.desktop_catalog_initialized = true;
+                work.inventory = Arc::new(WindowInventory::default());
+                work.remember_launch("attempt", "test-app", 1, None, LaunchMode::Desktop, None);
+                let mut current = state.try_lock().unwrap();
+                if refresh_apps {
+                    current.desktop_apps = new_apps.clone();
+                    current.desktop_catalog_initialized = true;
+                }
+                current.inventory = new_windows.clone();
+                Ok(())
+            })
+            .unwrap();
+            let current = state.lock().unwrap();
+            assert!(current.requests.contains_key("attempt"));
+            assert!(current.desktop_catalog_initialized);
+            if refresh_apps {
+                assert!(Arc::ptr_eq(&current.desktop_apps, &new_apps));
+            }
+            assert!(Arc::ptr_eq(&current.inventory, &new_windows));
+        }
+    }
+
+    #[test]
+    fn nonblocking_accepted_socket_waits_for_followup_requests() -> Result<()> {
+        let (server, controller) = UnixStream::pair()?;
+        server.set_nonblocking(true)?;
+        controller.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut controller = BufReader::new(controller);
+        let state = Arc::new(Mutex::new(test_catalog()));
+        let worker = thread::spawn(move || client(server, state));
+        // Send the next request only after the preceding response. An
+        // inherited nonblocking flag would end the reader between messages.
+        for kind in ["hello", "session.list"] {
+            let request = json!({"version": 1, "type": kind});
+            writeln!(controller.get_mut(), "{request}")?;
+            let line = read_line_limit(&mut controller, 65536)?.context("missing agent reply")?;
+            let reply: Value = serde_json::from_slice(&line)?;
+            assert_eq!(reply["type"], kind);
+        }
+        drop(controller);
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn listener_wakes_for_clients_and_prioritizes_stop() -> Result<()> {
+        let path = PathBuf::from(format!("/tmp/pf-agent-{}.sock", random_id()?));
+        let listener = UnixListener::bind(&path)?;
+        let _client = UnixStream::connect(&path)?;
+        fs::remove_file(path)?;
+        let (stop, mut wake) = UnixStream::pair()?;
+        assert!(wait_for_connection(&listener, &stop)?);
+        wake.write_all(&[1])?;
+        assert!(!wait_for_connection(&listener, &stop)?);
+        let _accepted = listener.accept()?;
+        assert!(!wait_for_connection(&listener, &stop)?);
+        Ok(())
+    }
+
     #[test]
     fn app_reuses_detached_session_and_remembers_original_request_parameters() {
         let child = Command::new("sleep")
@@ -2492,22 +2643,9 @@ mod tests {
             wayland: false,
             desktop_monitor: None,
         }));
-        let mut st = State {
-            operations: Arc::new(Mutex::new(())),
-            device_id: "test-device".into(),
-            sharing: true,
-            sessions: HashMap::from([("existing-session".into(), session.clone())]),
-            requests: HashMap::new(),
-            desktop_requests: HashMap::new(),
-            apps: vec![],
-            desktop_apps: vec![],
-            desktop_catalog_initialized: false,
-            desktop: None,
-            running: HashMap::new(),
-            wayland_running: HashMap::new(),
-            runtime: PathBuf::from("/unused"),
-            desktop_input: desktop_input::Manager::new(PathBuf::from("/unused")),
-        };
+        let mut st = test_catalog();
+        st.sessions
+            .insert("existing-session".into(), session.clone());
         assert!(Arc::ptr_eq(
             &launch(&mut st, "test-app", "request", 2, None, LaunchMode::Auto).unwrap(),
             &session

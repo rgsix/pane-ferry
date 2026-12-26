@@ -601,10 +601,16 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
         session
     );
     drop((second_read, second_write));
+    // Neither an idle, handshaken client nor a peer waiting for its first
+    // hello has a capture deadline to notice shutdown.
+    let idle = handshake(connect(&publisher).await).await;
+    let silent = connect(&publisher).await;
+    wait_for(|| slots.available_permits() <= 14).await;
     state.lock().unwrap().stop();
-    let _ = tokio::time::timeout(Duration::from_secs(5), slots.acquire_many_owned(16))
+    let _ = tokio::time::timeout(Duration::from_secs(2), slots.acquire_many_owned(16))
         .await
         .unwrap();
+    drop((idle, silent));
     worker.abort();
     source_task.abort();
     receiver_task.abort();

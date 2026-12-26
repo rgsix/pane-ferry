@@ -4,6 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const HISTORY: usize = 24;
+
 #[derive(Debug, PartialEq)]
 pub enum Ready {
     Send,
@@ -62,7 +64,7 @@ pub struct VideoFlow {
     enabled: bool,
     next: u64,
     pending: VecDeque<(u64, Instant)>,
-    baseline: Option<Duration>,
+    delays: VecDeque<Duration>,
     quality: u32,
     bad_samples: u8,
     stable_since: Option<Instant>,
@@ -73,7 +75,7 @@ impl VideoFlow {
     pub fn enable(&mut self, enabled: bool) {
         self.enabled = enabled;
         self.pending.clear();
-        self.baseline = None;
+        self.delays.clear();
         self.quality = 1000;
         self.bad_samples = 0;
         self.stable_since = None;
@@ -136,8 +138,11 @@ impl VideoFlow {
         while self.pending.front().is_some_and(|(sent, _)| *sent <= id) {
             self.pending.pop_front();
         }
-        let baseline = self.baseline.map_or(delay, |old| old.min(delay));
-        self.baseline = Some(baseline);
+        self.delays.push_back(delay);
+        if self.delays.len() > HISTORY {
+            self.delays.pop_front();
+        }
+        let baseline = *self.delays.iter().min().unwrap_or(&delay);
         let excess = delay.saturating_sub(baseline);
         let cooldown = self
             .last_adjusted
@@ -253,6 +258,33 @@ mod tests {
             Some(900)
         );
         assert_eq!(flow.acknowledge_at(id, sent + Duration::from_secs(2)), None);
+    }
+    #[test]
+    fn persistent_latency_shift_expires_the_old_floor_and_restores_quality() {
+        let now = Instant::now();
+        let mut flow = VideoFlow::default();
+        flow.enable(true);
+        let first = flow.sent(now).unwrap();
+        flow.acknowledge_at(first, now + Duration::from_millis(10));
+        for index in 1..HISTORY {
+            let sent = now + Duration::from_secs(index as u64);
+            let id = flow.sent(sent).unwrap();
+            flow.acknowledge_at(id, sent + Duration::from_millis(150));
+            flow.acknowledge_at(id, sent + Duration::from_millis(151));
+        }
+        assert_eq!(flow.quality, 250);
+        assert_eq!(flow.delays.front(), Some(&Duration::from_millis(10)));
+        let sent = now + Duration::from_secs(HISTORY as u64);
+        for step in 0..=8 {
+            let sent = sent + Duration::from_secs(5 * step);
+            let id = flow.sent(sent).unwrap();
+            flow.acknowledge_at(id, sent + Duration::from_millis(150));
+            assert_eq!(flow.delays.len(), HISTORY);
+            assert!(flow.delays.iter().all(|d| *d == Duration::from_millis(150)));
+        }
+        assert_eq!(flow.quality, 1000);
+        flow.enable(true);
+        assert!(flow.delays.is_empty());
     }
     #[test]
     fn legacy_clients_do_not_need_acknowledgements() {

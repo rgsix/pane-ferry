@@ -243,25 +243,47 @@ impl Drop for Rpc {
         let _ = self.child.wait();
     }
 }
-pub fn activate_application(desktop_id: &str) -> Result<()> {
-    match Rpc::new()?.call(json!({"op":"activate_app","desktop_id":desktop_id})) {
-        Ok(_) => Ok(()),
-        Err(error) if error.to_string() == "invalid request" => bail!("wayland_bridge_outdated"),
-        Err(error) if error.to_string() == "wayland_bridge_unavailable" => {
-            bail!("desktop launch unavailable")
+// Scope one helper to one launch attempt, including the initial lookup,
+// activation and all subsequent window probes. X11 discovery can still
+// succeed if the Wayland helper cannot be started.
+#[derive(Default)]
+pub(super) struct ApplicationDiscovery {
+    rpc: Option<Rpc>,
+}
+impl ApplicationDiscovery {
+    fn rpc(&mut self) -> Result<&mut Rpc> {
+        if self.rpc.is_none() {
+            self.rpc = Some(Rpc::new()?);
         }
-        Err(error) => Err(error),
+        Ok(self.rpc.as_mut().unwrap())
+    }
+    pub fn activate_application(&mut self, desktop_id: &str) -> Result<()> {
+        match self
+            .rpc()?
+            .call(json!({"op":"activate_app","desktop_id":desktop_id}))
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.to_string() == "invalid request" => {
+                bail!("wayland_bridge_outdated")
+            }
+            Err(error) if error.to_string() == "wayland_bridge_unavailable" => {
+                bail!("desktop launch unavailable")
+            }
+            Err(error) => Err(error),
+        }
+    }
+    pub fn inventory(&mut self, apps: &[crate::discovery::DesktopApp]) -> Result<Vec<Target>> {
+        Ok(list_windows(self.rpc()?, apps)?
+            .into_iter()
+            .filter(|target| target.info.native)
+            .collect())
     }
 }
-
-pub fn inventory(apps: &[crate::discovery::DesktopApp]) -> Result<Vec<Target>> {
-    Ok(compositor_inventory(apps)?
-        .into_iter()
-        .filter(|target| target.info.native)
-        .collect())
-}
 pub fn compositor_inventory(apps: &[crate::discovery::DesktopApp]) -> Result<Vec<Target>> {
-    let value = Rpc::new()?.call(json!({"op":"list"}))?;
+    list_windows(&mut Rpc::new()?, apps)
+}
+fn list_windows(rpc: &mut Rpc, apps: &[crate::discovery::DesktopApp]) -> Result<Vec<Target>> {
+    let value = rpc.call(json!({"op":"list"}))?;
     let windows: Vec<Info> = serde_json::from_value(value)?;
     if windows.len() > 128 {
         bail!("wayland_bridge_failed")
@@ -1566,6 +1588,34 @@ impl paneferry_backend_x11::DesktopGeometry for X11Geometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launch_and_repeated_inventory_share_the_same_helper() -> Result<()> {
+        let (client, server) = UnixStream::pair()?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        server.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let fixture = std::thread::spawn(move || -> Result<()> {
+            let mut wire = BufReader::new(server);
+            for op in ["list", "activate_app", "list", "list"] {
+                let line = read_line_limit(&mut wire, 4096)?.context("missing request")?;
+                let request: Value = serde_json::from_slice(&line)?;
+                assert_eq!(request["op"], op);
+                wire.get_mut().write_all(b"{\"result\":[]}\n")?;
+            }
+            Ok(())
+        });
+        let mut discovery = ApplicationDiscovery {
+            rpc: Some(Rpc {
+                child: Command::new("sleep").arg("3").spawn()?,
+                wire: BufReader::new(client),
+            }),
+        };
+        assert!(discovery.inventory(&[])?.is_empty());
+        discovery.activate_application("fixture.desktop")?;
+        for _ in 0..2 {
+            assert!(discovery.inventory(&[])?.is_empty());
+        }
+        fixture.join().unwrap()
+    }
     #[test]
     fn bridge_resource_errors_keep_the_public_retry_code() {
         for code in ["session_limit", "session_controlled", "window_unavailable"] {

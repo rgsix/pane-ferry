@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncWrite, BufReader},
-    sync::Semaphore,
+    sync::{watch, Semaphore},
 };
 
 struct Session {
@@ -26,7 +26,7 @@ struct Session {
 pub struct State {
     device_id: String,
     sharing: bool,
-    stopping: bool,
+    stopping: watch::Sender<bool>,
     approved: HashMap<String, Target>,
     sessions: HashMap<String, Session>,
     requests: HashMap<String, (String, String)>,
@@ -35,13 +35,13 @@ pub struct State {
 impl State {
     pub fn stop(&mut self) {
         self.sharing = false;
-        self.stopping = true;
+        self.stopping.send_replace(true);
     }
     pub fn new(device_id: String, sharing: bool) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             device_id,
             sharing,
-            stopping: false,
+            stopping: watch::channel(false).0,
             approved: HashMap::new(),
             sessions: HashMap::new(),
             requests: HashMap::new(),
@@ -703,11 +703,12 @@ pub async fn client(
 ) -> Result<()> {
     let (read, mut write) = socket.into_split();
     let mut read = BufReader::new(read);
-    let hello = tokio::time::timeout(
-        Duration::from_secs(10),
-        framing::line_limit(&mut read, 64 * 1024),
-    )
-    .await??;
+    let mut stopping = state.lock().unwrap().stopping.subscribe();
+    let hello = tokio::select! {
+        biased;
+        _ = stopping.wait_for(|stop| *stop) => return Ok(()),
+        result = tokio::time::timeout(Duration::from_secs(10), framing::line_limit(&mut read, 64 * 1024)) => result??,
+    };
     ensure!(
         hello == json!({"type":"hello","version":1}),
         "invalid hello"
@@ -753,6 +754,7 @@ pub async fn client(
     loop {
         tokio::select! {
             biased;
+            _ = stopping.changed() => return Ok(()),
             request=rx.recv(), if input_burst < 8 =>{
                 input_burst += 1;
                 let (value,received)=request.ok_or_else(||anyhow::anyhow!("connection closed"))??;
@@ -787,7 +789,7 @@ pub async fn client(
                     }
                 }
             },
-            _=tokio::time::sleep_until(next_frame), if capture.is_none()=>{
+            _=tokio::time::sleep_until(next_frame), if client.session.is_some() && capture.is_none()=>{
                 input_burst = 0;
                 let period = Duration::from_secs_f64(1.0/client.fps as f64);
                 next_frame += period;
@@ -795,8 +797,6 @@ pub async fn client(
                 // Preserve cadence across sub-millisecond timer rounding, but
                 // never run a burst of overdue captures after a long stall.
                 if next_frame <= now { next_frame = now + period; }
-                if client.state.lock().unwrap().stopping {return Ok(());}
-                if client.session.is_none() {continue;}
                 match client.begin_tick(&mut write).await {
                     Ok(task) => { capture = task; capture_epoch = client.video_epoch; },
                     Err(error) => {

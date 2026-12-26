@@ -160,6 +160,7 @@ impl Codec for RuntimeCodec {
         let packet = match state.encoder.encode_frame(&job.image) {
             Ok(packet) => packet,
             Err(_) if state.encoder.uses_gpu() => {
+                eprintln!("PF_VIDEO gpu_encode_failed fallback=software");
                 // A failed GPU stream restarts software with a fresh IDR and
                 // stream ID. Never append a new codec's references to its GOP.
                 state.encoder = crate::video::Encoder::software(
@@ -283,6 +284,7 @@ impl Codec for RuntimeCodec {
             Err(_) => {
                 // A failed optional encode may have consumed a reference.
                 // Restart on the next real frame instead of sending a broken GOP.
+                eprintln!("PF_VIDEO refinement_encode_failed restart=next_frame");
                 self.windows.remove(&id);
                 return Ok(None);
             }
@@ -435,7 +437,11 @@ impl Pool {
                             }
                             match codec.refine(now) {
                                 Ok(Some(encoded)) => Pending::Encoded(encoded),
-                                _ => continue,
+                                Ok(None) => continue,
+                                Err(_) => {
+                                    eprintln!("PF_VIDEO refinement_failed");
+                                    continue;
+                                }
                             }
                         }
                         Work::Frame(mut job) => {
@@ -457,10 +463,14 @@ impl Pool {
                                     session: job.session,
                                 }),
                                 Ok(None) => continue,
-                                Err(_) => Pending::EncoderFailed {
-                                    window: job.window.window_id,
-                                    generation: job.generation,
-                                },
+                                Err(_) => {
+                                    // Backend errors may contain paths or application data.
+                                    eprintln!("PF_VIDEO frame_encode_failed");
+                                    Pending::EncoderFailed {
+                                        window: job.window.window_id,
+                                        generation: job.generation,
+                                    }
+                                }
                             }
                         }
                     };

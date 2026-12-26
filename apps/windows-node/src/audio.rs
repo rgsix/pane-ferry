@@ -80,7 +80,7 @@ async fn run_packets<W: AsyncWrite + Unpin>(
                 }
             }
             _ = timer.tick() => {
-                let sharing = { let state = state.lock().unwrap(); state.sharing && !state.stopping };
+                let sharing = { let state = state.lock().unwrap(); state.sharing && !*state.stopping.borrow() };
                 ensure!(sharing, "sharing disabled");
                 ensure!(!outstanding.front().is_some_and(|(_, sent)| sent.elapsed() > Duration::from_millis(500)), "audio receiver stalled");
                 if measured.elapsed() >= Duration::from_secs(5) {

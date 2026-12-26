@@ -467,29 +467,19 @@ impl AtlasConverter {
         let stride = (frame.width + frame.width % 2).next_multiple_of(4) as usize;
         let plane = stride * (frame.height + frame.height % 2) as usize;
         anyhow::ensure!(raw.len() == plane * 3, "invalid Y444 layout");
+        // GstVideoInfo uses 4-byte aligned NV12 rows. Pack directly into
+        // the allocation that GStreamer will own, including any row padding.
+        let (carrier_width, _) = color.dimensions(frame.width, frame.height)?;
         let mut bytes = Vec::new();
-        paneferry_protocol::video_color::atlas_from_y444_into(
+        paneferry_protocol::video_color::atlas_from_y444_into_strided(
             color,
             [&raw[..plane], &raw[plane..plane * 2], &raw[plane * 2..]],
             stride,
             frame.width,
             frame.height,
+            carrier_width.next_multiple_of(4) as usize,
             &mut bytes,
         )?;
-        let (w, h) = color.dimensions(frame.width, frame.height)?;
-        // NV12's default GstVideoInfo aligns rows to four bytes. The canonical
-        // atlas stays tightly packed on the wire; only raw input rows need pad.
-        if !w.is_multiple_of(4) {
-            let row = w.next_multiple_of(4) as usize;
-            let mut padded = vec![128u8; row * h as usize * 3 / 2];
-            for (source, target) in bytes
-                .chunks_exact(w as usize)
-                .zip(padded.chunks_exact_mut(row))
-            {
-                target[..w as usize].copy_from_slice(source);
-            }
-            bytes = padded;
-        }
         let pixels = Box::new(Pixels::Converted(bytes));
         let raw = pixels.bytes();
         let (length, data) = (raw.len(), raw.as_ptr().cast_mut().cast());
