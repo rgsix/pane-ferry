@@ -6,8 +6,6 @@ pub use policy::{Mode, Rule};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs,
-    io::Write,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -330,43 +328,37 @@ impl Service {
         })
     }
     pub fn load(path: PathBuf) -> Result<Self, String> {
-        let settings = if path.exists() {
-            if path.is_symlink()
-                || fs::metadata(&path).map_err(|e| e.to_string())?.len() > 1024 * 1024
-            {
-                return Err("自动接入设置文件无效。".into());
+        let stored = match crate::settings::read::<StoredSettings>(&path) {
+            Ok(stored) => stored,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                StoredSettings::Current(Settings::default())
             }
-            let stored: StoredSettings =
-                serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
-                    .map_err(|_| "自动接入设置无法读取。")?;
-            let settings = match stored {
-                StoredSettings::Legacy(rules) => Settings {
-                    rules,
-                    devices: vec![],
-                },
-                StoredSettings::Current(settings) => settings,
-            };
-            if settings.rules.len() > 256 || settings.devices.len() > 64 {
-                return Err("自动接入设置数量超限。".into());
-            }
-            let mut identities = HashSet::new();
-            for rule in &settings.rules {
-                rule.validate()?;
-                if !identities.insert((&rule.peer_id, &rule.application_key)) {
-                    return Err("自动接入应用设置重复。".into());
-                }
-            }
-            let mut devices = HashSet::new();
-            for device in &settings.devices {
-                device.validate()?;
-                if !devices.insert(&device.peer_id) {
-                    return Err("全窗口接管设置重复。".into());
-                }
-            }
-            settings
-        } else {
-            Settings::default()
+            Err(_) => return Err("自动接入设置无法读取。".into()),
         };
+        let settings = match stored {
+            StoredSettings::Legacy(rules) => Settings {
+                rules,
+                devices: vec![],
+            },
+            StoredSettings::Current(settings) => settings,
+        };
+        if settings.rules.len() > 256 || settings.devices.len() > 64 {
+            return Err("自动接入设置数量超限。".into());
+        }
+        let mut identities = HashSet::new();
+        for rule in &settings.rules {
+            rule.validate()?;
+            if !identities.insert((&rule.peer_id, &rule.application_key)) {
+                return Err("自动接入应用设置重复。".into());
+            }
+        }
+        let mut devices = HashSet::new();
+        for device in &settings.devices {
+            device.validate()?;
+            if !devices.insert(&device.peer_id) {
+                return Err("全窗口接管设置重复。".into());
+            }
+        }
         Ok(Self {
             path,
             writes: Mutex::new(()),
@@ -512,24 +504,7 @@ impl Service {
         Ok(())
     }
     fn persist(&self, next: &Settings) -> Result<(), String> {
-        let parent = self.path.parent().ok_or("设置目录无效。")?;
-        paneferry_platform::storage::private_directory(parent).map_err(|_| "无法创建设置目录。")?;
-        let temp = parent.join(format!(".auto-connect-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> std::io::Result<()> {
-            let mut file = paneferry_platform::storage::options()
-                .create_new(true)
-                .write(true)
-                .open(&temp)?;
-            file.write_all(&serde_json::to_vec(&next)?)?;
-            file.sync_all()?;
-            drop(file);
-            paneferry_platform::storage::replace(&temp, &self.path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-            return Err("自动接入设置保存失败。".into());
-        }
-        Ok(())
+        crate::settings::save(&self.path, next).map_err(|_| "自动接入设置保存失败。".into())
     }
 }
 
@@ -763,6 +738,7 @@ fn retry_failure(error: &crate::LaunchFailure) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn temporary_scope_and_resource_failures_retry_but_do_not_hide_terminal_failures() {
         for (code, retry) in [

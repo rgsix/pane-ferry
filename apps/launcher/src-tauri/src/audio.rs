@@ -26,21 +26,20 @@ struct Inner {
 }
 pub struct Service {
     path: PathBuf,
+    writes: Mutex<()>,
     inner: Arc<Mutex<Inner>>,
     wake: Arc<Notify>,
 }
 impl Service {
     pub fn open(path: PathBuf) -> Self {
-        let enabled: BTreeSet<String> = std::fs::read(&path)
-            .ok()
-            .and_then(|v| serde_json::from_slice(&v).ok())
-            .unwrap_or_default();
+        let enabled: BTreeSet<String> = crate::settings::load(&path);
         let enabled = enabled
             .into_iter()
             .filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == *id))
             .collect();
         Self {
             path,
+            writes: Mutex::new(()),
             inner: Arc::new(Mutex::new(Inner {
                 enabled,
                 ..Default::default()
@@ -49,23 +48,15 @@ impl Service {
         }
     }
     fn set(&self, id: String, enabled: bool) -> Result<Status, String> {
-        let mut inner = self.inner.lock_recover();
-        let mut settings = inner.enabled.clone();
+        let _write = self.writes.lock_recover();
+        let mut settings = self.inner.lock_recover().enabled.clone();
         if enabled {
             settings.insert(id.clone());
         } else {
             settings.remove(&id);
         }
-        let save = || -> Result<(), Box<dyn std::error::Error>> {
-            if let Some(parent) = self.path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let pending = self.path.with_extension("tmp");
-            std::fs::write(&pending, serde_json::to_vec(&settings)?)?;
-            std::fs::rename(pending, &self.path)?;
-            Ok(())
-        };
-        save().map_err(|_| "声音设置保存失败，请重试。".to_string())?;
+        crate::settings::save(&self.path, &settings).map_err(|_| "声音设置保存失败，请重试。")?;
+        let mut inner = self.inner.lock_recover();
         inner.enabled = settings;
         *inner.generations.entry(id.clone()).or_default() += 1;
         // Cancelling drops the IPC subscription and the playback stop guard.
@@ -415,6 +406,22 @@ mod tests {
         );
         assert_eq!(service.inner.lock().unwrap().statuses[&first].state, "off");
     }
+    #[test]
+    fn failed_save_preserves_enabled_devices_but_revoke_still_stops_playback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audio.json");
+        let service = Service::open(path.clone());
+        let id = uuid::Uuid::new_v4().to_string();
+        service.set(id.clone(), true).unwrap();
+        paneferry_platform::storage::check_private_file(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(service.set(id.clone(), false).is_err());
+        assert!(service.inner.lock().unwrap().enabled.contains(&id));
+        service.forget(&id);
+        assert!(service.inner.lock().unwrap().enabled.is_empty());
+    }
+
     #[test]
     fn delayed_audio_is_dropped_without_requiring_synchronized_clocks() {
         let mut timing = Timing::default();

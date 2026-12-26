@@ -1,7 +1,11 @@
 //! Shared by manual launches, resumed sessions and automatic takeover.
-use crate::runtime::MutexExt;
+use crate::{
+    runtime::{blocking, MutexExt},
+    settings,
+};
+use paneferry_protocol::ColorMode;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, sync::Mutex};
+use std::{path::PathBuf, sync::Mutex};
 use tauri::Manager;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -20,12 +24,31 @@ impl PictureMode {
     }
 }
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(try_from = "ColorMode", into = "ColorMode")]
 pub enum VideoColor {
     #[default]
-    #[serde(rename = "420")]
     Compatible,
-    #[serde(rename = "444-atlas-v1")]
     Full,
+}
+// The launcher stores a two-way preference. Newer atlas layouts are
+// negotiated by the native receiver, never selected through this command.
+impl TryFrom<ColorMode> for VideoColor {
+    type Error = &'static str;
+    fn try_from(mode: ColorMode) -> Result<Self, Self::Error> {
+        match mode {
+            ColorMode::Compatible => Ok(Self::Compatible),
+            ColorMode::Full => Ok(Self::Full),
+            ColorMode::FullAligned | ColorMode::FullLuma => Err("不支持的色彩设置。"),
+        }
+    }
+}
+impl From<VideoColor> for ColorMode {
+    fn from(mode: VideoColor) -> Self {
+        match mode {
+            VideoColor::Compatible => Self::Compatible,
+            VideoColor::Full => Self::Full,
+        }
+    }
 }
 impl VideoColor {
     #[cfg(not(windows))]
@@ -38,23 +61,19 @@ impl VideoColor {
 }
 pub struct Service {
     path: PathBuf,
+    writes: Mutex<()>,
     mode: Mutex<PictureMode>,
     color: Mutex<VideoColor>,
 }
 impl Service {
     pub fn open(path: PathBuf) -> Self {
-        let mode = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        let color = fs::read(path.with_file_name("display-video-color.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
         Self {
-            color: Mutex::new(color),
+            mode: Mutex::new(settings::load(&path)),
+            color: Mutex::new(settings::load(
+                &path.with_file_name("display-video-color.json"),
+            )),
+            writes: Mutex::new(()),
             path,
-            mode: Mutex::new(mode),
         }
     }
     pub fn mode(&self) -> PictureMode {
@@ -64,32 +83,16 @@ impl Service {
         *self.color.lock_recover()
     }
     fn set_color(&self, mode: VideoColor) -> Result<(), String> {
-        let mut current = self.color.lock_recover();
-        let path = self.path.with_file_name("display-video-color.json");
-        let save = || -> std::io::Result<()> {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let pending = path.with_extension("tmp");
-            fs::write(&pending, serde_json::to_vec(&mode)?)?;
-            fs::rename(pending, &path)
-        };
-        save().map_err(|_| "色彩设置保存失败，请重试。".to_string())?;
-        *current = mode;
+        let _write = self.writes.lock_recover();
+        settings::save(&self.path.with_file_name("display-video-color.json"), &mode)
+            .map_err(|_| "色彩设置保存失败，请重试。")?;
+        *self.color.lock_recover() = mode;
         Ok(())
     }
     fn set(&self, mode: PictureMode) -> Result<(), String> {
-        let mut current = self.mode.lock_recover();
-        let save = || -> std::io::Result<()> {
-            if let Some(parent) = self.path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let pending = self.path.with_extension("tmp");
-            fs::write(&pending, serde_json::to_vec(&mode)?)?;
-            fs::rename(pending, &self.path)
-        };
-        save().map_err(|_| "画面尺寸设置保存失败，请重试。".to_string())?;
-        *current = mode;
+        let _write = self.writes.lock_recover();
+        settings::save(&self.path, &mode).map_err(|_| "画面尺寸设置保存失败，请重试。")?;
+        *self.mode.lock_recover() = mode;
         Ok(())
     }
 }
@@ -98,8 +101,8 @@ pub fn picture_mode(app: tauri::AppHandle) -> PictureMode {
     app.state::<Service>().mode()
 }
 #[tauri::command]
-pub fn set_picture_mode(app: tauri::AppHandle, mode: PictureMode) -> Result<(), String> {
-    app.state::<Service>().set(mode)
+pub async fn set_picture_mode(app: tauri::AppHandle, mode: PictureMode) -> Result<(), String> {
+    blocking(move || app.state::<Service>().set(mode)).await
 }
 
 #[tauri::command]
@@ -107,13 +110,45 @@ pub fn video_color(app: tauri::AppHandle) -> VideoColor {
     app.state::<Service>().color()
 }
 #[tauri::command]
-pub fn set_video_color(app: tauri::AppHandle, mode: VideoColor) -> Result<(), String> {
-    app.state::<Service>().set_color(mode)
+pub async fn set_video_color(app: tauri::AppHandle, mode: VideoColor) -> Result<(), String> {
+    blocking(move || app.state::<Service>().set_color(mode)).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    #[test]
+    fn launcher_colors_are_a_stable_subset_of_the_wire_protocol() {
+        for (preference, wire) in [
+            (VideoColor::Compatible, "420"),
+            (VideoColor::Full, "444-atlas-v1"),
+        ] {
+            let value = serde_json::to_value(preference).unwrap();
+            assert_eq!(value, wire);
+            assert_eq!(
+                serde_json::from_value::<ColorMode>(value.clone()).unwrap(),
+                ColorMode::from(preference)
+            );
+            assert_eq!(
+                serde_json::from_value::<VideoColor>(value).unwrap(),
+                preference
+            );
+            #[cfg(not(windows))]
+            assert_eq!(preference.as_str(), wire);
+        }
+        for wire in ["444-atlas-v2", "444-atlas-v3", "unsupported"] {
+            assert!(serde_json::from_value::<VideoColor>(serde_json::json!(wire)).is_err());
+        }
+    }
+    #[test]
+    fn color_save_failure_preserves_current_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::open(dir.path().join("display.json"));
+        std::fs::create_dir(dir.path().join("display-video-color.json")).unwrap();
+        assert!(service.set_color(VideoColor::Full).is_err());
+        assert_eq!(service.color(), VideoColor::Compatible);
+    }
     #[test]
     fn defaults_and_persists_both_modes() {
         let directory = std::env::temp_dir().join(format!("pf-display-{}", uuid::Uuid::new_v4()));
@@ -141,7 +176,6 @@ mod tests {
         let service = Service::open(directory.clone());
         assert!(service.set(PictureMode::Source).is_err());
         assert_eq!(service.mode(), PictureMode::Adapt);
-        let _ = fs::remove_file(directory.with_extension("tmp"));
         fs::remove_dir_all(directory).unwrap();
     }
 }

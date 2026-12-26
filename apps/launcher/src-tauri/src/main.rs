@@ -18,6 +18,7 @@ mod local_node;
 #[cfg_attr(windows, path = "windows/network.rs")]
 mod network;
 mod screen_extension;
+mod settings;
 use network::Device;
 mod auto_connect;
 #[cfg(not(windows))]
