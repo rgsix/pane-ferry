@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use paneferry_transport::{self as transport, AppCatalog};
 use serde::Serialize;
+use std::sync::Arc;
+mod runtime;
+use runtime::{blocking, resolve_target};
 #[cfg(not(windows))]
 use std::{path::PathBuf, process::Command};
 use tauri::Manager;
@@ -19,7 +22,7 @@ use network::Device;
 mod auto_connect;
 #[cfg(not(windows))]
 mod host_group;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod receiver;
 #[cfg(target_os = "macos")]
 mod window_host;
@@ -30,22 +33,22 @@ use receiver as host_group;
 mod local_rpc;
 #[tauri::command]
 async fn local_node_info(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    local_node::info(&app)
+    blocking(move || local_node::info(&app)).await
 }
 #[tauri::command]
 async fn set_local_sharing(
     app: tauri::AppHandle,
     enabled: bool,
 ) -> Result<serde_json::Value, String> {
-    local_node::sharing(&app, enabled)
+    blocking(move || local_node::sharing(&app, enabled)).await
 }
 #[tauri::command]
 async fn request_local_permissions(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    local_node::permissions(&app)
+    blocking(move || local_node::permissions(&app)).await
 }
 #[tauri::command]
 async fn reveal_local_component(app: tauri::AppHandle) -> Result<(), String> {
-    local_node::reveal_component(&app)
+    blocking(move || local_node::reveal_component(&app)).await
 }
 #[tauri::command]
 async fn network_action(
@@ -54,14 +57,18 @@ async fn network_action(
 ) -> Result<serde_json::Value, String> {
     match body["op"].as_str() {
         Some("status" | "invite" | "pair" | "revoke" | "address") => {
-            let revoked = (body["op"] == "revoke")
-                .then(|| body["device_id"].as_str().unwrap_or_default().to_string());
-            let result = network::manage(&app, body)?;
-            if let Some(peer) = revoked {
-                app.state::<audio::Service>().forget(&peer);
-                screen_extension::forget(&app, &peer);
-            }
-            Ok(result)
+            blocking(move || {
+                let revoked = (body["op"] == "revoke")
+                    .then(|| body["device_id"].as_str().unwrap_or_default().to_string());
+                let result = network::manage(&app, body)?;
+                if let Some(peer) = revoked {
+                    app.state::<auto_connect::Service>().forget(&peer);
+                    app.state::<audio::Service>().forget(&peer);
+                    screen_extension::forget(&app, &peer);
+                }
+                Ok(result)
+            })
+            .await
         }
         _ => Err("操作无效。".into()),
     }
@@ -80,6 +87,16 @@ struct LaunchFailure {
     message: String,
     retry_same_request: bool,
     code: Option<String>,
+}
+impl LaunchFailure {
+    fn local(message: String, retry_same_request: bool) -> Self {
+        Self {
+            kind: "client",
+            message,
+            retry_same_request,
+            code: None,
+        }
+    }
 }
 impl From<transport::Error> for LaunchFailure {
     fn from(error: transport::Error) -> Self {
@@ -118,7 +135,7 @@ impl RequestFailure {
 }
 #[tauri::command]
 async fn list_apps(app: tauri::AppHandle, endpoint: Device) -> Result<AppCatalog, RequestFailure> {
-    transport::catalog(&network::target(&app, &endpoint)?)
+    transport::catalog(&resolve_target(&app, &endpoint).await?)
         .await
         .map_err(RequestFailure::from)
 }
@@ -127,7 +144,7 @@ async fn list_desktop_windows(
     app: tauri::AppHandle,
     endpoint: Device,
 ) -> Result<transport::DesktopWindows, RequestFailure> {
-    transport::desktop_windows(&network::target(&app, &endpoint)?)
+    transport::desktop_windows(&resolve_target(&app, &endpoint).await?)
         .await
         .map_err(RequestFailure::from)
 }
@@ -136,7 +153,7 @@ async fn list_desktop_monitors(
     app: tauri::AppHandle,
     endpoint: Device,
 ) -> Result<transport::DesktopMonitors, RequestFailure> {
-    transport::desktop_monitors(&network::target(&app, &endpoint)?)
+    transport::desktop_monitors(&resolve_target(&app, &endpoint).await?)
         .await
         .map_err(RequestFailure::from)
 }
@@ -145,7 +162,7 @@ async fn list_sessions(
     app: tauri::AppHandle,
     endpoint: Device,
 ) -> Result<Vec<transport::SessionInfo>, RequestFailure> {
-    transport::sessions(&network::target(&app, &endpoint)?)
+    transport::sessions(&resolve_target(&app, &endpoint).await?)
         .await
         .map_err(RequestFailure::from)
 }
@@ -233,18 +250,75 @@ fn named_native_host(
             .collect(),
     })
 }
+// Retain the exact peer that owns the operation gate. A late blocking
+// completion must never recreate a revoked peer in the service.
+struct PreparedHost {
+    app: tauri::AppHandle,
+    endpoint: Device,
+    peer: Arc<auto_connect::Peer>,
+    path: NativeHost,
+}
+impl PreparedHost {
+    async fn prepare(
+        app: &tauri::AppHandle,
+        endpoint: &Device,
+        peer: &Arc<auto_connect::Peer>,
+        key: String,
+        name: Option<String>,
+    ) -> Result<Self, String> {
+        let (app, endpoint, peer) = (app.clone(), endpoint.clone(), peer.clone());
+        blocking(move || {
+            let path = named_native_host(&app, &endpoint, &key, name.as_deref())?;
+            Ok(Self {
+                app,
+                endpoint,
+                peer,
+                path,
+            })
+        })
+        .await
+    }
+    async fn lookup(
+        &self,
+        session: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let group = self.path.group.clone();
+        let session = session.map(str::to_owned);
+        let target = target.map(str::to_owned);
+        blocking(move || host_group::lookup(&group, session.as_deref(), target.as_deref())).await
+    }
+    async fn attach(
+        self,
+        session: &str,
+        icon: Option<String>,
+        fps: u8,
+        source: Option<auto_connect::Source>,
+        background: bool,
+    ) -> Result<u32, String> {
+        let session = session.to_owned();
+        blocking(move || {
+            self.peer.check_active().map_err(|e| e.to_string())?;
+            spawn_host(self, &session, icon, fps, source, background)
+        })
+        .await
+    }
+}
 #[cfg(not(windows))]
 fn spawn_host(
-    app: &tauri::AppHandle,
-    path: NativeHost,
-    endpoint: &Device,
+    host: PreparedHost,
     session_id: &str,
     icon_png: Option<String>,
     video_fps: u8,
     source: Option<auto_connect::Source>,
     background: bool,
 ) -> Result<u32, String> {
-    let peer = app.state::<auto_connect::Service>().peer(app, endpoint);
+    let PreparedHost {
+        app,
+        endpoint,
+        peer,
+        path,
+    } = host;
     if let Some(existing) = peer.existing("", Some(session_id)) {
         return Ok(existing.pid);
     }
@@ -272,9 +346,9 @@ fn spawn_host(
         .arg("--native-peer")
         .arg(&endpoint.peer_id)
         .arg("--native-state")
-        .arg(network::directory(app)?)
+        .arg(network::directory(&app)?)
         .arg("--native-helper")
-        .arg(network::binary(app)?)
+        .arg(network::binary(&app)?)
         .arg("--session")
         .arg(session_id)
         .arg("--fps")
@@ -314,9 +388,7 @@ fn spawn_host(
 }
 #[cfg(windows)]
 fn spawn_host(
-    app: &tauri::AppHandle,
-    path: NativeHost,
-    endpoint: &Device,
+    host: PreparedHost,
     session_id: &str,
     _icon: Option<String>,
     video_fps: u8,
@@ -324,7 +396,14 @@ fn spawn_host(
     background: bool,
 ) -> Result<u32, String> {
     receiver::spawn(
-        app, path.group, endpoint, session_id, video_fps, source, background,
+        &host.app,
+        host.path.group,
+        &host.endpoint,
+        host.peer,
+        session_id,
+        video_fps,
+        source,
+        background,
     )
 }
 fn requested_video_fps(value: Option<u8>) -> Result<u8, transport::Error> {
@@ -369,21 +448,25 @@ async fn resume_session(
     let peer = app.state::<auto_connect::Service>().peer(&app, &endpoint);
     let intent = peer.manual(&format!("resume-{session_id}"), &session_id);
     let _gate = peer.gate.lock().await;
+    peer.check_active()?;
     if let Some(result) = peer.existing("", Some(&session_id)) {
         intent.resolve();
         return Ok(result);
     }
-    let session = transport::sessions(&network::target(&app, &endpoint)?)
+    let session = transport::sessions(&resolve_target(&app, &endpoint).await?)
         .await
         .map_err(RequestFailure::from)?
         .into_iter()
         .find(|s| s.session_id == session_id)
         .ok_or_else(|| RequestFailure::local("远端会话已退出，请刷新列表。"))?;
-    let key = application_key.as_deref().unwrap_or(&session.app_id);
-    let path = named_native_host(&app, &endpoint, key, app_name.as_deref())
+    let key = application_key.unwrap_or_else(|| session.app_id.clone());
+    let host = PreparedHost::prepare(&app, &endpoint, &peer, key.clone(), app_name)
+        .await
         .map_err(RequestFailure::local)?;
     if session.controlled
-        && host_group::lookup(&path.group, Some(&session_id), None)
+        && host
+            .lookup(Some(&session_id), None)
+            .await
             .map_err(RequestFailure::local)?
             .is_none()
     {
@@ -392,7 +475,7 @@ async fn resume_session(
         ));
     }
     let source = (session.mode.as_deref() != Some("desktop")).then(|| auto_connect::Source {
-        application_key: application_key.unwrap_or_else(|| session.app_id.clone()),
+        application_key: key,
         target_id: launch_target_id(&session.app_id, session.launch_mode),
     });
     if source.as_ref().is_some_and(|source| {
@@ -403,17 +486,10 @@ async fn resume_session(
             .prepare_baseline(&app, &endpoint, &peer)
             .await;
     }
-    let pid = spawn_host(
-        &app,
-        path,
-        &endpoint,
-        &session_id,
-        icon_png,
-        video_fps,
-        source,
-        false,
-    )
-    .map_err(RequestFailure::local)?;
+    let pid = host
+        .attach(&session_id, icon_png, video_fps, source, false)
+        .await
+        .map_err(RequestFailure::local)?;
     intent.resolve();
     Ok(LaunchResult {
         session_id: Some(session_id),
@@ -446,6 +522,7 @@ async fn launch_app(
     let peer = app.state::<auto_connect::Service>().peer(&app, &endpoint);
     let intent = peer.manual(&request_id, &app_id);
     let _gate = peer.gate.lock().await;
+    peer.check_active()?;
     if let Some(result) = peer.existing(&launch_target_id(&app_id, launch_mode), None) {
         intent.resolve();
         return Ok(result);
@@ -459,6 +536,7 @@ async fn launch_app(
             .await;
     }
     let result = launch_connected(
+        &peer,
         app,
         endpoint,
         app_id,
@@ -490,6 +568,7 @@ fn launch_target_id(app_id: &str, mode: Option<transport::LaunchMode>) -> String
     }
 }
 async fn launch_connected(
+    peer: &Arc<auto_connect::Peer>,
     app: tauri::AppHandle,
     endpoint: Device,
     app_id: String,
@@ -516,94 +595,50 @@ async fn launch_connected(
     let video_fps = requested_video_fps(video_fps)?;
     transport::validate_id(&app_id)?;
     transport::validate_id(&request_id)?;
-    let path = named_native_host(
-        &app,
-        &endpoint,
-        application_key.as_deref().unwrap_or(&app_id),
-        app_name.as_deref(),
-    )
-    .map_err(|message| LaunchFailure {
-        kind: "client",
-        message,
-        retry_same_request: false,
-        code: None,
-    })?;
+    let key = application_key.unwrap_or_else(|| app_id.clone());
+    let host = PreparedHost::prepare(&app, &endpoint, peer, key.clone(), app_name)
+        .await
+        .map_err(|message| LaunchFailure::local(message, false))?;
     let target_id = launch_target_id(&app_id, launch_mode);
-    if let Some(session_id) =
-        host_group::lookup(&path.group, None, Some(&target_id)).map_err(|message| {
-            LaunchFailure {
-                kind: "client",
-                message,
-                retry_same_request: true,
-                code: None,
-            }
-        })?
-    {
-        let pid = spawn_host(
-            &app,
-            path,
-            &endpoint,
-            &session_id,
-            icon_png,
-            video_fps,
-            Some(auto_connect::Source {
-                application_key: application_key.unwrap_or_else(|| app_id.clone()),
-                target_id,
-            }),
-            background,
+    let existing = host
+        .lookup(None, Some(&target_id))
+        .await
+        .map_err(|message| LaunchFailure::local(message, true))?;
+    let (session_id, display, message) = if let Some(session_id) = existing {
+        (session_id, None, "该窗口已连接，继续使用现有接收窗口。")
+    } else {
+        // Startup uses ordinary resolution. Existing sessions retain source scale.
+        let target = resolve_target(&app, &endpoint).await?;
+        peer.check_active()?;
+        let session = transport::launch_native(
+            &target,
+            &app_id,
+            &request_id,
+            render_scale.unwrap_or(1),
+            scene,
+            launch_mode,
         )
-        .map_err(|message| LaunchFailure {
-            kind: "client",
-            message,
-            retry_same_request: true,
-            code: None,
-        })?;
-        return Ok(LaunchResult {
-            session_id: Some(session_id),
-            display: None,
-            pid,
-            message: "该窗口已连接，继续使用现有接收窗口。".into(),
-        });
-    }
-    // Startup uses ordinary resolution. Existing sessions retain source scale.
-    let scale = render_scale.unwrap_or(1);
-    let session = transport::launch_native(
-        &network::target(&app, &endpoint)?,
-        &app_id,
-        &request_id,
-        scale,
-        scene,
-        launch_mode,
-    )
-    .await?;
-    let pid = spawn_host(
-        &app,
-        path,
-        &endpoint,
-        &session.session_id,
-        icon_png,
-        video_fps,
-        Some(auto_connect::Source {
-            application_key: application_key.unwrap_or_else(|| app_id.clone()),
-            target_id,
-        }),
-        background,
-    )
-    .map_err(|message| LaunchFailure {
-        kind: "client",
-        message,
-        retry_same_request: true,
-        code: None,
-    })?;
-    Ok(LaunchResult {
-        session_id: Some(session.session_id),
-        display: Some(session.display),
-        pid,
-        message: if app_id.starts_with("window-") {
-            "现有窗口客户端已启动，原应用的内容和登录状态保留。".into()
+        .await?;
+        let message = if app_id.starts_with("window-") {
+            "现有窗口客户端已启动，原应用的内容和登录状态保留。"
         } else {
-            "已连接应用窗口；已有窗口保留原缩放。实际接收像素与放大比例见窗口标题。".into()
-        },
+            "已连接应用窗口；已有窗口保留原缩放。实际接收像素与放大比例见窗口标题。"
+        };
+        (session.session_id, Some(session.display), message)
+    };
+    let source = auto_connect::Source {
+        application_key: key,
+        target_id,
+    };
+    let pid = host
+        .attach(&session_id, icon_png, video_fps, Some(source), background)
+        .await
+        .map_err(|message| LaunchFailure::local(message, true))?;
+    Ok(LaunchResult {
+        session_id: Some(session_id),
+        display,
+        pid,
+        message: message.into(),
     })
 }
 #[tauri::command]
@@ -623,37 +658,25 @@ async fn start_desktop(
         "远端桌面 · {}",
         monitor_name.chars().take(80).collect::<String>()
     );
-    let path = named_native_host(
+    let peer = app.state::<auto_connect::Service>().peer(&app, &endpoint);
+    let _gate = peer.gate.lock().await;
+    peer.check_active()?;
+    let host = PreparedHost::prepare(
         &app,
         &endpoint,
-        &format!("screen-{monitor_id}"),
-        Some(&name),
+        &peer,
+        format!("screen-{monitor_id}"),
+        Some(name),
     )
-    .map_err(|message| LaunchFailure {
-        kind: "client",
-        message,
-        retry_same_request: false,
-        code: None,
-    })?;
-    let session =
-        transport::start_desktop(&network::target(&app, &endpoint)?, &monitor_id, &request_id)
-            .await?;
-    let pid = spawn_host(
-        &app,
-        path,
-        &endpoint,
-        &session.session_id,
-        None,
-        video_fps,
-        None,
-        false,
-    )
-    .map_err(|message| LaunchFailure {
-        kind: "client",
-        message,
-        retry_same_request: true,
-        code: None,
-    })?;
+    .await
+    .map_err(|message| LaunchFailure::local(message, false))?;
+    let target = resolve_target(&app, &endpoint).await?;
+    peer.check_active()?;
+    let session = transport::start_desktop(&target, &monitor_id, &request_id).await?;
+    let pid = host
+        .attach(&session.session_id, None, video_fps, None, false)
+        .await
+        .map_err(|message| LaunchFailure::local(message, true))?;
     Ok(LaunchResult {
         session_id: Some(session.session_id),
         display: Some(session.display),
@@ -694,9 +717,7 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            #[cfg(target_os = "linux")]
-            let _ = (window, event);
-            #[cfg(windows)]
+            #[cfg(any(target_os = "linux", windows))]
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 window.state::<screen_extension::Service>().shutdown();
             }
@@ -761,6 +782,8 @@ fn main() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<audio::Service>().stop();
+                #[cfg(any(target_os = "linux", windows))]
+                app.state::<screen_extension::Service>().shutdown();
                 #[cfg(target_os = "macos")]
                 local_node::stop_screen_extension(app);
             }

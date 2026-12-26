@@ -126,12 +126,17 @@ pub fn permissions(app: &tauri::AppHandle) -> Result<Value, String> {
 }
 pub fn reveal_component(app: &tauri::AppHandle) -> Result<(), String> {
     let installation = crate::linux::runtime::installation(app)?;
-    Command::new("xdg-open")
+    let mut child = Command::new("xdg-open")
         .arg(installation.receiver.parent().ok_or("安装目录无效。")?)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| "无法打开本机组件目录。")?;
+    std::thread::spawn(move || {
+        if !child.wait().is_ok_and(|exit| exit.success()) {
+            eprintln!("打开本机组件目录失败。");
+        }
+    });
     Ok(())
 }

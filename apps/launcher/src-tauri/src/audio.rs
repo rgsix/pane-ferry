@@ -1,5 +1,6 @@
 //! One player per paired device, owned by the launcher rather than WindowHosts.
-use crate::network::{self, Device};
+use crate::network::Device;
+use crate::runtime::{blocking, resolve_target, MutexExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,7 +49,7 @@ impl Service {
         }
     }
     fn set(&self, id: String, enabled: bool) -> Result<Status, String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_recover();
         let mut settings = inner.enabled.clone();
         if enabled {
             settings.insert(id.clone());
@@ -81,12 +82,20 @@ impl Service {
         Ok(status)
     }
     pub fn stop(&self) {
-        for (_, task) in std::mem::take(&mut self.inner.lock().unwrap().tasks) {
+        for (_, task) in std::mem::take(&mut self.inner.lock_recover().tasks) {
             task.abort();
         }
     }
     pub fn forget(&self, peer: &str) {
-        let _ = self.set(peer.into(), false);
+        if self.set(peer.into(), false).is_err() {
+            eprintln!("撤销配对后清理声音设置失败。");
+            let mut inner = self.inner.lock_recover();
+            inner.enabled.remove(peer);
+            inner.statuses.remove(peer);
+            if let Some(task) = inner.tasks.remove(peer) {
+                task.abort();
+            }
+        }
     }
     pub fn start(&self, app: &tauri::AppHandle) {
         let app = app.clone();
@@ -94,9 +103,9 @@ impl Service {
         let wake = self.wake.clone();
         tauri::async_runtime::spawn(async move {
             loop {
-                let ids: Vec<_> = inner.lock().unwrap().enabled.iter().cloned().collect();
+                let ids: Vec<_> = inner.lock_recover().enabled.iter().cloned().collect();
                 for id in ids {
-                    let mut state = inner.lock().unwrap();
+                    let mut state = inner.lock_recover();
                     if !state.enabled.contains(&id) {
                         continue;
                     }
@@ -127,7 +136,7 @@ impl Service {
                     let peer = id.clone();
                     let task = tauri::async_runtime::spawn(async move {
                         let result = receive(&app, &peer, &shared, generation).await;
-                        let mut state = shared.lock().unwrap();
+                        let mut state = shared.lock_recover();
                         if state.enabled.contains(&peer)
                             && state.generations.get(&peer) == Some(&generation)
                         {
@@ -160,7 +169,7 @@ impl Service {
 #[tauri::command]
 pub fn device_audio_status(app: tauri::AppHandle) -> BTreeMap<String, Status> {
     let service = app.state::<Service>();
-    let inner = service.inner.lock().unwrap();
+    let inner = service.inner.lock_recover();
     let mut statuses = inner.statuses.clone();
     for id in &inner.enabled {
         statuses.entry(id.clone()).or_insert_with(|| Status {
@@ -181,14 +190,11 @@ pub async fn set_device_audio(
         .validate()
         .map_err(|_| "设备身份无效。".to_string())?;
     if enabled {
-        let app = app.clone();
-        let endpoint = endpoint.clone();
-        tauri::async_runtime::spawn_blocking(move || network::target(&app, &endpoint))
+        resolve_target(&app, &endpoint)
             .await
-            .map_err(|_| "声音组件启动失败。".to_string())?
             .map_err(|_| "请先配对这台设备。".to_string())?;
     }
-    app.state::<Service>().set(endpoint.peer_id, enabled)
+    blocking(move || app.state::<Service>().set(endpoint.peer_id, enabled)).await
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -243,20 +249,20 @@ async fn receive(
         write: &mut W,
         value: Value,
     ) -> Result<(), String> {
-        let mut data = serde_json::to_vec(&value).unwrap();
+        let mut data = serde_json::to_vec(&value).map_err(|_| "声音请求无效。")?;
         data.push(b'\n');
         tokio::time::timeout(Duration::from_millis(500), write.write_all(&data))
             .await
             .map_err(|_| "声音连接超时。".to_string())?
             .map_err(|_| "声音连接已断开。".to_string())
     }
-    let app = app.clone();
-    let id = peer.to_string();
-    let target = tauri::async_runtime::spawn_blocking(move || {
-        network::target(&app, &Device { peer_id: id })
-    })
+    let target = resolve_target(
+        app,
+        &Device {
+            peer_id: peer.into(),
+        },
+    )
     .await
-    .map_err(|_| "声音连接失败。")?
     .map_err(|_| "设备离线或配对已撤销。")?;
     let socket = tokio::time::timeout(
         Duration::from_secs(5),
@@ -293,7 +299,7 @@ async fn receive(
         return Err("远端系统声音暂不可用，请检查默认播放设备和共享开关。".into());
     }
     {
-        let mut inner = shared.lock().unwrap();
+        let mut inner = shared.lock_recover();
         if !inner.enabled.contains(peer) || inner.generations.get(peer) != Some(&generation) {
             return Ok(());
         }

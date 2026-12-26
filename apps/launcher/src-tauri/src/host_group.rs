@@ -3,13 +3,13 @@
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
         fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -17,7 +17,7 @@ use std::{
 pub struct Attachment {
     pub pid: u32,
     pub session: String,
-    stream: UnixStream,
+    stream: BufReader<UnixStream>,
     path: PathBuf,
     group: String,
 }
@@ -83,17 +83,52 @@ fn send(stream: &mut UnixStream, value: &Value) -> io::Result<()> {
     bytes.push(b'\n');
     stream.write_all(&bytes)
 }
-fn receive(stream: &mut UnixStream) -> io::Result<Value> {
+fn receive(stream: &mut impl BufRead) -> io::Result<Value> {
+    const LIMIT: usize = 16 * 1024;
     let mut line = Vec::new();
-    let mut byte = [0];
-    while line.len() < 16 * 1024 {
-        stream.read_exact(&mut byte)?;
-        if byte[0] == b'\n' {
-            return serde_json::from_slice(&line).map_err(Into::into);
+    stream.take(LIMIT as u64).read_until(b'\n', &mut line)?;
+    if line.last() != Some(&b'\n') {
+        return Err(if line.len() == LIMIT {
+            io::ErrorKind::InvalidData
+        } else {
+            io::ErrorKind::UnexpectedEof
         }
-        line.push(byte[0]);
+        .into());
     }
-    Err(io::ErrorKind::InvalidData.into())
+    line.pop();
+    serde_json::from_slice(&line).map_err(Into::into)
+}
+
+fn wait_for_host(path: &Path, mut child: Child, timeout: Duration) -> io::Result<UnixStream> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match connect(path) {
+            Ok(stream) => {
+                // A ready owner is shared. Session detach must never signal its PID.
+                std::thread::spawn(move || {
+                    if child.wait().is_err() {
+                        eprintln!("本机应用入口进程回收失败。");
+                    }
+                });
+                return Ok(stream);
+            }
+            Err(error) => match child.try_wait() {
+                Ok(Some(_)) => return Err(error),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                _ => {
+                    if child.kill().is_err() {
+                        eprintln!("未能终止启动超时的本机应用入口。");
+                    }
+                    if child.wait().is_err() {
+                        eprintln!("启动超时的本机应用入口进程回收失败。");
+                    }
+                    return Err(error);
+                }
+            },
+        }
+    }
 }
 
 /// Recover a running session after the launcher itself restarts. A target is a
@@ -118,7 +153,7 @@ pub fn lookup(
             Err(error) => return Err(error),
         };
         send(&mut stream, &json!({"version":1,"group":group,"op":"list"}))?;
-        let response = receive(&mut stream)?;
+        let response = receive(&mut BufReader::new(stream))?;
         let sessions = response["sessions"]
             .as_array()
             .ok_or(io::ErrorKind::InvalidData)?;
@@ -223,21 +258,15 @@ fn attach_inner(
             }
             let mut child = command.spawn()?;
             if let (Some(mut input), Some(icon)) = (child.stdin.take(), icon) {
-                let _ = input.write_all(icon.as_bytes());
+                // A host that never drains stdin must still hit the socket deadline.
+                let icon = icon.to_owned();
+                std::thread::spawn(move || {
+                    if input.write_all(icon.as_bytes()).is_err() {
+                        eprintln!("本机应用图标传送失败。");
+                    }
+                });
             }
-            // Reaping the process is distinct from observing any one session.
-            // In particular, no session-close path ever signals this shared PID.
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            let deadline = Instant::now() + Duration::from_secs(8);
-            loop {
-                match connect(&path) {
-                    Ok(stream) => break stream,
-                    Err(error) if Instant::now() >= deadline => return Err(error),
-                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
-                }
-            }
+            wait_for_host(&path, child, Duration::from_secs(8))?
         }
         Err(error) => return Err(error),
     };
@@ -245,6 +274,9 @@ fn attach_inner(
         &mut stream,
         &json!({"version":1,"group":group,"op":"attach","session":session,"target":target,"fps":fps,"background":background,"picture_mode":picture_mode,"video_color":video_color}),
     )?;
+    // Keep read-ahead for watch(): the close notification may already follow
+    // the handshake in this same socket read.
+    let mut stream = BufReader::new(stream);
     let response = receive(&mut stream)?;
     let pid = response["pid"]
         .as_u64()
@@ -253,7 +285,9 @@ fn attach_inner(
     if response["version"] != 1 || response["session"] != session {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+    stream
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(100)))?;
     Ok(Attachment {
         pid,
         session: session.into(),
@@ -315,6 +349,48 @@ mod tests {
     };
 
     #[test]
+    fn handshake_is_bounded_and_retains_pipelined_close() {
+        let mut bytes = vec![b' '; 16 * 1024 - 3];
+        bytes.extend_from_slice(b"{}\n{\"closed\":true}\n");
+        let mut reader = BufReader::with_capacity(32 * 1024, bytes.as_slice());
+        assert_eq!(receive(&mut reader).unwrap(), json!({}));
+        assert_eq!(receive(&mut reader).unwrap()["closed"], true);
+        let mut excess = vec![b' '; 16 * 1024];
+        excess.push(b'\n');
+        assert_eq!(
+            receive(&mut excess.as_slice()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            receive(&mut &b"{}"[..]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn unready_owner_is_killed_and_reaped_on_socket_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let start = Instant::now();
+        assert!(wait_for_host(
+            &dir.path().join("unused.sock"),
+            child,
+            Duration::from_millis(40)
+        )
+        .is_err());
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[test]
     fn shared_pid_has_independent_session_watchers_and_detach_commands() {
         let group = format!(
             "{}{}",
@@ -328,7 +404,7 @@ mod tests {
             let mut watchers = HashMap::new();
             let mut attached = 0;
             while let Ok((mut stream, _)) = listener.accept() {
-                let request = receive(&mut stream).unwrap();
+                let request = receive(&mut BufReader::new(&mut stream)).unwrap();
                 let id = request["session"].as_str().unwrap_or_default().to_owned();
                 match request["op"].as_str().unwrap() {
                     "attach" => {

@@ -23,6 +23,10 @@ async fn receiver_binds_session_negotiates_fps_and_cancels_idle_reads() {
             on_close: None,
         },
     );
+    assert_eq!(
+        lookup("test", Some(&session), None).unwrap().as_deref(),
+        Some(session.as_str())
+    );
     let server_session = session.clone();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
@@ -46,6 +50,9 @@ async fn receiver_binds_session_negotiates_fps_and_cancels_idle_reads() {
             json!({"type":"session.resume","version":1,"session_id":server_session})
         );
         local_rpc::write(&mut output, &json!({"type":"session.snapshot","version":1,"session_id":server_session,"windows":[{"window_id":7,"width":640,"height":480,"geometry_revision":1}]})).await.unwrap();
+        let pointer = local_rpc::read(&mut input).await.unwrap();
+        assert_eq!(pointer["version"], 1);
+        assert_eq!(serde_json::to_vec(&pointer).unwrap().len() + 1, 64 * 1024);
         let key = local_rpc::read(&mut input).await.unwrap();
         assert_eq!(
             key,
@@ -80,6 +87,16 @@ async fn receiver_binds_session_negotiates_fps_and_cancels_idle_reads() {
     )
     .await
     .is_err());
+    let mut pointer = json!({"type":"input.pointer","window_id":7,"version":1,"padding":""});
+    let remaining = 64 * 1024 - serde_json::to_vec(&pointer).unwrap().len();
+    pointer.as_object_mut().unwrap().remove("version");
+    pointer["padding"] = json!("x".repeat(remaining));
+    assert_eq!(
+        send(&label, epoch, pointer.clone()).await.unwrap_err(),
+        "输入过长。"
+    );
+    pointer["padding"] = json!("x".repeat(remaining - 1));
+    send(&label, epoch, pointer).await.unwrap();
     send(
         &label,
         epoch,

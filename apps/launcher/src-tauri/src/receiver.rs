@@ -1,9 +1,11 @@
 //! Windows window lifecycle and device-bound RWP stream. Webviews never choose
 //! a route or session. Pulling one message at a time bounds the UI video backlog.
+#[cfg(windows)]
 use crate::{
-    auto_connect, local_rpc,
+    auto_connect,
     network::{self, Device},
 };
+use crate::{local_rpc, runtime::MutexExt};
 use paneferry_platform::ipc::LocalStream;
 use serde_json::{json, Value};
 use std::{
@@ -12,6 +14,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
+#[cfg(windows)]
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::{
     io::{BufReader, ReadHalf, WriteHalf},
@@ -45,8 +48,7 @@ pub fn lookup(
     target: Option<&str>,
 ) -> Result<Option<String>, String> {
     Ok(entries()
-        .lock()
-        .unwrap()
+        .lock_recover()
         .values()
         .find(|entry| {
             entry.group == group
@@ -55,18 +57,19 @@ pub fn lookup(
         })
         .map(|entry| entry.session.clone()))
 }
+#[cfg(windows)]
 pub fn spawn(
     app: &tauri::AppHandle,
     group: String,
     device: &Device,
+    peer: Arc<auto_connect::Peer>,
     session: &str,
     fps: u8,
     source: Option<auto_connect::Source>,
     background: bool,
 ) -> Result<u32, String> {
     let existing = entries()
-        .lock()
-        .unwrap()
+        .lock_recover()
         .iter()
         .find(|(_, e)| e.group == group && e.session == session)
         .map(|(label, _)| label.clone());
@@ -80,7 +83,7 @@ pub fn spawn(
         .socket;
     let label = format!("receiver-{}", uuid::Uuid::new_v4());
     let target = source.as_ref().map(|s| s.target_id.clone());
-    entries().lock().unwrap().insert(
+    entries().lock_recover().insert(
         label.clone(),
         Entry {
             group,
@@ -120,24 +123,26 @@ pub fn spawn(
         let _ = window.set_focus();
     }
     if let Some(source) = source {
-        let peer = app.state::<auto_connect::Service>().peer(app, device);
         let pid = std::process::id();
         let registration = peer.register(session, source, pid, fps);
         let (stop, requests) = std::sync::mpsc::channel();
         peer.set_stop(session, registration, stop);
         let session = session.to_owned();
         let close = move || peer.closed(&session, pid, registration);
-        if let Some(entry) = entries().lock().unwrap().get_mut(&label) {
+        if let Some(entry) = entries().lock_recover().get_mut(&label) {
             entry.on_close = Some(Box::new(close));
         }
         std::thread::spawn(move || {
             if requests.recv().is_ok() {
-                let _ = window.close();
+                if window.close().is_err() {
+                    eprintln!("接收窗口关闭失败。");
+                }
             }
         });
     }
     Ok(std::process::id())
 }
+#[cfg(windows)]
 pub(crate) fn mark_received(window: &tauri::WebviewWindow) -> bool {
     window.hwnd().is_ok_and(|hwnd| unsafe {
         windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(
@@ -148,7 +153,7 @@ pub(crate) fn mark_received(window: &tauri::WebviewWindow) -> bool {
     })
 }
 pub fn disconnect(label: &str) {
-    if let Some(entry) = entries().lock().unwrap().get_mut(label) {
+    if let Some(entry) = entries().lock_recover().get_mut(label) {
         entry.epoch += 1;
         if let Some(connection) = entry.connection.take() {
             connection.stop.send_replace(true);
@@ -156,7 +161,7 @@ pub fn disconnect(label: &str) {
     }
 }
 pub fn remove(label: &str) {
-    let entry = entries().lock().unwrap().remove(label);
+    let entry = entries().lock_recover().remove(label);
     if let Some(mut entry) = entry {
         if let Some(connection) = entry.connection.take() {
             connection.stop.send_replace(true);
@@ -167,7 +172,7 @@ pub fn remove(label: &str) {
     }
 }
 fn connection(label: &str, epoch: u64) -> Result<(Arc<Connection>, String), String> {
-    let entries = entries().lock().unwrap();
+    let entries = entries().lock_recover();
     let entry = entries
         .get(label)
         .filter(|e| e.epoch == epoch)
@@ -195,13 +200,13 @@ fn check(value: &Value) -> Result<(), String> {
 pub async fn open(label: &str, selected_fps: Option<u8>) -> Result<Value, String> {
     if let Some(fps) = selected_fps {
         crate::requested_video_fps(Some(fps)).map_err(|e| e.to_string())?;
-        if let Some(entry) = entries().lock().unwrap().get_mut(label) {
+        if let Some(entry) = entries().lock_recover().get_mut(label) {
             entry.fps = fps;
         }
     }
     disconnect(label);
     let (route, session, fps, epoch, picture_mode) = {
-        let entries = entries().lock().unwrap();
+        let entries = entries().lock_recover();
         let entry = entries.get(label).ok_or("窗口已关闭。")?;
         (
             entry.route.clone(),
@@ -213,7 +218,7 @@ pub async fn open(label: &str, selected_fps: Option<u8>) -> Result<Value, String
     };
     let result = tokio::time::timeout(Duration::from_secs(20), async {
         let stream = LocalStream::connect(route).await.map_err(|_| "设备连接尚未恢复。")?;
-        let (input, mut output) = stream.into_split();
+        let (input, mut output) = tokio::io::split(stream);
         let mut input = BufReader::new(input);
         local_rpc::write(&mut output, &json!({"type":"hello","version":1})).await?;
         let hello = local_rpc::read(&mut input).await?;
@@ -246,7 +251,7 @@ pub async fn open(label: &str, selected_fps: Option<u8>) -> Result<Value, String
         if ids.len() != windows.len() { return Err("窗口目录无效。".into()); }
         let (stop, _) = watch::channel(false);
         let connection = Arc::new(Connection { reader: AsyncMutex::new(input), writer: AsyncMutex::new(output), windows: Mutex::new(ids), stop });
-        let mut entries = entries().lock().unwrap();
+        let mut entries = entries().lock_recover();
         let entry = entries.get_mut(label).filter(|e| e.epoch == epoch).ok_or("连接已失效。")?;
         entry.connection = Some(connection);
         Ok(json!({"epoch":epoch,"snapshot":snapshot,"capabilities":capabilities,"max_fps":max_fps,"selected_fps":fps,"picture_mode":picture_mode.as_str()}))
@@ -274,7 +279,7 @@ pub async fn next(label: &str, epoch: u64) -> Result<Value, String> {
     }
     if value["type"] == "window.created" {
         if let Some(id) = value["window_id"].as_u64().filter(|id| *id > 0) {
-            let mut windows = connection.windows.lock().unwrap();
+            let mut windows = connection.windows.lock_recover();
             if windows.len() >= 128 {
                 return Err("窗口数量超限。".into());
             }
@@ -282,7 +287,7 @@ pub async fn next(label: &str, epoch: u64) -> Result<Value, String> {
         }
     } else if value["type"] == "window.destroyed" {
         if let Some(id) = value["window_id"].as_u64() {
-            connection.windows.lock().unwrap().remove(&id);
+            connection.windows.lock_recover().remove(&id);
         }
     }
     Ok(value)
@@ -309,12 +314,9 @@ pub async fn send(label: &str, epoch: u64, mut body: Value) -> Result<(), String
     if kind != "video.feedback"
         && !body["window_id"]
             .as_u64()
-            .is_some_and(|id| connection.windows.lock().unwrap().contains(&id))
+            .is_some_and(|id| connection.windows.lock_recover().contains(&id))
     {
         return Err("窗口已失效。".into());
-    }
-    if body.to_string().len() > 64 * 1024 {
-        return Err("输入过长。".into());
     }
     if kind == "input.text.commit" {
         paneferry_protocol::validate_text(body["text"].as_str().ok_or("文本无效。")?)
@@ -331,8 +333,16 @@ pub async fn send(label: &str, epoch: u64, mut body: Value) -> Result<(), String
         paneferry_protocol::dimensions(width, height).map_err(|_| "尺寸无效。")?;
     }
     body["version"] = json!(1);
+    let bytes = serde_json::to_vec(&body).map_err(|_| "请求无效。")?;
+    // The publisher's 64 KiB line budget includes the terminating newline.
+    if bytes.len() >= 64 * 1024 {
+        return Err("输入过长。".into());
+    }
     let mut writer = connection.writer.lock().await;
-    local_rpc::write(&mut *writer, &body).await
+    if *connection.stop.borrow() {
+        return Err("连接已关闭。".into());
+    }
+    local_rpc::write_bytes(&mut *writer, bytes).await
 }
 
 #[cfg(test)]

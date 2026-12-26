@@ -2,6 +2,7 @@
 //! and attachment identity. The renderer can acknowledge a local ticket, but
 //! cannot construct requests, choose another stream or forward input.
 use crate::local_rpc;
+use crate::runtime::MutexExt;
 use paneferry_platform::ipc::LocalStream;
 #[cfg(test)]
 mod tests;
@@ -83,7 +84,7 @@ impl Receiver {
     }
 
     pub fn phase(&self) -> &'static str {
-        *self.phase.lock().unwrap()
+        *self.phase.lock_recover()
     }
 
     pub fn closing(&self) -> bool {
@@ -262,6 +263,7 @@ impl Release {
                 _ => return,
             }
             if Instant::now() + delay >= until {
+                eprintln!("副屏释放请求未获确认，已停止重试。");
                 return;
             }
             sleep(delay).await;
@@ -348,7 +350,7 @@ impl Driver {
                         let Some(index) = pending.iter().position(|(n, _)| *n == ticket) else { continue; };
                         let (_, id) = pending.drain(..=index).last().unwrap();
                         active = true;
-                        *self.display.phase.lock().unwrap() = "active";
+                        *self.display.phase.lock_recover() = "active";
                         if let Some(id) = id {
                             send(&mut out,json!({"version":1,"type":"video.feedback","frame_id":id})).await?;
                         }
@@ -416,7 +418,7 @@ impl Driver {
             // A retry can fail after queuing a picture but before its paint
             // acknowledgement. Retire that decoder even if the phase did not change.
             if self.ticket != before || self.display.phase() != "reconnecting" {
-                *self.display.phase.lock().unwrap() = "reconnecting";
+                *self.display.phase.lock_recover() = "reconnecting";
                 self.deliver(json!({"type":"reconnecting"})).await?;
             }
             sleep(delay).await;

@@ -1,8 +1,13 @@
-use crate::network::{self, Device};
+use crate::{
+    network::Device,
+    runtime::{blocking, resolve_target},
+};
 use paneferry_transport as transport;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::AppHandle;
+#[cfg(any(windows, target_os = "linux"))]
+use tauri::Manager;
 
 #[cfg(any(windows, test))]
 mod slot;
@@ -17,7 +22,11 @@ use std::{
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::{Duration, Instant},
 };
 #[derive(Default)]
 pub struct Service {
@@ -25,6 +34,8 @@ pub struct Service {
     windows: std::sync::Mutex<slot::Slot>,
     #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     receiver: Mutex<Option<Receiver>>,
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+    closed: AtomicBool,
 }
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 struct Receiver {
@@ -33,6 +44,28 @@ struct Receiver {
     process: Child,
     status: UnixStream,
     phase: &'static str,
+}
+
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        // Give the receiver time to release the remote display after EOF.
+        drop(self.process.stdin.take());
+        let until = Instant::now() + Duration::from_millis(400);
+        loop {
+            match self.process.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                _ => break,
+            }
+        }
+        if self.process.kill().is_err() {
+            eprintln!("副屏接收器未能终止。");
+        }
+        if self.process.wait().is_err() {
+            eprintln!("副屏接收器进程回收失败。");
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -95,6 +128,9 @@ impl Service {
     }
     fn accept(&self, script: &Path, peer: &str, offer: &str) -> Result<(), String> {
         let mut current = self.current(None)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("工作台已关闭。".into());
+        }
         if let Some(r) = current.as_ref() {
             return if r.peer == peer && r.offer == offer {
                 Ok(())
@@ -135,16 +171,21 @@ impl Service {
             if r.peer != peer || r.offer != offer {
                 return Err("当前设备已切换，请刷新。".into());
             }
-            drop(r.process.stdin.take());
+            *current = None;
         }
         Ok(())
     }
     fn forget(&self, peer: &str) {
-        if let Ok(mut current) = self.current(Some(peer)) {
-            if let Some(r) = current.as_mut().filter(|r| r.peer == peer) {
-                drop(r.process.stdin.take());
-            }
+        use crate::runtime::MutexExt;
+        let mut current = self.receiver.lock_recover();
+        if current.as_ref().is_some_and(|r| r.peer == peer) {
+            *current = None;
         }
+    }
+    pub fn shutdown(&self) {
+        use crate::runtime::MutexExt;
+        self.closed.store(true, Ordering::Release);
+        *self.receiver.lock_recover() = None;
     }
 }
 
@@ -152,17 +193,17 @@ pub fn forget(app: &AppHandle, peer: &str) {
     #[cfg(target_os = "macos")]
     if let Ok(status) = source(app, "local", peer, None) {
         if let Some(id) = status["offer"].as_str() {
-            let _ = source(app, "stop", peer, Some(id));
+            if source(app, "stop", peer, Some(id)).is_err() {
+                eprintln!("撤销配对后停止屏幕扩展失败。");
+            }
         }
     }
     #[cfg(target_os = "linux")]
     {
-        use tauri::Manager;
         app.state::<Service>().forget(peer);
     }
     #[cfg(windows)]
     {
-        use tauri::Manager;
         if let Ok(mut slot) = app.state::<Service>().windows.lock() {
             slot.forget(peer);
         }
@@ -182,32 +223,38 @@ async fn peer_status(
     app: &AppHandle,
     endpoint: &Device,
 ) -> Result<transport::DisplayExtensionPeer, String> {
-    let target = network::target(app, endpoint).map_err(|e| e.to_string())?;
+    let target = resolve_target(app, endpoint)
+        .await
+        .map_err(|e| e.to_string())?;
     transport::display_extension_peer(&target)
         .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn display_extension_status(
-    app: AppHandle,
-    endpoint: Device,
-    service: tauri::State<'_, Service>,
-) -> Result<Value, String> {
+pub async fn display_extension_status(app: AppHandle, endpoint: Device) -> Result<Value, String> {
     endpoint.validate().map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
-    let local = source(&app, "local", &endpoint.peer_id, None).unwrap_or(Value::Null);
+    let local = {
+        let (app, peer) = (app.clone(), endpoint.peer_id.clone());
+        blocking(move || source(&app, "local", &peer, None))
+            .await
+            .unwrap_or(Value::Null)
+    };
     #[cfg(not(target_os = "macos"))]
     let local = Value::Null;
     #[cfg(any(target_os = "linux", windows))]
-    if let Some((offer, phase)) = service.receiving(&endpoint.peer_id)? {
+    let receiving = {
+        let (app, peer) = (app.clone(), endpoint.peer_id.clone());
+        blocking(move || app.state::<Service>().receiving(&peer)).await?
+    };
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some((offer, phase)) = receiving {
         // A failed network probe must not delay the local retry or exit UI.
         return Ok(
             json!({"local":local, "remote":null, "receiving":offer, "receiver_state":phase}),
         );
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    let _ = &service;
     let remote = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         peer_status(&app, &endpoint),
@@ -217,7 +264,9 @@ pub async fn display_extension_status(
     .and_then(Result::ok);
     #[cfg(windows)]
     let remote = if let Some(mut remote) = remote {
-        service.slot()?.filter_offer(&endpoint.peer_id, &mut remote);
+        app.state::<Service>()
+            .slot()?
+            .filter_offer(&endpoint.peer_id, &mut remote);
         Some(remote)
     } else {
         None
@@ -231,60 +280,63 @@ pub async fn display_extension_action(
     endpoint: Device,
     action: Action,
     offer: Option<String>,
-    service: tauri::State<'_, Service>,
 ) -> Result<(), String> {
     endpoint.validate().map_err(|e| e.to_string())?;
-    let _ = (&app, &offer, &service);
     match action {
         #[cfg(target_os = "macos")]
         Action::Offer => {
             if !peer_status(&app, &endpoint).await?.receive {
                 return Err("所选设备暂不支持接收扩展画面。".into());
             }
-            source(&app, "offer", &endpoint.peer_id, None)?;
+            blocking(move || source(&app, "offer", &endpoint.peer_id, None)).await?;
             Ok(())
         }
         #[cfg(target_os = "macos")]
         Action::Stop => {
-            source(
-                &app,
-                "stop",
-                &endpoint.peer_id,
-                Some(offer_id(offer.as_deref())?),
-            )?;
+            let id = offer_id(offer.as_deref())?.to_owned();
+            blocking(move || source(&app, "stop", &endpoint.peer_id, Some(&id))).await?;
             Ok(())
         }
         #[cfg(any(target_os = "linux", windows))]
         Action::Accept => {
-            let id = offer_id(offer.as_deref())?;
-            let target = network::target(&app, &endpoint).map_err(|e| e.to_string())?;
+            let id = offer_id(offer.as_deref())?.to_owned();
+            let target = resolve_target(&app, &endpoint)
+                .await
+                .map_err(|e| e.to_string())?;
             let query = async {
                 transport::display_extension_peer(&target)
                     .await
                     .map_err(|e| e.to_string())
             };
             #[cfg(windows)]
-            let query = service.slot()?.while_open(query);
+            let query = app.state::<Service>().slot()?.while_open(query);
             let remote = query.await?;
-            if !remote.source || remote.offer.as_deref() != Some(id) {
+            if !remote.source || remote.offer.as_deref() != Some(id.as_str()) {
                 return Err("对方已结束这次扩展邀请。".into());
             }
             #[cfg(windows)]
-            {
-                service.accept(&app, &endpoint.peer_id, id, target.socket)
-            }
+            return blocking(move || {
+                app.state::<Service>()
+                    .accept(&app, &endpoint.peer_id, &id, target.socket)
+            })
+            .await;
             #[cfg(target_os = "linux")]
-            {
+            return blocking(move || {
                 let installation = crate::linux::runtime::installation(&app)?;
                 let script = installation.receiver.with_file_name("screen_extension.py");
                 if !script.is_file() || std::env::var_os("DISPLAY").is_none() {
                     return Err("接收副屏需要本机图形桌面和 X11 或 XWayland。".into());
                 }
-                service.accept(&script, &endpoint.peer_id, id)
-            }
+                app.state::<Service>()
+                    .accept(&script, &endpoint.peer_id, &id)
+            })
+            .await;
         }
         #[cfg(any(target_os = "linux", windows))]
-        Action::Detach => service.detach(&endpoint.peer_id, offer_id(offer.as_deref())?),
+        Action::Detach => {
+            let id = offer_id(offer.as_deref())?.to_owned();
+            blocking(move || app.state::<Service>().detach(&endpoint.peer_id, &id)).await
+        }
         _ => Err("本机暂不支持此屏幕扩展操作。".into()),
     }
 }
@@ -293,12 +345,50 @@ pub async fn display_extension_action(
 mod tests {
     use super::*;
     #[test]
+    fn unresponsive_receiver_is_reaped_on_detach_forget_shutdown_and_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("slow.py");
+        std::fs::write(&script, "import time\ntime.sleep(30)\n").unwrap();
+        for cleanup in ["detach", "forget", "shutdown", "drop"] {
+            let service = Service::default();
+            service.accept(&script, "a", "one").unwrap();
+            let pid = service
+                .current(None)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .process
+                .id();
+            let start = Instant::now();
+            match cleanup {
+                "detach" => service.detach("a", "one").unwrap(),
+                "forget" => service.forget("a"),
+                "shutdown" => {
+                    service.shutdown();
+                    service.shutdown();
+                    assert!(service.accept(&script, "a", "one").is_err());
+                }
+                _ => drop(service),
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            assert_eq!(
+                unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) },
+                -1
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        }
+    }
+
+    #[test]
     fn receiver_reports_transitions_only_to_its_owner_and_keeps_stdin_for_detach() {
         use std::io::Write;
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fixture.py");
-        std::fs::write(&script, "import os\nassert os.environ['PANEFERRY_DISPLAY_STATUS']=='1'\nwhile data := os.read(0, 1):\n    os.write(1, data)\n").unwrap();
+        std::fs::write(&script, "import os\nassert os.environ['PANEFERRY_DISPLAY_STATUS']=='1'\nwhile data := os.read(0, 1):\n    os.write(1, data)\nopen(__file__+'.exited', 'w').close()\n").unwrap();
         let service = Service::default();
         service.accept(&script, "a", "one").unwrap();
         assert_eq!(
@@ -325,16 +415,10 @@ mod tests {
             }
         }
         service.detach("a", "one").unwrap();
-        assert!(service
-            .receiver
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .process
-            .wait()
-            .unwrap()
-            .success());
+        assert!(
+            dir.path().join("fixture.py.exited").exists(),
+            "receiver should exit cleanly on stdin EOF"
+        );
         assert!(service.receiving("a").unwrap().is_none());
     }
 
@@ -386,11 +470,6 @@ mod tests {
             .stdin
             .is_some());
         service.detach("a", "one").unwrap();
-        service
-            .current(None)
-            .unwrap()
-            .as_mut()
-            .map(|r| r.process.wait().unwrap());
         assert!(service.current(None).unwrap().is_none());
     }
 }

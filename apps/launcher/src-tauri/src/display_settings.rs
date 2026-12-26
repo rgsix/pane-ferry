@@ -1,4 +1,5 @@
 //! Shared by manual launches, resumed sessions and automatic takeover.
+use crate::runtime::MutexExt;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, sync::Mutex};
 use tauri::Manager;
@@ -57,13 +58,13 @@ impl Service {
         }
     }
     pub fn mode(&self) -> PictureMode {
-        *self.mode.lock().unwrap()
+        *self.mode.lock_recover()
     }
     pub fn color(&self) -> VideoColor {
-        *self.color.lock().unwrap()
+        *self.color.lock_recover()
     }
     fn set_color(&self, mode: VideoColor) -> Result<(), String> {
-        let mut current = self.color.lock().unwrap();
+        let mut current = self.color.lock_recover();
         let path = self.path.with_file_name("display-video-color.json");
         let save = || -> std::io::Result<()> {
             if let Some(parent) = path.parent() {
@@ -78,7 +79,7 @@ impl Service {
         Ok(())
     }
     fn set(&self, mode: PictureMode) -> Result<(), String> {
-        let mut current = self.mode.lock().unwrap();
+        let mut current = self.mode.lock_recover();
         let save = || -> std::io::Result<()> {
             if let Some(parent) = self.path.parent() {
                 fs::create_dir_all(parent)?;

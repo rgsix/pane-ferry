@@ -1,4 +1,5 @@
 //! Only private, local IPC reaches device pairing and service management.
+use crate::runtime::MutexExt;
 use paneferry_transport::Target;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -72,10 +73,10 @@ fn exchange(app: &tauri::AppHandle, body: &Value) -> Result<Value, String> {
     }
     Ok(value)
 }
-pub fn ensure(app: &tauri::AppHandle) -> Result<(), String> {
-    let _lock = START.lock().unwrap();
-    if exchange(app, &json!({"op":"status"})).is_ok() {
-        return Ok(());
+fn ensure(app: &tauri::AppHandle) -> Result<Value, String> {
+    let _lock = START.lock_recover();
+    if let Ok(status) = exchange(app, &json!({"op":"status"})) {
+        return Ok(status);
     }
     let publisher = crate::local_node::publisher(app)?;
     let info = crate::local_node::info(app)?;
@@ -99,18 +100,23 @@ pub fn ensure(app: &tauri::AppHandle) -> Result<(), String> {
         .arg(crate::linux::runtime::installation(app)?.agent);
     let mut child = command.spawn().map_err(|_| "网络组件启动失败。")?;
     std::thread::spawn(move || {
-        let _ = child.wait();
+        if child.wait().is_err() {
+            eprintln!("网络组件进程回收失败。");
+        }
     });
     for _ in 0..40 {
-        if exchange(app, &json!({"op":"status"})).is_ok() {
-            return Ok(());
+        if let Ok(status) = exchange(app, &json!({"op":"status"})) {
+            return Ok(status);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     Err("网络组件启动失败，请检查 UDP 42424 端口是否已占用。".into())
 }
 pub fn manage(app: &tauri::AppHandle, body: Value) -> Result<Value, String> {
-    ensure(app)?;
+    let status = ensure(app)?;
+    if body["op"] == "status" {
+        return Ok(status);
+    }
     exchange(app, &body)
 }
 pub fn target(
@@ -119,9 +125,7 @@ pub fn target(
 ) -> Result<Target, paneferry_transport::Error> {
     device.validate()?;
     let id = &device.peer_id;
-    ensure(app).map_err(|_| paneferry_transport::Error::Connection)?;
-    let value = exchange(app, &json!({"op":"status"}))
-        .map_err(|_| paneferry_transport::Error::Connection)?;
+    let value = ensure(app).map_err(|_| paneferry_transport::Error::Connection)?;
     if !value["peers"]
         .as_array()
         .is_some_and(|peers| peers.iter().any(|p| p["device_id"] == *id))

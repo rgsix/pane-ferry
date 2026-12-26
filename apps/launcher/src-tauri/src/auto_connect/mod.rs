@@ -1,8 +1,6 @@
 mod policy;
-use crate::{
-    network::{self, Device},
-    LaunchResult,
-};
+use crate::runtime::{blocking, resolve_target, MutexExt};
+use crate::{network::Device, LaunchResult};
 use paneferry_transport::{self as transport, DesktopWindowInfo};
 pub use policy::{Mode, Rule};
 use serde::{Deserialize, Serialize};
@@ -114,13 +112,43 @@ pub struct Peer {
     pub gate: tokio::sync::Mutex<()>,
     data: Mutex<Data>,
     clock: Instant,
+    forgotten: tokio::sync::watch::Sender<bool>,
 }
 impl Peer {
+    fn new() -> Self {
+        Self {
+            gate: tokio::sync::Mutex::new(()),
+            data: Mutex::new(Data::default()),
+            clock: Instant::now(),
+            forgotten: tokio::sync::watch::Sender::default(),
+        }
+    }
+    pub fn check_active(&self) -> Result<(), transport::Error> {
+        if *self.forgotten.borrow() {
+            Err(transport::Error::PairingRequired)
+        } else {
+            Ok(())
+        }
+    }
+    async fn poll<F: std::future::Future<Output = ()>>(&self, mut tick: impl FnMut() -> F) {
+        let mut cancelled = self.forgotten.subscribe();
+        // Cancel both the sleep and any in-flight inventory/launch future.
+        tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|v| *v) => (),
+            _ = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tick().await;
+                }
+            } => (),
+        }
+    }
     fn now(&self) -> u64 {
         self.clock.elapsed().as_millis() as u64
     }
     pub fn manual(self: &Arc<Self>, request: &str, target: &str) -> Manual {
-        let mut data = self.data.lock().unwrap();
+        let mut data = self.data.lock_recover();
         data.waiting += 1;
         data.revision += 1;
         data.manual.insert(request.into(), target.into());
@@ -130,7 +158,7 @@ impl Peer {
         }
     }
     pub fn existing(&self, target: &str, session: Option<&str>) -> Option<LaunchResult> {
-        let data = self.data.lock().unwrap();
+        let data = self.data.lock_recover();
         let mut matches = data.hosts.iter().filter(|(id, host)| {
             session.map_or_else(
                 || {
@@ -158,7 +186,7 @@ impl Peer {
         })
     }
     pub fn register(&self, session: &str, source: Source, pid: u32, fps: u8) -> u64 {
-        let mut data = self.data.lock().unwrap();
+        let mut data = self.data.lock_recover();
         data.revision += 1;
         let registration = data.revision;
         data.hosts.insert(
@@ -174,10 +202,13 @@ impl Peer {
         registration
     }
     pub fn set_stop(&self, session: &str, registration: u64, stop: std::sync::mpsc::Sender<()>) {
-        if let Some(host) = self
-            .data
-            .lock()
-            .unwrap()
+        let mut data = self.data.lock_recover();
+        // A spawn_blocking already in progress can finish after cancellation.
+        if *self.forgotten.borrow() {
+            let _ = stop.send(());
+            return;
+        }
+        if let Some(host) = data
             .hosts
             .get_mut(session)
             .filter(|h| h.registration == registration)
@@ -186,7 +217,7 @@ impl Peer {
         }
     }
     fn disconnect_all(&self) {
-        let mut data = self.data.lock().unwrap();
+        let mut data = self.data.lock_recover();
         data.disconnecting = !data.hosts.is_empty();
         data.revision += 1;
         for host in data.hosts.values() {
@@ -196,7 +227,7 @@ impl Peer {
         }
     }
     pub fn closed(&self, session: &str, pid: u32, registration: u64) {
-        let mut data = self.data.lock().unwrap();
+        let mut data = self.data.lock_recover();
         if !data
             .hosts
             .get(session)
@@ -217,13 +248,13 @@ impl Peer {
         data.planner.dismiss(&ids, session, self.now());
     }
     pub async fn baseline(&self, app: &tauri::AppHandle, endpoint: &Device) {
-        if self.data.lock().unwrap().planner.armed {
+        if self.data.lock_recover().planner.armed {
             return;
         }
-        if let Ok(target) = network::target(app, endpoint) {
+        if let Ok(target) = resolve_target(app, endpoint).await {
             if let Ok(snapshot) = transport::desktop_windows(&target).await {
                 if snapshot.unavailable_reason.is_none() {
-                    let mut data = self.data.lock().unwrap();
+                    let mut data = self.data.lock_recover();
                     data.planner.baseline(&snapshot.windows);
                     data.windows = snapshot.windows;
                 }
@@ -237,26 +268,27 @@ pub struct Manual {
 }
 impl Manual {
     pub fn resolve(&self) {
-        self.peer.data.lock().unwrap().manual.remove(&self.request);
+        self.peer.data.lock_recover().manual.remove(&self.request);
     }
 }
 impl Drop for Manual {
     fn drop(&mut self) {
         // An interrupted/unknown launch keeps its target reserved until the
         // same idempotent request is resolved. It cannot be stolen by a scan.
-        self.peer.data.lock().unwrap().waiting -= 1;
+        self.peer.data.lock_recover().waiting -= 1;
     }
 }
 
 pub struct Service {
     path: PathBuf,
     settings: Mutex<Settings>,
+    writes: Mutex<()>,
     peers: Mutex<HashMap<String, Arc<Peer>>>,
     settings_warning: Mutex<String>,
 }
 impl Service {
     pub fn start(&self, app: &tauri::AppHandle) {
-        let devices = self.settings.lock().unwrap().devices.clone();
+        let devices = self.settings.lock_recover().devices.clone();
         for device in devices.into_iter().filter(|d| d.enabled) {
             self.peer(
                 app,
@@ -268,21 +300,20 @@ impl Service {
     }
     fn takeover(&self, peer_id: &str) -> Option<DevicePreference> {
         self.settings
-            .lock()
-            .unwrap()
+            .lock_recover()
             .devices
             .iter()
             .find(|d| d.peer_id == peer_id && d.enabled)
             .cloned()
     }
     pub fn configured_for(&self, peer_id: &str, application_key: &str) -> bool {
-        self.settings.lock().unwrap().rules.iter().any(|p| {
+        self.settings.lock_recover().rules.iter().any(|p| {
             p.peer_id == peer_id && p.application_key == application_key && p.rule.mode != Mode::Off
         })
     }
     pub async fn prepare_baseline(&self, app: &tauri::AppHandle, endpoint: &Device, peer: &Peer) {
         {
-            let mut data = peer.data.lock().unwrap();
+            let mut data = peer.data.lock_recover();
             if self.active_rules(&endpoint.peer_id, &data).is_empty() {
                 data.planner.disarm();
             }
@@ -292,6 +323,7 @@ impl Service {
     pub fn open(path: PathBuf) -> Self {
         Self::load(path.clone()).unwrap_or_else(|error| Self {
             path,
+            writes: Mutex::new(()),
             settings: Mutex::new(Settings::default()),
             peers: Mutex::new(HashMap::new()),
             settings_warning: Mutex::new(format!("{error} 自动接入已停用，请重新保存设置。")),
@@ -337,30 +369,47 @@ impl Service {
         };
         Ok(Self {
             path,
+            writes: Mutex::new(()),
             settings: Mutex::new(settings),
             peers: Mutex::new(HashMap::new()),
             settings_warning: Mutex::new(String::new()),
         })
     }
     pub fn peer(&self, app: &tauri::AppHandle, endpoint: &Device) -> Arc<Peer> {
-        let mut peers = self.peers.lock().unwrap();
+        let mut peers = self.peers.lock_recover();
         if let Some(peer) = peers.get(&endpoint.peer_id) {
             return peer.clone();
         }
-        let peer = Arc::new(Peer {
-            gate: tokio::sync::Mutex::new(()),
-            data: Mutex::new(Data::default()),
-            clock: Instant::now(),
-        });
+        let peer = Arc::new(Peer::new());
         peers.insert(endpoint.peer_id.clone(), peer.clone());
         let (handle, device, worker) = (app.clone(), endpoint.clone(), peer.clone());
         tauri::async_runtime::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                tick(&handle, &device, &worker).await;
-            }
+            worker.poll(|| tick(&handle, &device, &worker)).await;
         });
         peer
+    }
+    pub fn forget(&self, peer_id: &str) {
+        let peer = self.peers.lock_recover().remove(peer_id);
+        if let Some(peer) = peer {
+            peer.forgotten.send_replace(true);
+            peer.disconnect_all();
+        }
+        // Never re-arm takeover on the next launcher start. Even a failed
+        // persistence operation must leave the revoked device inactive now.
+        let _write = self.writes.lock_recover();
+        let next = {
+            let mut settings = self.settings.lock_recover();
+            let before = (settings.devices.len(), settings.rules.len());
+            settings.devices.retain(|d| d.peer_id != peer_id);
+            settings.rules.retain(|p| p.peer_id != peer_id);
+            if before == (settings.devices.len(), settings.rules.len()) {
+                return;
+            }
+            settings.clone()
+        };
+        if self.persist(&next).is_err() {
+            eprintln!("撤销配对后清理自动接入设置失败。");
+        }
     }
     fn active_rules(&self, peer_id: &str, data: &Data) -> Vec<Rule> {
         self.rules_for(peer_id, data, false)
@@ -376,8 +425,7 @@ impl Service {
             }];
         }
         self.settings
-            .lock()
-            .unwrap()
+            .lock_recover()
             .rules
             .iter()
             .filter(|p| {
@@ -395,24 +443,23 @@ impl Service {
         let takeover_enabled = self.takeover(peer_id).is_some();
         let rules = self
             .settings
-            .lock()
-            .unwrap()
+            .lock_recover()
             .rules
             .iter()
             .filter(|p| p.peer_id == peer_id)
             .cloned()
             .collect();
-        let peers = self.peers.lock().unwrap();
+        let peers = self.peers.lock_recover();
         let Some(peer) = peers.get(peer_id) else {
             return Status {
                 rules,
                 connected_applications: vec![],
-                warning: self.settings_warning.lock().unwrap().clone(),
+                warning: self.settings_warning.lock_recover().clone(),
                 takeover_enabled,
                 managed_windows: 0,
             };
         };
-        let data = peer.data.lock().unwrap();
+        let data = peer.data.lock_recover();
         let mut connected: Vec<_> = data
             .hosts
             .iter()
@@ -431,33 +478,40 @@ impl Service {
             } else if let Some(message) = data.connection_failures.values().next() {
                 message.clone()
             } else {
-                self.settings_warning.lock().unwrap().clone()
+                self.settings_warning.lock_recover().clone()
             },
         }
     }
-    fn save(&self, preference: Preference) -> Result<(), String> {
+    fn save(&self, peer: &Peer, preference: Preference) -> Result<(), String> {
         preference.validate()?;
-        self.update(|next| {
+        self.update(peer, |next| {
             next.rules.retain(|p| {
                 p.peer_id != preference.peer_id || p.application_key != preference.application_key
             });
             next.rules.push(preference);
         })
     }
-    fn save_device(&self, device: DevicePreference) -> Result<(), String> {
+    fn save_device(&self, peer: &Peer, device: DevicePreference) -> Result<(), String> {
         device.validate()?;
-        self.update(|next| {
+        self.update(peer, |next| {
             next.devices.retain(|d| d.peer_id != device.peer_id);
             next.devices.push(device);
         })
     }
-    fn update(&self, update: impl FnOnce(&mut Settings)) -> Result<(), String> {
-        let mut current = self.settings.lock().unwrap();
-        let mut next = current.clone();
+    fn update(&self, peer: &Peer, update: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        let _write = self.writes.lock_recover();
+        peer.check_active().map_err(|e| e.to_string())?;
+        let mut next = self.settings.lock_recover().clone();
         update(&mut next);
         if next.rules.len() > 256 || next.devices.len() > 64 {
             return Err("自动接入设置已达到上限。".into());
         }
+        self.persist(&next)?;
+        *self.settings.lock_recover() = next;
+        self.settings_warning.lock_recover().clear();
+        Ok(())
+    }
+    fn persist(&self, next: &Settings) -> Result<(), String> {
         let parent = self.path.parent().ok_or("设置目录无效。")?;
         paneferry_platform::storage::private_directory(parent).map_err(|_| "无法创建设置目录。")?;
         let temp = parent.join(format!(".auto-connect-{}.tmp", uuid::Uuid::new_v4()));
@@ -475,8 +529,6 @@ impl Service {
             let _ = fs::remove_file(temp);
             return Err("自动接入设置保存失败。".into());
         }
-        *current = next;
-        self.settings_warning.lock().unwrap().clear();
         Ok(())
     }
 }
@@ -485,6 +537,15 @@ impl Service {
 pub fn automatic_window_status(app: tauri::AppHandle, endpoint: Device) -> Result<Status, String> {
     endpoint.validate().map_err(|e| e.to_string())?;
     Ok(app.state::<Service>().status(&endpoint.peer_id))
+}
+
+async fn save_device(
+    app: &tauri::AppHandle,
+    peer: &Arc<Peer>,
+    setting: DevicePreference,
+) -> Result<(), String> {
+    let (app, peer) = (app.clone(), peer.clone());
+    blocking(move || app.state::<Service>().save_device(&peer, setting)).await
 }
 
 #[tauri::command]
@@ -498,13 +559,14 @@ pub async fn set_device_window_takeover(
     let service = app.state::<Service>();
     let peer = service.peer(&app, &endpoint);
     let _gate = peer.gate.lock().await;
-    service.save_device(DevicePreference {
+    let setting = DevicePreference {
         peer_id: endpoint.peer_id.clone(),
         enabled,
         video_fps,
-    })?;
+    };
+    save_device(&app, &peer, setting).await?;
     {
-        let mut data = peer.data.lock().unwrap();
+        let mut data = peer.data.lock_recover();
         data.planner.set_takeover(enabled);
         data.revision += 1;
     }
@@ -520,11 +582,12 @@ pub async fn disconnect_device_windows(
     let service = app.state::<Service>();
     let peer = service.peer(&app, &endpoint);
     let _gate = peer.gate.lock().await;
-    service.save_device(DevicePreference {
+    let setting = DevicePreference {
         peer_id: endpoint.peer_id.clone(),
         enabled: false,
         video_fps: 30,
-    })?;
+    };
+    save_device(&app, &peer, setting).await?;
     peer.disconnect_all();
     Ok(service.status(&endpoint.peer_id))
 }
@@ -545,15 +608,16 @@ pub async fn set_automatic_window_rule(
             .prepare_baseline(&app, &endpoint, &peer)
             .await;
     }
-    app.state::<Service>().save(preference)?;
-    peer.data.lock().unwrap().revision += 1;
+    let (handle, owner) = (app.clone(), peer.clone());
+    blocking(move || handle.state::<Service>().save(&owner, preference)).await?;
+    peer.data.lock_recover().revision += 1;
     Ok(app.state::<Service>().status(&endpoint.peer_id))
 }
 
 async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>) {
     let service = app.state::<Service>();
     let revision = {
-        let mut data = peer.data.lock().unwrap();
+        let mut data = peer.data.lock_recover();
         data.planner
             .set_takeover(service.takeover(&endpoint.peer_id).is_some());
         if data.disconnecting && data.hosts.is_empty() {
@@ -571,10 +635,10 @@ async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>) {
         }
         data.revision
     };
-    let target = match network::target(app, endpoint) {
+    let target = match resolve_target(app, endpoint).await {
         Ok(target) => target,
         Err(error) => {
-            peer.data.lock().unwrap().warning = error.to_string();
+            peer.data.lock_recover().warning = error.to_string();
             return;
         }
     };
@@ -585,7 +649,7 @@ async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>) {
     let (snapshot, sessions) = match (snapshot, sessions) {
         (Ok(w), Ok(s)) if w.unavailable_reason.is_none() => (w, s),
         _ => {
-            peer.data.lock().unwrap().warning = "自动接入暂时无法读取远端窗口，正在重试。".into();
+            peer.data.lock_recover().warning = "自动接入暂时无法读取远端窗口，正在重试。".into();
             return;
         }
     };
@@ -595,7 +659,7 @@ async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>) {
         return;
     };
     let candidate = {
-        let mut data = peer.data.lock().unwrap();
+        let mut data = peer.data.lock_recover();
         if data.waiting > 0 || data.revision != revision {
             return;
         }
@@ -655,6 +719,7 @@ async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>) {
     // The operation gate covers selection, preparation and host registration.
     // A manual request arriving now reuses this exact session after the gate.
     let result = crate::launch_connected(
+        peer,
         app.clone(),
         endpoint.clone(),
         window.id.clone(),
@@ -669,7 +734,7 @@ async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>) {
         background,
     )
     .await;
-    let mut data = peer.data.lock().unwrap();
+    let mut data = peer.data.lock_recover();
     match result {
         Ok(_) => {
             data.planner.finish(&window.id, false, peer.now());
@@ -757,12 +822,86 @@ mod tests {
         assert!(service.status("device").warning.is_empty());
     }
     fn peer() -> Arc<Peer> {
-        Arc::new(Peer {
-            gate: tokio::sync::Mutex::new(()),
-            data: Mutex::new(Data::default()),
-            clock: Instant::now(),
-        })
+        Arc::new(Peer::new())
     }
+    #[tokio::test]
+    async fn forget_cancels_inflight_poll_and_retires_only_the_revoked_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.json");
+        let service = Service::open(path.clone());
+        let id = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let revoked = peer();
+        let kept = peer();
+        for (id, peer) in [(&id, &revoked), (&other, &kept)] {
+            service
+                .peers
+                .lock()
+                .unwrap()
+                .insert(id.clone(), peer.clone());
+            service
+                .save_device(
+                    peer,
+                    DevicePreference {
+                        peer_id: id.clone(),
+                        enabled: true,
+                        video_fps: 30,
+                    },
+                )
+                .unwrap();
+        }
+        let worker = revoked.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let ready = started.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .poll(|| {
+                    ready.notify_one();
+                    std::future::pending()
+                })
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        service.forget(&id);
+        service.forget(&id);
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!service.peers.lock().unwrap().contains_key(&id));
+        assert!(kept.check_active().is_ok());
+        assert!(revoked.check_active().is_err());
+        let loaded = Service::load(path).unwrap();
+        assert!(loaded.takeover(&id).is_none());
+        assert!(loaded.takeover(&other).is_some());
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let registration = revoked.register(
+            "late",
+            Source {
+                application_key: "app".into(),
+                target_id: "window".into(),
+            },
+            12,
+            30,
+        );
+        revoked.set_stop("late", registration, stop);
+        stopped.try_recv().unwrap();
+    }
+
+    #[tokio::test]
+    async fn already_forgotten_peer_never_starts_polling() {
+        let p = peer();
+        p.forgotten.send_replace(true);
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            p.poll(|| async { panic!("unexpected tick") }),
+        )
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn host_reuse_is_session_scoped_and_closing_one_host_preserves_the_other() {
         let p = peer();
@@ -829,15 +968,18 @@ mod tests {
         let peer_id = uuid::Uuid::new_v4().to_string();
         for key in ["gpt", "idea"] {
             service
-                .save(Preference {
-                    peer_id: peer_id.clone(),
-                    application_key: key.into(),
-                    name: key.into(),
-                    rule: Rule {
-                        mode: Mode::All,
-                        applications: vec![],
+                .save(
+                    &peer(),
+                    Preference {
+                        peer_id: peer_id.clone(),
+                        application_key: key.into(),
+                        name: key.into(),
+                        rule: Rule {
+                            mode: Mode::All,
+                            applications: vec![],
+                        },
                     },
-                })
+                )
                 .unwrap();
         }
         let loaded = Service::load(path).unwrap();
@@ -920,11 +1062,14 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let service = Service::load(path.clone()).unwrap();
         service
-            .save_device(DevicePreference {
-                peer_id: id.clone(),
-                enabled: true,
-                video_fps: 30,
-            })
+            .save_device(
+                &peer(),
+                DevicePreference {
+                    peer_id: id.clone(),
+                    enabled: true,
+                    video_fps: 30,
+                },
+            )
             .unwrap();
         let loaded = Service::load(path.clone()).unwrap();
         let data = Data::default();
@@ -935,21 +1080,27 @@ mod tests {
         assert!(loaded.status(&id).takeover_enabled);
         assert_eq!(loaded.takeover(&id).unwrap().video_fps, 30);
         loaded
-            .save_device(DevicePreference {
-                peer_id: id.clone(),
-                enabled: false,
-                video_fps: 30,
-            })
+            .save_device(
+                &peer(),
+                DevicePreference {
+                    peer_id: id.clone(),
+                    enabled: false,
+                    video_fps: 30,
+                },
+            )
             .unwrap();
         assert!(!loaded.status(&id).takeover_enabled);
         assert_eq!(loaded.status(&id).rules[0].rule, legacy[0].rule);
         let before = fs::read(&path).unwrap();
         assert!(loaded
-            .save_device(DevicePreference {
-                peer_id: id.clone(),
-                enabled: true,
-                video_fps: 90
-            })
+            .save_device(
+                &peer(),
+                DevicePreference {
+                    peer_id: id.clone(),
+                    enabled: true,
+                    video_fps: 90
+                }
+            )
             .is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
         fs::remove_dir_all(dir).unwrap();
