@@ -23,29 +23,83 @@ final class H264Decoder {
         if let session = session { VTDecompressionSessionInvalidate(session) }
         session = nil; format = nil; sps.removeAll(); pps.removeAll(); hardwareAccelerated = false
     }
-    static func nalUnits(_ data: Data) throws -> [Data] {
-        let bytes = [UInt8](data)
-        guard bytes.count >= 4 else { throw VideoDecodeError.invalidFrame }
-        var starts: [(Int, Int)] = []
-        var index = 0
-        while index + 2 < bytes.count {
-            if bytes[index] == 0 && bytes[index + 1] == 0 {
-                if bytes[index + 2] == 1 { starts.append((index, 3)); index += 3; continue }
-                if index + 3 < bytes.count && bytes[index + 2] == 0 && bytes[index + 3] == 1 {
-                    starts.append((index, 4)); index += 4; continue
+    // Return byte offsets into the original Annex B access unit. Only the
+    // parameter sets outlive this decode, so they alone need owned Data.
+    static func nalUnits(_ data: Data) throws -> [Range<Int>] {
+        try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            guard bytes.count >= 4 else { throw VideoDecodeError.invalidFrame }
+            var units: [Range<Int>] = []
+            var begin = 0, index = 0
+            func appendUnit(endingAt end: Int) throws {
+                guard end > begin, bytes[begin] & 0x80 == 0, units.count < 1024 else {
+                    throw VideoDecodeError.invalidFrame
                 }
+                units.append(begin..<end)
             }
-            index += 1
+            while index + 2 < bytes.count {
+                guard bytes[index] == 0, bytes[index + 1] == 0 else { index += 1; continue }
+                let prefix: Int
+                if bytes[index + 2] == 1 { prefix = 3 }
+                else if index + 3 < bytes.count && bytes[index + 2] == 0 && bytes[index + 3] == 1 { prefix = 4 }
+                else { index += 1; continue }
+                if begin != 0 { try appendUnit(endingAt: index) }
+                else if index != 0 { throw VideoDecodeError.invalidFrame }
+                index += prefix
+                begin = index
+            }
+            guard begin > 0 else { throw VideoDecodeError.invalidFrame }
+            try appendUnit(endingAt: bytes.count)
+            return units
         }
-        guard starts.first?.0 == 0, starts.count <= 1024 else { throw VideoDecodeError.invalidFrame }
-        var units: [Data] = []
-        for (number, start) in starts.enumerated() {
-            let begin = start.0 + start.1
-            let end = number + 1 < starts.count ? starts[number + 1].0 : bytes.count
-            guard end > begin, bytes[begin] & 0x80 == 0 else { throw VideoDecodeError.invalidFrame }
-            units.append(Data(bytes[begin..<end]))
+    }
+    private func sampleBlock(_ data: Data) throws -> CMBlockBuffer {
+        var units = try Self.nalUnits(data)
+        var nextSPS: Data?, nextPPS: Data?
+        var size = 0, hasPicture = false
+        try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            units.removeAll { range in
+                switch bytes[range.lowerBound] & 31 {
+                case 7:
+                    if nextSPS == nil { nextSPS = Data(bytes[range]) }
+                    return true
+                case 8:
+                    if nextPPS == nil { nextPPS = Data(bytes[range]) }
+                    return true
+                case 9: return true
+                case 1, 5: hasPicture = true
+                default: break
+                }
+                size += 4 + range.count
+                return false
+            }
+            guard hasPicture else { throw VideoDecodeError.invalidFrame }
         }
-        return units
+        let newSPS = nextSPS ?? sps, newPPS = nextPPS ?? pps
+        guard !newSPS.isEmpty, !newPPS.isEmpty else { throw VideoDecodeError.invalidFrame }
+        if newSPS != sps || newPPS != pps {
+            reset(); sps = newSPS; pps = newPPS
+        }
+        var block: CMBlockBuffer?
+        var status = CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil,
+            blockLength: size, blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+            offsetToData: 0, dataLength: size, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+        guard status == noErr, let block else { throw VideoDecodeError.decoder(status) }
+        var pointer: UnsafeMutablePointer<Int8>?, contiguous = 0
+        status = CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &contiguous,
+            totalLengthOut: nil, dataPointerOut: &pointer)
+        guard status == noErr, let pointer, contiguous == size else { throw VideoDecodeError.decoder(status) }
+        // Write length-prefixed AVCC directly into CoreMedia-owned memory.
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var destination = UnsafeMutableRawPointer(pointer)
+            for range in units {
+                var length = UInt32(range.count).bigEndian
+                withUnsafeBytes(of: &length) { destination.copyMemory(from: $0.baseAddress!, byteCount: 4) }
+                destination += 4
+                destination.copyMemory(from: bytes.baseAddress! + range.lowerBound, byteCount: range.count)
+                destination += range.count
+            }
+        }
+        return block
     }
     func decode(_ data: Data, streamID: UInt64, width: Int, height: Int, encodedWidth: Int, encodedHeight: Int) throws -> CGImage? {
         try decodeFrame(data, streamID: streamID, width: width, height: height, encodedWidth: encodedWidth, encodedHeight: encodedHeight)?.image
@@ -56,40 +110,14 @@ final class H264Decoder {
               data.count <= 12 * 1024 * 1024 else { throw VideoDecodeError.invalidFrame }
         if stream != streamID { reset(); stream = streamID; color = colorMode }
         guard color == colorMode else { throw VideoDecodeError.invalidFrame }
-        let units = try Self.nalUnits(data)
-        let nextSPS: Data = units.first(where: { $0.first.map { $0 & 31 == 7 } ?? false }) ?? sps
-        let nextPPS: Data = units.first(where: { $0.first.map { $0 & 31 == 8 } ?? false }) ?? pps
-        guard !nextSPS.isEmpty, !nextPPS.isEmpty else { throw VideoDecodeError.invalidFrame }
-        if session == nil || nextSPS != sps || nextPPS != pps {
-            reset(); sps = nextSPS; pps = nextPPS
-            try createSession(encodedWidth: encodedWidth, encodedHeight: encodedHeight)
-        }
+        let block = try sampleBlock(data)
+        if session == nil { try createSession(encodedWidth: encodedWidth, encodedHeight: encodedHeight) }
         guard let format = format, let session = session else { throw VideoDecodeError.invalidFrame }
         let dimensions = CMVideoFormatDescriptionGetDimensions(format)
         guard dimensions.width == encodedWidth, dimensions.height == encodedHeight else { throw VideoDecodeError.invalidFrame }
-        var accessUnit = Data()
-        var hasPicture = false
-        for unit in units {
-            let type = unit[unit.startIndex] & 31
-            if type == 7 || type == 8 || type == 9 { continue }
-            if type == 1 || type == 5 { hasPicture = true }
-            var length = UInt32(unit.count).bigEndian
-            withUnsafeBytes(of: &length) { accessUnit.append(contentsOf: $0) }
-            accessUnit.append(unit)
-        }
-        guard hasPicture else { throw VideoDecodeError.invalidFrame }
-        var block: CMBlockBuffer?
-        var status = CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil,
-            blockLength: accessUnit.count, blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
-            offsetToData: 0, dataLength: accessUnit.count, flags: 0, blockBufferOut: &block)
-        guard status == noErr, let block = block else { throw VideoDecodeError.decoder(status) }
-        status = accessUnit.withUnsafeBytes { bytes in
-            CMBlockBufferReplaceDataBytes(with: bytes.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: bytes.count)
-        }
-        guard status == noErr else { throw VideoDecodeError.decoder(status) }
         var sample: CMSampleBuffer?
-        var size = accessUnit.count
-        status = CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
+        var size = CMBlockBufferGetDataLength(block)
+        var status = CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
             sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil, sampleSizeEntryCount: 1,
             sampleSizeArray: &size, sampleBufferOut: &sample)
         guard status == noErr, let sample = sample else { throw VideoDecodeError.decoder(status) }
@@ -133,10 +161,10 @@ final class H264Decoder {
         let result = VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: format,
             decoderSpecification: specification as CFDictionary, imageBufferAttributes: attributes as CFDictionary,
             outputCallback: &callback, decompressionSessionOut: &session)
-        guard result == noErr else { throw VideoDecodeError.decoder(result) }
+        guard result == noErr, let session else { throw VideoDecodeError.decoder(result) }
+        VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         var accelerated: Unmanaged<CFTypeRef>?
-        if let session = session,
-           VTSessionCopyProperty(session, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+        if VTSessionCopyProperty(session, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
                                  allocator: kCFAllocatorDefault, valueOut: &accelerated) == noErr {
             hardwareAccelerated = accelerated?.takeRetainedValue() as? Bool ?? false
         }

@@ -14,7 +14,7 @@ p=pathlib.Path(__file__).parent
 w={'window_id':1,'width':2,'height':2,'geometry_revision':1,'visible':True}
 def send(o): o['version']=1; print(json.dumps(o),flush=True)
 send({'type':'session.snapshot','windows':[w],'clipboard_click':True})
-send(dict({k:v for k,v in w.items() if k!='visible'},type='frame',codec='h264',stream_id=1,encoded_width=2,encoded_height=2,data='AA==',frame_id=1))
+send(dict({k:v for k,v in w.items() if k!='visible'},type='frame',codec='h264',stream_id=1,encoded_width=2,encoded_height=2,data='AAAA'*262144,frame_id=1))
 end=time.monotonic()+3
 while not (p/'decoding').exists() and time.monotonic()<end: time.sleep(.01)
 send({'type':'clipboard.data','text':'fixture'})

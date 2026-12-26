@@ -103,8 +103,8 @@ struct H264OnlySmoke {
         adaptive.pendingVideoFeedbackID = 42
         adaptive.pump()
         precondition(adaptiveSent.count == count, "feedback should be rate limited")
-        adaptive.lastVideoFeedback = ProcessInfo.processInfo.systemUptime - 0.1
-        adaptive.pump()
+        // No incoming events or heartbeat can help deliver this last credit.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         precondition(adaptiveSent.last?["frame_id"] as? UInt64 == 42, "the final still frame must be acknowledged")
         func report(_ id: UInt64) -> VideoFeedbackTiming {
             let now = DispatchTime.now().uptimeNanoseconds
@@ -166,7 +166,7 @@ struct H264OnlySmoke {
         host.surface.frameWasPresented(host.surface.displayFrame!)
         precondition(adaptiveSent.count == beforePresentation + 1, "a redraw cannot return duplicate credit")
         Thread.sleep(forTimeInterval: 2.1)
-        adaptive.pump()
+        adaptive.refreshStatus()
         precondition(host.window.subtitle.contains("近 2 秒未收到新画面"), "an idle source must not retain an old fps")
         adaptive.windows.removeValue(forKey: host.id)
         host.closeLocally()

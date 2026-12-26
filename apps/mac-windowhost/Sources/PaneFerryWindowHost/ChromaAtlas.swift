@@ -75,6 +75,11 @@ final class ChromaAtlas {
         return GPU(device: device, queue: queue, pipeline: pipeline)
     }()
     private var cache: CVMetalTextureCache?
+    private var framesSinceFlush = 0
+    private func flushTextures() {
+        if let cache { CVMetalTextureCacheFlush(cache, 0) }
+        framesSinceFlush = 0
+    }
     private var pool: CVPixelBufferPool?
     private var poolWidth = 0, poolHeight = 0
     private var gpuFailed = false
@@ -94,6 +99,7 @@ final class ChromaAtlas {
             let status = CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &next)
             guard status == kCVReturnSuccess, let next = next else { throw VideoDecodeError.decoder(status) }
             pool = next; poolWidth = width; poolHeight = height
+            flushTextures()
         }
         var buffer: CVPixelBuffer?
         let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool!, &buffer)
@@ -101,9 +107,12 @@ final class ChromaAtlas {
         if !gpuFailed, let gpu = Self.gpu {
             do {
                 try render(input, into: buffer, gpu: gpu, lumaV: colorMode.usesLumaPlanes(width: width, height: height))
+                framesSinceFlush += 1
+                if framesSinceFlush >= 120 { flushTextures() }
                 return buffer
             } catch {
                 gpuFailed = true
+                cache = nil
                 fputs("PF_COLOR unpack=cpu fallback_from=metal\n", stderr)
             }
         }

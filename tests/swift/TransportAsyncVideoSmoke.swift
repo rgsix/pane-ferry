@@ -6,6 +6,7 @@ import AppKit
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
         let host = RWPTransport(decode: { job in
             if job.data.first == 0 {
+                precondition(job.data.count == 3 * 262144, "fragmented base64 must survive cursor compaction")
                 try Data().write(to: directory.appendingPathComponent("decoding"))
                 entered.signal(); _ = release.wait(timeout: .now() + 5)
             }

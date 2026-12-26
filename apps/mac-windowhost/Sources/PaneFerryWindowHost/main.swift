@@ -219,6 +219,7 @@ final class RWPTransport {
     }
     private func readLoop() {
         var buffer = Data()
+        var read = 0, scanned = 0
         var videoPixels: [UInt32: Int] = [:]
         var members=Set<UInt32>()
         do {
@@ -227,13 +228,14 @@ final class RWPTransport {
                 let chunk = try readPipeChunk(from: output.fileHandleForReading)
                 if chunk.isEmpty { break }
                 buffer.append(chunk)
-                while let newline = buffer.firstIndex(of: 10) {
-                    let length = buffer.distance(from: buffer.startIndex, to: newline)
-                    guard length <= maximumLine else { throw HostError.message("协议消息过大") }
-                    let line = buffer.prefix(upTo: newline)
-                    buffer.removeSubrange(buffer.startIndex...newline)
+                // Each byte is searched once, even for multi-megabyte video lines.
+                while let newline = buffer[scanned...].firstIndex(of: 10) {
+                    guard newline - read <= maximumLine else { throw HostError.message("协议消息过大") }
+                    let line = buffer[read..<newline]
+                    read = newline + 1
+                    scanned = read
                     if line.isEmpty { continue }
-                    guard let object = try JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                    guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any],
                           object["type"] is String,
                           unsignedInteger(object["version"]) == 1 else { throw HostError.message("RWP 协议格式或版本错误") }
                     let allowedTypes: Set<String> = ["hello", "error", "video.ready", "video.activity.changed", "input.authorization", "session.started", "session.snapshot", "session.exited", "window.created", "window.metadata", "window.destroyed", "frame", "clipboard.data", "clipboard.bundle", "clipboard.click.result"]
@@ -283,7 +285,15 @@ final class RWPTransport {
                         try enqueue(Incoming(object: object, image: nil))
                     }
                 }
-                guard buffer.count <= maximumLine else { throw HostError.message("协议消息未终止或过大") }
+                scanned = buffer.endIndex
+                guard scanned - read <= maximumLine else { throw HostError.message("协议消息未终止或过大") }
+                if read == scanned {
+                    buffer.removeAll(keepingCapacity: true)
+                    read = 0; scanned = 0
+                } else if read >= 65_536 {
+                    buffer = Data(buffer[read...])
+                    scanned -= read; read = 0
+                }
             }
             // A network interruption may truncate the final frame. Resume from
             // a fresh snapshot instead of treating that as a protocol upgrade.
@@ -355,7 +365,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var networkMonitor: NWPathMonitor?
     var terminationSignal: DispatchSourceSignal?
     let launchRequestID = UUID().uuidString
-    var poll: Timer?
+    var statusTimer: Timer?
+    private var feedbackTimer: Timer?
     var statusItem: NSStatusItem?
     var rateMenuItem: NSMenuItem?
     var rateChoices: [NSMenuItem] = []
@@ -367,7 +378,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var sentVideoActivity: VideoActivity?
     var videoActivityTimer: Timer?
     var lastVideoFeedback: TimeInterval = 0
-    var lastFrameRateRefresh: TimeInterval = 0
     var pendingVideoFeedbackID: UInt64?
     var pendingVideoFeedbackTiming: VideoFeedbackTiming?
     let controllerClipboard: NSPasteboard
@@ -454,11 +464,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if managesApplication {
             installMenu()
             statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-            statusItem?.button?.title = "PaneFerry · 连接中"; statusItem?.menu = menu.copy() as? NSMenu
+            setStatusTitle("PaneFerry · 连接中"); statusItem?.menu = menu.copy() as? NSMenu
         }
         startConnection()
-        let timer = Timer(timeInterval: 1.0 / 90.0, repeats: true) { [weak self] _ in self?.pump() }
-        RunLoop.main.add(timer, forMode: .common); poll = timer
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refreshStatus() }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common); statusTimer = timer
         let monitor = NWPathMonitor(); networkMonitor = monitor
         monitor.pathUpdateHandler = { [weak self] path in
             DispatchQueue.main.async {
@@ -591,35 +602,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             else { stopRecovery(); alert(error.message, key: "transport:\(error.message)") }
         }
         flushVideoFeedback()
-        let now = ProcessInfo.processInfo.systemUptime
-        if now - lastFrameRateRefresh >= 1 {
-            lastFrameRateRefresh = now
-            if ready && connected && !stopping { networkLatency.refresh() }
-            for host in windows.values {
-                host.networkLatency = ready && connected && !stopping ? networkLatency.state : .unavailable
-                host.updateSubtitle()
-            }
+    }
+    func refreshStatus() {
+        guard ready, connected, !recovering, !stopping else { return }
+        networkLatency.refresh()
+        let latency = networkLatency.state
+        for host in windows.values {
+            host.networkLatency = latency
+            host.updateSubtitle()
         }
     }
-    // Return display credit at presentation, rather than adding a 50 ms batch
-    // delay to a six-frame publisher window. Coalesce bursts (e.g. after a
-    // network stall); pump() still delivers the final held ACK on a still image.
+    // Return credit at presentation. A burst needs only one deadline, even
+    // when no more frames or transport events follow the last presentation.
     func flushVideoFeedback(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        guard !stopping else { return }
-        if let id = pendingVideoFeedbackID, connected {
-            if lastVideoFeedback == 0 || now - lastVideoFeedback >= 1.0 / 120.0 {
-                pendingVideoFeedbackID = nil
-                lastVideoFeedback = now
-                var feedback: [String: Any] = ["type": "video.feedback", "frame_id": id]
-                if capabilities.contains("video.feedback.timing.v1"),
-                   let timing = pendingVideoFeedbackTiming, timing.frameID == id,
-                   let value = timing.wire(at: DispatchTime.now().uptimeNanoseconds) {
-                    feedback["timing"] = value
-                }
-                pendingVideoFeedbackTiming = nil
-                send(feedback)
+        guard !stopping, connected, let id = pendingVideoFeedbackID else { return }
+        let remaining = 1.0 / 120.0 - (now - lastVideoFeedback)
+        if lastVideoFeedback != 0 && remaining > 0 {
+            guard feedbackTimer == nil else { return }
+            let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
+                self?.feedbackTimer = nil
+                self?.flushVideoFeedback()
             }
+            feedbackTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+            return
         }
+        feedbackTimer?.invalidate(); feedbackTimer = nil
+        pendingVideoFeedbackID = nil
+        lastVideoFeedback = now
+        var feedback: [String: Any] = ["type": "video.feedback", "frame_id": id]
+        if capabilities.contains("video.feedback.timing.v1"),
+           let timing = pendingVideoFeedbackTiming, timing.frameID == id,
+           let value = timing.wire(at: DispatchTime.now().uptimeNanoseconds) {
+            feedback["timing"] = value
+        }
+        pendingVideoFeedbackTiming = nil
+        send(feedback)
+    }
+    private func resetVideoFeedback() {
+        feedbackTimer?.invalidate(); feedbackTimer = nil
+        lastVideoFeedback = 0; pendingVideoFeedbackID = nil; pendingVideoFeedbackTiming = nil
+        for host in windows.values { host.surface.didDrawFrame = nil }
+    }
+    private func setStatusTitle(_ title: String) {
+        if let button = statusItem?.button, button.title != title { button.title = title }
     }
     func startConnection() {
         guard !stopping else { return }
@@ -634,7 +660,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         publisherMaxVideoFPS = maximumVideoFPS
         configuredVideoFPS = nil; sentVideoActivity = nil
         updateRateMenu()
-        lastVideoFeedback = 0; pendingVideoFeedbackID = nil; pendingVideoFeedbackTiming = nil
+        resetVideoFeedback()
         do {
             try transport.start(options)
             writeWire(["type": "hello"])
@@ -649,6 +675,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
     static func reconnectDelay(_ attempt: Int) -> TimeInterval { [1, 2, 4, 8, 15][min(max(0, attempt), 4)] }
     func pauseConnection() {
+        resetVideoFeedback()
         clickCopyEnabled = false
         resetClickCopy()
         videoActivityTimer?.invalidate(); videoActivityTimer = nil
@@ -668,7 +695,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         pauseConnection(); recovering = true
         guard reconnectTimer == nil else { return }
         for host in windows.values { host.window.subtitle = "连接中断，正在自动重连…" }
-        statusItem?.button?.title = "PaneFerry · 正在重连"
+        setStatusTitle("PaneFerry · 正在重连")
         let delay = Self.reconnectDelay(reconnectAttempt); reconnectAttempt += 1
         let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in self?.startConnection() }
         reconnectTimer = timer; RunLoop.main.add(timer, forMode: .common)
@@ -676,7 +703,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func stopRecovery() {
         pauseConnection(); recovering = false
         reconnectTimer?.invalidate(); reconnectTimer = nil
-        statusItem?.button?.title = "PaneFerry · 已断开"
+        setStatusTitle("PaneFerry · 已断开")
         for host in windows.values { host.window.subtitle = "已断开，请从启动器重新连接。" }
     }
     func finishSession() {
@@ -684,7 +711,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         stopping = true
         notice.dismiss()
         stopRecovery()
-        poll?.invalidate(); poll = nil
+        statusTimer?.invalidate(); statusTimer = nil
         networkMonitor?.cancel(); networkMonitor = nil
         for host in windows.values { host.closeLocally() }
         windows.removeAll(); parents.removeAll()
@@ -705,7 +732,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if clipboardReading, let job = clipboardJob { clipboardOrder.cancel(job: job) }
         clipboardTransfer?.cancel(); clipboardTransfer=nil; clipboardWindow=nil
         clipboardJob = nil; clipboardTimer?.invalidate(); clipboardTimer = nil; clipboardBusy = false; clipboardReading = false
-        if connected { statusItem?.button?.title = "PaneFerry · 已连接" }
+        if connected { setStatusTitle("PaneFerry · 已连接") }
         let queued = clipboardDeferred; clipboardDeferred.removeAll()
         for message in queued { send(message) }
     }
@@ -713,7 +740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         clipboardDeferred.removeAll(); clipboardCopyGate=ClipboardCopyGate(); finishClipboard()
     }
     private func clipboardFailed() {
-        cancelClipboard(); NSSound.beep(); statusItem?.button?.title = "PaneFerry · 剪贴板操作失败"
+        cancelClipboard(); NSSound.beep(); setStatusTitle("PaneFerry · 剪贴板操作失败")
     }
     private func resetClickCopy() {
         clipboardOrder.cancel()
@@ -755,7 +782,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             case .bundle(let payload):
                 guard capabilities.contains("clipboard.bundle") else { throw ClipboardFailure.unsupported }
                 let job = beginClipboard(window: window, timeout: 310); let transfer = bulk; clipboardTransfer=transfer
-                statusItem?.button?.title = "PaneFerry · 正在传输剪贴板"
+                setStatusTitle("PaneFerry · 正在传输剪贴板")
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     let result = Result { try transfer.upload(payload) }
                     DispatchQueue.main.async {
@@ -882,7 +909,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             }
             return
         }
-        if type == "video.ready" { statusItem?.button?.title = VideoColor(rawValue: object["color"] as? String ?? "420")?.isFull == true ? "PaneFerry · 4:4:4 色彩" : "PaneFerry · H.264 视频"; return }
+        if type == "video.ready" { setStatusTitle(VideoColor(rawValue: object["color"] as? String ?? "420")?.isFull == true ? "PaneFerry · 4:4:4 色彩" : "PaneFerry · H.264 视频"); return }
         if type == "video.activity.changed" { return }
         if type == "error" {
             // Display server error code, not an arbitrary message potentially containing app data.
@@ -941,10 +968,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                    let host = windows[UInt32(number)] {
                     host.inputNotice = "当前输入框不支持直接输入，请使用粘贴"
                 }
-                statusItem?.button?.title = "PaneFerry · 请使用粘贴输入"; NSSound.beep(); return
+                setStatusTitle("PaneFerry · 请使用粘贴输入"); NSSound.beep(); return
             }
             if ["controller_text_failed", "clipboard_copy_failed", "clipboard_cut_failed", "clipboard_cut_unavailable"].contains(code) {
-                statusItem?.button?.title = "PaneFerry · 输入或剪贴板失败"
+                setStatusTitle("PaneFerry · 输入或剪贴板失败")
                 if code == "controller_text_failed" { NSSound.beep() } else { clipboardFailed() }; return
             }
             if handshakeTimer != nil { stopRecovery() }
@@ -956,7 +983,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             if let session = session, session != id { return }
             session = id; recovering = false; reconnectAttempt = 0
             reconnectTimer?.invalidate(); reconnectTimer = nil; handshakeTimer?.invalidate(); handshakeTimer = nil
-            statusItem?.button?.title = "PaneFerry · 已连接"
+            setStatusTitle("PaneFerry · 已连接")
         }
         guard let currentSession = session, object["session_id"] as? String == currentSession else { return }
         guard let seq = unsignedInteger(object["seq"]) else { transport.disconnect(); return }
@@ -990,7 +1017,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             default: desktopInputNotice = "Ubuntu 输入授权连接不可用，请重新连接"
             }
             for host in windows.values { host.inputNotice = desktopInputNotice }
-            statusItem?.button?.title = desktopInputNotice == nil ? "PaneFerry · 已连接" : "PaneFerry · 等待 Ubuntu 授权"
+            setStatusTitle(desktopInputNotice == nil ? "PaneFerry · 已连接" : "PaneFerry · 等待 Ubuntu 授权")
             return
         }
         if type == "clipboard.click.result" {
@@ -1030,7 +1057,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("LAN RemoteApp/Clipboard")
             let urls = controllerClipboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
             let pins = Set(urls.filter { $0.path.hasPrefix(root.path + "/") }.compactMap { $0.path.dropFirst(root.path.count + 1).split(separator: "/").first.map(String.init) })
-            statusItem?.button?.title = "PaneFerry · 正在接收剪贴板"
+            setStatusTitle("PaneFerry · 正在接收剪贴板")
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let result = Result { try transfer.download(transferID, into: root, protecting: pins) }
                 DispatchQueue.main.async {
@@ -1070,8 +1097,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard let number = unsignedInteger(object["window_id"]), number <= UInt64(UInt32.max) else { return }
         let id = UInt32(number)
         switch type {
-        case "window.created": updateWindow(object, create: true); attachParents()
-        case "window.metadata": updateWindow(object, create: false); attachParents()
+        case "window.created", "window.metadata":
+            if updateWindow(object, create: type == "window.created") { attachParents() }
         case "window.destroyed":
             clipboardOrder.cancel(window: id)
             if clickPasteQueue.first?["window_id"] as? UInt32 == id { clearPasteWait() }
@@ -1084,9 +1111,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                   let revision = unsignedInteger(object["geometry_revision"]), revision == host.revision,
                   image.width == host.surface.remoteWidth, image.height == host.surface.remoteHeight else { return }
             let mediaMode = VideoColor(rawValue: object["color"] as? String ?? "420")?.isFull == true ? "4:4:4 色彩" : "H.264 视频"
-            host.present(image, mediaMode: mediaMode)
-            attachParents()
-            statusItem?.button?.title = "PaneFerry · \(mediaMode)"
+            let geometryChanged = host.present(image, mediaMode: mediaMode)
+            setStatusTitle("PaneFerry · \(mediaMode)")
             if capabilities.contains("video.qos"), let frameID = unsignedInteger(object["frame_id"]), frameID > 0 {
                 host.surface.didDrawFrame = { [weak self, weak host] in
                     guard let self=self, let host=host, self.connected, self.windows[id] === host, host.revision == revision else { return }
@@ -1103,25 +1129,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                     }
                 }
             }
+            // Placement requires current pixels in both parent and child.
+            if geometryChanged && !parents.isEmpty { attachParents() }
         default: break
         }
     }
-    func updateWindow(_ object: [String: Any], create: Bool) {
+    @discardableResult
+    func updateWindow(_ object: [String: Any], create: Bool) -> Bool {
         guard let number = unsignedInteger(object["window_id"]), number <= UInt64(UInt32.max),
               let w = object["width"] as? Int, let h = object["height"] as? Int,
               w > 0, h > 0, w <= 4096, h <= 4096, w * h <= maximumPixels,
-              let rev = unsignedInteger(object["geometry_revision"]) else { return }
+              let rev = unsignedInteger(object["geometry_revision"]) else { return false }
         let scaleValue = object["scale_factor"] == nil ? 1 : unsignedInteger(object["scale_factor"])
-        guard let scale = scaleValue, scale <= 2, let rendering = RenderGeometry(scale: Int(scale)) else { transport.disconnect(); return }
+        guard let scale = scaleValue, scale <= 2, let rendering = RenderGeometry(scale: Int(scale)) else { transport.disconnect(); return false }
         let id = UInt32(number)
-        guard let presentation = WindowPresentation.parse(object, width: w, height: h) else { return }
+        guard let presentation = WindowPresentation.parse(object, width: w, height: h) else { return false }
         let parentID = unsignedInteger(object["parent_id"]).flatMap { $0 <= UInt32.max && $0 != id ? UInt32($0) : nil }
         let role = object["role"] as? String ?? "toplevel"
         let otherPixels = windows.filter { $0.key != id }.values.reduce(0) { $0 + $1.surface.remoteWidth * $1.surface.remoteHeight }
-        guard otherPixels + w * h <= 16_000_000 else { transport.disconnect(); return }
+        guard otherPixels + w * h <= 16_000_000 else { transport.disconnect(); return false }
         let justCreated = windows[id] == nil
         if justCreated {
-            guard create, windows.count < 64 else { return }
+            guard create, windows.count < 64 else { return false }
             receivedWindow = true
             let host = HostedWindow(id: id, width: w, height: h, revision: rev, scale: Int(scale),
                 popup: role == "popup" || (parentID != nil && presentation.overlay), disconnect: { [weak self] in
@@ -1142,7 +1171,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 self.refreshVideoActivity()
             }
         }
-        guard let host = windows[id], rev >= host.revision else { return }
+        guard let host = windows[id], rev >= host.revision else { return false }
+        let layoutChanged = justCreated || parents[id] != parentID || host.presentation != presentation ||
+            host.popup != (role == "popup" || (parentID != nil && presentation.overlay)) ||
+            host.surface.remoteWidth != w || host.surface.remoteHeight != h || host.rendering.scale != rendering.scale
         host.networkLatency = networkLatency.state
         host.applyPresentation(presentation, related: parentID != nil, role: role)
         host.surface.transmit = { [weak self] in self?.send($0) }
@@ -1165,6 +1197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if justCreated, visible, parentID == nil, !host.popup, !options.backgroundStart, options.pictureMode == .adapt, ["toplevel", "desktop"].contains(role) {
             DispatchQueue.main.async { [weak host] in host?.fitToScreen() }
         }
+        return layoutChanged || visibilityChanged
     }
     func attachParents() {
         guard !layingOutWindows else { return }
@@ -1238,11 +1271,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         for host in windows.values { host.surface.releaseInput() }
         send(["type": "session.detach"])
         // An intentional detach can finish the bridge before AppKit completes quit.
-        // Stop diagnostics now so the polling timer cannot open a modal alert.
+        resetVideoFeedback()
         stopping = true; reconnectTimer?.invalidate(); reconnectTimer = nil; handshakeTimer?.invalidate(); handshakeTimer = nil
         networkMonitor?.cancel(); networkMonitor = nil
         connected = false; clipboardTransfer?.cancel(); clipboardTransfer=nil; clipboardJob = nil; clipboardTimer?.invalidate(); clipboardDeferred.removeAll()
-        poll?.invalidate(); poll = nil
+        statusTimer?.invalidate(); statusTimer = nil
         // Give the serial write queue a brief opportunity, then close local transport only.
         // AppKit may enter a nested termination loop before this main-queue
         // callback returns. A run-loop timer can reply there; another main-queue
@@ -1253,7 +1286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         RunLoop.main.add(timer, forMode: .common)
     }
-    func applicationWillTerminate(_ notification: Notification) { stopping = true; notice.dismiss(); NotificationCenter.default.removeObserver(self); networkMonitor?.cancel(); reconnectTimer?.invalidate(); handshakeTimer?.invalidate(); poll?.invalidate(); transport.disconnect() }
+    func applicationWillTerminate(_ notification: Notification) { stopping = true; notice.dismiss(); NotificationCenter.default.removeObserver(self); networkMonitor?.cancel(); reconnectTimer?.invalidate(); handshakeTimer?.invalidate(); statusTimer?.invalidate(); resetVideoFeedback(); transport.disconnect() }
 }
 
 // WINDOWHOST_ENTRYPOINT

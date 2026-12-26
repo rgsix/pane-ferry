@@ -79,6 +79,7 @@ final class BrokerClient {
     let id = UUID()
     private let fd: Int32
     private let lock = NSLock()
+    private let writer = DispatchQueue(label: "paneferry.broker.reply", qos: .utility)
     private var stopped = false
     init(fd: Int32) {
         self.fd = fd
@@ -93,21 +94,38 @@ final class BrokerClient {
     func reply(_ object: [String: Any]) {
         guard var data = try? JSONSerialization.data(withJSONObject: object) else { shutdown(); return }
         data.append(10)
+        // Keep writes and the following shutdown ordered off the AppKit thread.
+        writer.async { [self, data] in writeReply(data) }
+    }
+    private func writeReply(_ data: Data) {
         lock.lock(); defer { lock.unlock() }
         guard !stopped else { return }
+        let deadline = ProcessInfo.processInfo.systemUptime + 1
         data.withUnsafeBytes { raw in
             var offset = 0
             while offset < raw.count {
-                let written = Darwin.send(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset, 0)
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { break }
+                let written = Darwin.send(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset, MSG_DONTWAIT)
                 if written < 0 && errno == EINTR { continue }
-                guard written > 0 else { stopped = true; Darwin.shutdown(fd, SHUT_RDWR); return }
+                if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let ready = Darwin.poll(&descriptor, 1, Int32((remaining * 1000).rounded(.up)))
+                    if ready < 0 && errno == EINTR { continue }
+                    guard ready > 0, descriptor.revents & Int16(POLLOUT) != 0 else { break }
+                    continue
+                }
+                guard written > 0 else { break }
                 offset += written
             }
+            if offset < raw.count { stopped = true; Darwin.shutdown(fd, SHUT_RDWR) }
         }
     }
     func shutdown() {
-        lock.lock(); defer { lock.unlock() }
-        if !stopped { stopped = true; Darwin.shutdown(fd, SHUT_RDWR) }
+        writer.async { [self] in
+            lock.lock(); defer { lock.unlock() }
+            if !stopped { stopped = true; Darwin.shutdown(fd, SHUT_RDWR) }
+        }
     }
     func start(request: @escaping ([String: Any]) -> Void, closed: @escaping () -> Void) {
         DispatchQueue.global(qos: .utility).async { [self] in

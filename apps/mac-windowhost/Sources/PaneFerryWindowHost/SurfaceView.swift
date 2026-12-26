@@ -13,7 +13,11 @@ final class SurfaceView: NSView, NSTextInputClient {
     var displayFrame: VideoFrame? { didSet {
         didDrawFrame = nil
         presentVideo()
-        needsDisplay = true
+        // AVSampleBufferDisplayLayer commits independently. Clear a previous
+        // bitmap once, then leave the black backing and IME overlay alone.
+        if displayFrame?.pixelBuffer == nil || oldValue?.pixelBuffer == nil {
+            needsDisplay = true
+        }
     } }
     var image: CGImage? {
         get { displayFrame?.image }
@@ -49,14 +53,13 @@ final class SurfaceView: NSView, NSTextInputClient {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { overlay || super.acceptsFirstMouse(for: event) }
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.black.setFill(); bounds.fill()
+        NSColor.black.setFill(); dirtyRect.fill()
         if let frame = displayFrame, frame.pixelBuffer == nil, let image = frame.image {
             NSImage(cgImage: image, size: NSSize(width: CGFloat(image.width), height: CGFloat(image.height)))
                 .draw(in: imageRect, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
             frameWasPresented(frame)
         }
         if textOverlay == nil { drawMarkedText() }
-        textOverlay?.needsDisplay = true
     }
     private func drawMarkedText() {
         if hasMarkedText() {
@@ -93,8 +96,10 @@ final class SurfaceView: NSView, NSTextInputClient {
         }
         guard let canvas = videoCanvas else { return }
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        canvas.frame = imageRect; canvas.isHidden = false
-        canvas.display.frame = canvas.bounds
+        let rect = imageRect
+        if canvas.frame != rect { canvas.frame = rect }
+        if canvas.isHidden { canvas.isHidden = false }
+        if canvas.display.frame != canvas.bounds { canvas.display.frame = canvas.bounds }
         CATransaction.setCompletionBlock { [weak self, weak frame] in
             DispatchQueue.main.async {
                 guard let self = self, let frame = frame else { return }
@@ -266,10 +271,15 @@ final class SurfaceView: NSView, NSTextInputClient {
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         let value = (string as? NSAttributedString) ?? NSAttributedString(string: string as? String ?? "")
         guard value.string.utf8.count <= controllerTextLimit else { NSSound.beep(); return }
-        markedText = value; markedSelection = selectedRange; needsDisplay = true
+        markedText = value; markedSelection = selectedRange
+        (textOverlay ?? self).needsDisplay = true
         inputContext?.invalidateCharacterCoordinates()
     }
-    func unmarkText() { markedText = NSAttributedString(string: ""); markedSelection = NSRange(location: 0, length: 0); needsDisplay = true }
+    func unmarkText() {
+        let redraw = hasMarkedText()
+        markedText = NSAttributedString(string: ""); markedSelection = NSRange(location: 0, length: 0)
+        if redraw { (textOverlay ?? self).needsDisplay = true }
+    }
     func hasMarkedText() -> Bool { markedText.length > 0 }
     func markedRange() -> NSRange { hasMarkedText() ? NSRange(location: 0, length: markedText.length) : NSRange(location: NSNotFound, length: 0) }
     func selectedRange() -> NSRange { markedSelection }

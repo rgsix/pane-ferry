@@ -86,6 +86,21 @@ enum HostError: Error { case message(String) }
             }
             preconditionFailure("oversized reply")
         }
+        func checkBackpressure() {
+            let payload = String(repeating: "x", count: 1_048_576)
+            client.reply(["payload": payload])
+            client.shutdown()
+            // Force a partial send before the peer starts draining.
+            Thread.sleep(forTimeInterval: 0.05)
+            var data = Data(), buffer = [UInt8](repeating: 0, count: 16_384)
+            while data.last != 10 {
+                let count = recv(peer, &buffer, buffer.count, 0)
+                precondition(count > 0, "temporary backpressure truncated the reply")
+                data.append(contentsOf: buffer.prefix(count))
+            }
+            let reply = try! JSONSerialization.jsonObject(with: data) as! [String: String]
+            precondition(reply["payload"] == payload)
+        }
         func disconnect() { if peer >= 0 { close(peer); peer = -1 } }
         deinit { client.shutdown(); disconnect() }
     }
@@ -120,6 +135,9 @@ enum HostError: Error { case message(String) }
         blocking.send("{\"session\":\"blocking\"}\n")
         until { blocking.messages.count == 1 }; _ = blocking.reply()
         blocking.disconnect(); until { blocking.closed }
+
+        let slow = Probe("backpressure.sock"); slow.start()
+        slow.checkBackpressure(); until { slow.closed }
 
         let oversized = Probe("large.sock"); oversized.start()
         oversized.send(String(repeating: "x", count: 4097))

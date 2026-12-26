@@ -18,7 +18,7 @@ struct OverlayViewport {
 
 /// Source scene coordinates are independent of decoded pixel density (including
 /// fractional Wayland scaling). Legacy peers use their existing x/y pixel space.
-struct WindowPresentation {
+struct WindowPresentation: Equatable {
     let rect: CGRect
     let kind: String
     let order: Int

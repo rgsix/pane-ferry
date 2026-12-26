@@ -16,9 +16,9 @@ final class HostedWindow: NSObject, NSWindowDelegate {
     var onActivityChange: (() -> Void)?
     private var lastPlacement: NSRect?
     private(set) var overflowViewport: NSScrollView?
-    var desktopMode = false
-    var sessionMode = false
-    var preserveSourceSize = false
+    var desktopMode = false { didSet { if oldValue != desktopMode { updateSubtitle() } } }
+    var sessionMode = false { didSet { if oldValue != sessionMode { updateSubtitle() } } }
+    var preserveSourceSize = false { didSet { if oldValue != preserveSourceSize { updateSubtitle() } } }
     var fixedCanvas: Bool { desktopMode || sessionMode || preserveSourceSize }
     var revision: UInt64
     var applyingRemote = false
@@ -34,7 +34,7 @@ final class HostedWindow: NSObject, NSWindowDelegate {
     var rendering: RenderGeometry
     var mediaMode: String?
     var networkLatency: NetworkLatencyState = .measuring
-    var scaleMode = "unknown"
+    var scaleMode = "unknown" { didSet { if oldValue != scaleMode { updateSubtitle() } } }
     var resolutionNotice: String? { didSet { updateSubtitle() } }
     var inputNotice: String? { didSet { updateSubtitle() } }
     var onScreenChange: (() -> Void)?
@@ -45,6 +45,7 @@ final class HostedWindow: NSObject, NSWindowDelegate {
     private var reconciliationAttempts = 2
     private var resolutionDelayed = false
     private var recentFrames: [TimeInterval] = []
+    private var lastSubtitleRefresh: TimeInterval = 0
     private var hasReceivedFrame = false
     var transmit: ([String: Any]) -> Void
     private let disconnect: () -> Void
@@ -236,7 +237,7 @@ final class HostedWindow: NSObject, NSWindowDelegate {
             sizeToSource(rendering.points(width: width, height: height), center: initial)
             applyingRemote = false
         }
-        surface.needsDisplay = true
+        if initial || sizeChanged || scaleChanged { surface.needsDisplay = true }
         updateSubtitle()
         // A source can move to another monitor. Keep the local logical size
         // and convert it using the newly reported source density only.
@@ -292,8 +293,8 @@ final class HostedWindow: NSObject, NSWindowDelegate {
         }
         reconciliationTimer = timer; RunLoop.main.add(timer, forMode: .common)
     }
-    func updateSubtitle() {
-        let now = ProcessInfo.processInfo.systemUptime
+    func updateSubtitle(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lastSubtitleRefresh = now
         recentFrames.removeAll { now - $0 > 2 }
         let frame = surface.displayFrame
         // Put the live latency before verbose geometry/scaling information so
@@ -337,16 +338,26 @@ final class HostedWindow: NSObject, NSWindowDelegate {
         if let resolutionNotice = resolutionNotice { parts.append(resolutionNotice) }
         if let inputNotice = inputNotice { parts.append(inputNotice) }
         if !hiddenSourceView.isHidden { parts.append("源端窗口已最小化或隐藏 · 可恢复") }
-        window.subtitle = parts.joined(separator: " · ")
+        let subtitle = parts.joined(separator: " · ")
+        if window.subtitle != subtitle { window.subtitle = subtitle }
     }
     func present(_ image: CGImage, mediaMode: String) {
         present(VideoFrame(image: image), mediaMode: mediaMode)
     }
-    func present(_ image: VideoFrame, mediaMode: String) {
+    @discardableResult
+    func present(_ image: VideoFrame, mediaMode: String) -> Bool {
+        let geometryChanged = surface.displayFrame?.width != image.width || surface.displayFrame?.height != image.height
+        let modeChanged = self.mediaMode != mediaMode
         surface.displayFrame = image; self.mediaMode = mediaMode
         hasReceivedFrame = true
-        recentFrames.append(ProcessInfo.processInfo.systemUptime)
-        updateSubtitle()
+        let now = ProcessInfo.processInfo.systemUptime
+        recentFrames.append(now)
+        // Refresh the first rate as soon as its 400 ms sample is available.
+        if geometryChanged || modeChanged || recentFrames.count == 1 || now - lastSubtitleRefresh >= 0.5 ||
+            (recentFrames.count == 5 && now - recentFrames[0] >= 0.4) {
+            updateSubtitle(now: now)
+        }
+        return geometryChanged
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if allowClose { return true }
@@ -368,7 +379,7 @@ final class HostedWindow: NSObject, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) { surface.releaseInput(); onActivityChange?() }
     func windowDidChangeOcclusionState(_ notification: Notification) { onActivityChange?() }
     func windowDidResize(_ notification: Notification) {
-        if !applyingRemote { onLayoutChange?() }
+        if !applyingRemote { onLayoutChange?(); updateSubtitle() }
         guard !fixedCanvas, !applyingRemote, remoteVisible, !popup, resizeTimer == nil else { return }
         // Common modes keep this running during AppKit's live resize loop.
         // Coalesce to the latest bounds without postponing every update.

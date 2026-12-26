@@ -106,8 +106,8 @@ struct AutomaticReconnectSmoke {
         }
         app.applicationDidFinishLaunching(Notification(name:NSApplication.didFinishLaunchingNotification))
         // Startup, transport loss and reconnect must deliver without the
-        // periodic deadline/feedback pump or manual test-side draining.
-        app.poll?.invalidate(); app.poll = nil
+        // periodic status refresh or manual test-side draining.
+        app.statusTimer?.invalidate(); app.statusTimer = nil
         precondition(NSApp.mainMenu?.items.first?.title == app.applicationName)
         precondition(isFixtureIcon(NSApp.applicationIconImage),
                      "Ubuntu icon content is applied to this application's Dock tile")
@@ -186,7 +186,7 @@ struct AutomaticReconnectSmoke {
         app.receive(Incoming(object:["type":"session.exited", "session_id":"retained", "seq":app.lastSequence + 1], image:nil))
         until { !app.transport.alive }
         precondition(terminations == 1 && app.windows.isEmpty && !original.window.isVisible && app.session == nil)
-        precondition(app.stopping && !app.connected && !app.recovering && app.poll == nil && !app.transport.alive,
+        precondition(app.stopping && !app.connected && !app.recovering && app.statusTimer == nil && !app.transport.alive,
                      "confirmed source exit must tear down transport, windows and the host")
         app.connectionLost(); precondition(app.reconnectTimer == nil)
         app.receive(Incoming(object:["type":"error", "code":"session_exited"], image:nil))

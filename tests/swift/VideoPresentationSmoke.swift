@@ -27,6 +27,16 @@ import AVFoundation
         while surface.displayedPixelBuffer() == nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
         precondition(surface.displayedPixelBuffer() != nil, "AVFoundation never displayed the surface")
         precondition(surface.displayFrame === frame)
+        window.displayIfNeeded()
+        let next = try VideoFrame(buffer: pixels, width: 65, height: 49)
+        surface.displayFrame = next
+        var commits = 0
+        surface.didDrawFrame = { commits += 1 }
+        surface.frameWasPresented(frame)
+        precondition(commits == 0 && !surface.needsDisplay, "steady video must not invalidate the bitmap or credit an old frame")
+        let committed = Date().addingTimeInterval(2)
+        while commits == 0 && Date() < committed { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(commits == 1, "video feedback must follow the presentation commit without a CPU redraw")
         precondition(frame.image?.width == 65 && frame.image?.height == 49, "diagnostic bitmap must retain logical dimensions")
         let video = surface.subviews.compactMap { $0.layer?.sublayers?.first { $0 is AVSampleBufferDisplayLayer } as? AVSampleBufferDisplayLayer }.first!
         func assertVideoPlacement() {
