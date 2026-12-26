@@ -35,3 +35,36 @@ with patch('wire.select.select', return_value=([], [], [])) as wait:
     assert 0 < wait.call_args.args[3] <= 15
 wire.close(); other.close()
 print('PASS idle stream, request deadline, partial packet deadline')
+
+# Count bytes visited instead of relying on wall-clock microbenchmarks.
+class TracedBuffer(bytearray):
+    scanned = 0
+    def find(self, target, start=0):
+        end = super().find(target, start)
+        self.scanned += (len(self) if end == -1 else end + 1) - start
+        return end
+
+wire, other = pair()
+wire.buffer = TracedBuffer()
+payload = b'{"version":1,"data":"' + b'a' * (2 * 1024 * 1024) + b'"}\n{"version":1,"type":"next"}\n'
+sender = threading.Thread(target=other.sendall, args=(payload,))
+sender.start()
+assert len(wire.read(timeout=3)['data']) == 2 * 1024 * 1024
+assert wire.read(timeout=3)['type'] == 'next'
+sender.join(2)
+assert wire.buffer.scanned == len(payload)
+wire.close(); other.close()
+
+wire, other = pair()
+interrupted = threading.Event()
+def reader():
+    try: wire.read()
+    except EOFError: interrupted.set()
+thread = threading.Thread(target=reader)
+thread.start()
+wire.interrupt()
+thread.join(2)
+assert interrupted.is_set() and wire.socket.fileno() >= 0
+wire.close(); other.close()
+assert wire.socket.fileno() == -1
+print('PASS linear scan across fragmented lines, buffered next line and interrupt without fd close')

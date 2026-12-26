@@ -271,7 +271,7 @@ class ScreenReceiver:
         self.window.hide()
         wire = self.wire
         if wire:
-            wire.close()
+            wire.interrupt()
         # A control socket closed immediately after writing can lose the
         # release to EOF in the local router. Wait for a separate confirmed
         # release, with a short bound if the device has disappeared.

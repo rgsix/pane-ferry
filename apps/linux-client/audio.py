@@ -1,4 +1,5 @@
 """One independent system-audio subscription/player per paired device."""
+from contextlib import suppress
 import json
 import select
 import subprocess
@@ -10,6 +11,31 @@ from runtime import helper_binary
 CAPABILITY='audio.system.opus.v1'
 
 
+def write_packet(stream, packet):
+    remaining = memoryview(packet)
+    while remaining:
+        count = stream.write(remaining)
+        if not count or count < 0:
+            raise ValueError('声音播放器已退出')
+        remaining = remaining[count:]
+
+
+def close_player(player):
+    # Broken pipes and exit races must not skip the reap or the other pipe.
+    with suppress(OSError, ValueError):
+        player.stdin.close()
+    try:
+        player.wait(timeout=2)
+    except (subprocess.SubprocessError, OSError):
+        with suppress(subprocess.SubprocessError, OSError):
+            player.kill()
+        with suppress(subprocess.SubprocessError, OSError):
+            player.wait(timeout=2)
+    finally:
+        with suppress(OSError, ValueError):
+            player.stdout.close()
+
+
 class Subscription:
     def __init__(self,peer,changed):
         self.peer=peer; self.changed=changed; self.stop=threading.Event(); self.wire=None
@@ -18,7 +44,7 @@ class Subscription:
     def close(self):
         self.stop.set()
         wire=self.wire
-        if wire: wire.close()
+        if wire: wire.interrupt()
 
     def player_read(self,player):
         # Pipes are unbuffered, so select observes every pending JSON reply.
@@ -62,7 +88,7 @@ class Subscription:
                     data=event.get('data')
                     if not isinstance(data,str) or not 0<len(data)<=1700: raise ValueError('声音数据无效')
                     packet=(json.dumps(dict(type='audio.frame',sequence=sequence,data=data))+'\n').encode()
-                    if player.stdin.write(packet)!=len(packet): raise ValueError('声音播放器已退出')
+                    write_packet(player.stdin, packet)
                     reply=self.player_read(player)
                     if reply.get('sequence')!=sequence or reply.get('type')!='audio.ack': raise ValueError('声音播放失败')
                     reply.pop('version',None); wire.send(**reply)
@@ -70,12 +96,9 @@ class Subscription:
                 if not self.stop.is_set(): self.changed(self.peer,'unavailable',str(error))
             finally:
                 self.wire=None
-                if wire: wire.close()
-                if player:
-                    player.stdin.close()
-                    try: player.wait(timeout=2)
-                    except subprocess.TimeoutExpired: player.kill(); player.wait(timeout=2)
-                    player.stdout.close()
+                if wire:
+                    with suppress(OSError): wire.close()
+                if player: close_player(player)
             self.stop.wait(3)
 
 

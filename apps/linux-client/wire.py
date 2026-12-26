@@ -98,8 +98,9 @@ class Wire:
         # not the lifetime of an idle streaming connection.
         deadline = time.monotonic() + timeout if timeout is not None else None
         partial_deadline = time.monotonic() + 15 if self.buffer else None
+        scanned = 0
         while True:
-            newline = self.buffer.find(b'\n')
+            newline = self.buffer.find(b'\n', scanned)
             if newline >= 0:
                 if newline >= LIMIT: raise ValueError('invalid_message')
                 line = bytes(self.buffer[:newline]); del self.buffer[:newline + 1]
@@ -107,7 +108,8 @@ class Wire:
                 if not isinstance(value, dict) or value.get('version') != 1:
                     raise ValueError('protocol_version')
                 return value
-            if len(self.buffer) >= LIMIT: raise ValueError('invalid_message')
+            scanned = len(self.buffer)
+            if scanned >= LIMIT: raise ValueError('invalid_message')
             limits = [limit for limit in (deadline, partial_deadline) if limit is not None]
             wait = min(limits) - time.monotonic() if limits else None
             if wait is not None and wait <= 0: raise TimeoutError('connection_lost')
@@ -137,7 +139,9 @@ class Wire:
 
     def close(self):
         self.interrupt()
-        self.socket.close()
+        # shutdown wakes an in-flight sender before the owner retires its fd.
+        with self.lock:
+            self.socket.close()
 
 
 # Same explicit terminal rejections as transport::Error::retry_same_request.

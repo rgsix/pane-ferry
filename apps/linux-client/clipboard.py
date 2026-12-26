@@ -1,12 +1,20 @@
 """Active clipboard operations, shared request ordering, safe bounded files."""
 import base64
+from contextlib import contextmanager
+import fcntl
 import os
+import shutil
+import time
 from pathlib import Path
 from urllib.parse import urlparse, unquote
 import uuid
 from wire import STATE, private
 
 MAX = 8 * 1024 * 1024
+CACHE_BYTES = 4 * 1024 ** 3
+CACHE_SNAPSHOTS = 512
+CACHE_AGE = 7 * 86400
+active_snapshot = None
 generation = 0
 watched_board = None
 
@@ -115,7 +123,86 @@ def read(board):
     return bundle
 
 
+def snapshot_size(directory):
+    total = 0
+    with os.scandir(directory) as children:
+        for child in children:
+            if child.is_dir(follow_symlinks=False):
+                total += snapshot_size(child.path)
+            elif child.is_file(follow_symlinks=False):
+                total += child.stat(follow_symlinks=False).st_size
+    return total
+
+
+def prepare_cache(root, incoming, protected):
+    # Only the private, randomly named receiver snapshots belong to this cache.
+    cutoff = time.time() - CACHE_AGE
+    candidates = []
+    total, count = incoming, 1
+    for child in root.iterdir():
+        if (len(child.name) != 32 or any(c not in '0123456789abcdef' for c in child.name)
+                or child.is_symlink() or not child.is_dir()):
+            continue
+        modified = child.stat().st_mtime
+        if child not in protected and modified < cutoff:
+            shutil.rmtree(child)
+            continue
+        size = snapshot_size(child)
+        total += size
+        count += 1
+        if child not in protected:
+            candidates.append((modified, child, size))
+    for _, child, size in sorted(candidates):
+        if count <= CACHE_SNAPSHOTS and total <= CACHE_BYTES:
+            break
+        shutil.rmtree(child)
+        count -= 1
+        total -= size
+    if count > CACHE_SNAPSHOTS or total > CACHE_BYTES:
+        raise ValueError('clipboard_invalid')
+
+
+@contextmanager
+def file_snapshot(board, entries):
+    root = STATE / 'Clipboard'
+    private(root)
+    # Different receiver processes share this cache. Never wait for their GTK
+    # selection callbacks while holding a blocking lock.
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        protected = {active_snapshot}
+        token = generation
+        for uri in board.wait_for_uris() or ():
+            parsed = urlparse(uri)
+            if parsed.scheme == 'file' and parsed.netloc in ('', 'localhost'):
+                path = Path(os.path.normpath(unquote(parsed.path)))
+                if root in path.parents:
+                    protected.add(root / path.relative_to(root).parts[0])
+        # wait_for_uris may run a nested GTK loop and observe a newer copy.
+        if generation != token:
+            raise ValueError('clipboard_invalid')
+        prepare_cache(root, sum(len(data) for _, _, data in entries), protected)
+        directory = root / uuid.uuid4().hex
+        directory.mkdir(mode=0o700)
+        try:
+            for name, folder, data in entries:
+                path = directory / name
+                if folder:
+                    path.mkdir(mode=0o700)
+                else:
+                    with open(path, 'xb', opener=lambda p, f: os.open(p, f, 0o600)) as target:
+                        target.write(data)
+            yield directory
+        except BaseException:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+    finally:
+        os.close(fd)
+
+
 def write(board, bundle):
+    global active_snapshot
     from gi.repository import GdkPixbuf, Gtk, Gdk
     entries = validate(bundle)
     if bundle['kind'] == 'text':
@@ -125,24 +212,25 @@ def write(board, bundle):
         loader.write(entries[0][2]); loader.close()
         board.set_image(loader.get_pixbuf())
     else:
-        directory = STATE / 'Clipboard' / uuid.uuid4().hex
-        private(directory)
-        for name, folder, data in entries:
-            path = directory / name
-            if folder:
-                private(path)
-            else:
-                with open(path, 'xb', opener=lambda p, f: os.open(p, f, 0o600)) as target:
-                    target.write(data)
-        roots = [(directory / name).as_uri() for name, _, _ in entries if '/' not in name]
-        # PyGObject doesn't expose gtk_clipboard_set_with_data callbacks on all
-        # distro versions. Use a local text/uri-list selection owner window.
-        owner = Gtk.Invisible(); owner.realize()
-        targets = [Gtk.TargetEntry.new('text/uri-list', 0, 0), Gtk.TargetEntry.new('x-special/gnome-copied-files', 0, 1)]
-        Gtk.selection_add_targets(owner, Gdk.SELECTION_CLIPBOARD, targets)
-        def provide(widget, selection, info, timestamp):
-            text = ('copy\n' if info == 1 else '') + '\r\n'.join(roots) + '\r\n'
-            selection.set(selection.get_target(), 8, text.encode())
-        owner.connect('selection-get', provide)
-        owner.connect('selection-clear-event', lambda *args: owner.destroy() or False)
-        Gtk.selection_owner_set(owner, Gdk.SELECTION_CLIPBOARD, Gdk.CURRENT_TIME)
+        with file_snapshot(board, entries) as directory:
+            roots = [(directory / name).as_uri() for name, _, _ in entries if '/' not in name]
+            # PyGObject doesn't expose gtk_clipboard_set_with_data callbacks on all
+            # distro versions. Use a local text/uri-list selection owner window.
+            owner = Gtk.Invisible(); owner.realize()
+            targets = [Gtk.TargetEntry.new('text/uri-list', 0, 0), Gtk.TargetEntry.new('x-special/gnome-copied-files', 0, 1)]
+            Gtk.selection_add_targets(owner, Gdk.SELECTION_CLIPBOARD, targets)
+            def provide(widget, selection, info, timestamp):
+                text = ('copy\n' if info == 1 else '') + '\r\n'.join(roots) + '\r\n'
+                selection.set(selection.get_target(), 8, text.encode())
+            owner.connect('selection-get', provide)
+            def clear(*args):
+                global active_snapshot
+                if active_snapshot == directory:
+                    active_snapshot = None
+                owner.destroy()
+                return False
+            owner.connect('selection-clear-event', clear)
+            if not Gtk.selection_owner_set(owner, Gdk.SELECTION_CLIPBOARD, Gdk.CURRENT_TIME):
+                owner.destroy()
+                raise ValueError('clipboard_invalid')
+            active_snapshot = directory

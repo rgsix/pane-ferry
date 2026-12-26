@@ -6,11 +6,20 @@ root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / 'apps/linux-client'))
 import wire, clipboard
 from display_stream import DisplayFeedback, DisplayResume, receive_display
+import os
+import tempfile
+import threading
+import time
+import uuid
 from threading import Event
-from unittest.mock import Mock
+from types import SimpleNamespace
+from video_color import carrier_size
+from unittest.mock import Mock, patch
 source = ast.parse((root/'apps/linux-client/windowhost.py').read_text())
-namespace = {}
-exec(compile(ast.Module(body=[n for n in source.body if isinstance(n,ast.FunctionDef) and n.name in ('bounds','check_sps','parameter_sets')], type_ignores=[]), '<production>', 'exec'), namespace)
+namespace = dict(base64=base64, threading=threading, carrier_size=carrier_size, time=time)
+symbols = ('bounds', 'parse_access_unit', 'check_sps', 'validate_sps', 'Video', 'Viewer')
+exec(compile(ast.Module(body=[n for n in source.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))
+                              and n.name in symbols], type_ignores=[]), '<production>', 'exec'), namespace)
 def ue(n):
     bits = bin(n+1)[2:]; return '0'*(len(bits)-1)+bits
 def sps(width, height, crop_right=0, refs=1, profile=66, chroma=1, depth=0):
@@ -135,3 +144,163 @@ for error in (TimeoutError, EOFError, BrokenPipeError, ValueError):
 print('PASS failed extension feedback interrupts only its own stream and discards buffered frames')
 print('PASS coded size, DPB, absent SPS, external clipboard owner, shared terminal-error policy')
 print('PASS extension receiver rejects unrelated sessions, modes, extra surfaces and stale geometry')
+
+# Exercise the production pipeline bookkeeping with deterministic sink timing.
+access = b'\0' + sps(16, 16) + b'\0\0\0\1\x68pps\0\0\1\x65idr'
+params, idr = namespace['parse_access_unit'](access)
+assert params == (sps(16, 16)[3:], b'\x68pps') and idr
+assert namespace['parse_access_unit'](b'\0\0\1\x41abc\0\0\1') == ((), False)
+assert namespace['parse_access_unit'](b'\0\0\1\x41\0\0\3\1\x65') == ((), False)
+try: check(access + sps(32, 16), 16, 16)
+except ValueError: pass
+else: raise AssertionError('second invalid SPS ignored')
+gst = Mock(SECOND=1_000_000_000)
+gst.Buffer.new_wrapped.side_effect = lambda data: SimpleNamespace()
+namespace.update(Gst=gst, GLib=Mock(), GdkPixbuf=Mock())
+pictures = []
+video = namespace['Video'](lambda _pixels, frame_id: pictures.append(frame_id))
+video.source.emit.return_value = gst.FlowReturn.OK
+event = dict(stream_id=1, width=16, height=16, encoded_width=16, encoded_height=16,
+             data=base64.b64encode(access), key_frame=True)
+def submit(stream, frame_id):
+    video.push(dict(event, stream_id=stream, frame_id=frame_id))
+    return video.source.emit.call_args.args[1].pts
+def decoded(pts):
+    sample = Mock()
+    sample.get_caps.return_value.get_structure.return_value.get_value.return_value = 16
+    buffer = sample.get_buffer.return_value
+    buffer.pts = pts
+    buffer.extract_dup.return_value = bytes(16 * 16 * 3)
+    return sample
+
+dropped = submit(1, 10)
+second = submit(1, 11)
+video.sample(Mock(emit=Mock(return_value=decoded(second))))
+assert pictures == [11]
+replacement = submit(2, 12)
+assert replacement > second > dropped and video.generation == 2
+stale = decoded(dropped)
+video.deliver_rgb(stale)
+stale.get_caps.assert_not_called()
+assert pictures == [11] and replacement in video.frame_ids
+video.color_sample(Mock(emit=Mock(return_value=decoded(replacement))))
+video.deliver_rgb(decoded(replacement))
+assert pictures == [11, 12]
+video.deliver_rgb(decoded(submit(2, None)))
+assert pictures == [11, 12, None], 'frames without feedback IDs must remain visible'
+interrupted = decoded(submit(2, 13))
+interrupted.get_buffer.return_value.extract_dup.side_effect = lambda *_: (submit(3, 14), bytes(16 * 16 * 3))[1]
+video.deliver_rgb(interrupted)
+assert pictures == [11, 12, None], 'old pixels escaped a concurrent generation change'
+for i in range(150): submit(3, i+15)
+assert len(video.frame_ids) == 128
+video.close()
+assert not video.frame_ids and video.size is None
+print('PASS mixed Annex B boundaries, SPS validation, dropped frames, PTS generations and bounded feedback')
+
+# Close while a reader still holds the last successfully applied membership.
+Viewer = namespace['Viewer']
+viewer = Viewer.__new__(Viewer)
+viewer.owner = viewer
+viewer.members = {1: viewer}
+viewer.epoch, viewer.window_id = 1, 1
+viewer.closed, viewer.wire, viewer.window = Event(), Mock(), Mock()
+viewer.metadata, viewer.layout_overlays, viewer.refresh_activity, viewer.destroy_local = Mock(), Mock(), Mock(), Mock()
+snapshot = viewer.apply_members({1: {}}, 1)
+viewer.close()
+assert snapshot[1] is viewer and not viewer.members
+viewer.wire.interrupt.assert_called_once_with()
+viewer.destroy_local.assert_called_once_with()
+namespace['GLib'].idle_add.side_effect = lambda callback: callback()
+late = Mock()
+try: viewer.on_ui(late)
+except EOFError: pass
+else: raise AssertionError('late UI dispatch accepted after close')
+late.assert_not_called()
+
+screen = ast.parse((root/'apps/linux-client/screen_extension.py').read_text())
+receiver = next(n for n in screen.body if isinstance(n, ast.ClassDef) and n.name == 'ScreenReceiver')
+screen_env = dict(GLib=Mock(), threading=Mock())
+exec(compile(ast.Module(body=[receiver], type_ignores=[]), '<screen receiver>', 'exec'), screen_env)
+ScreenReceiver = screen_env['ScreenReceiver']
+receiver = ScreenReceiver.__new__(ScreenReceiver)
+receiver.stopped, receiver.window, receiver.wire = Event(), Mock(), Mock()
+receiver.close()
+receiver.wire.interrupt.assert_called_once_with()
+receiver.wire.close.assert_not_called()
+print('PASS GTK membership snapshot, stale dispatch rejection and screen owner-only fd close')
+
+with tempfile.TemporaryDirectory() as state, patch.object(clipboard, 'STATE', Path(state)):
+    cache = Path(state) / 'Clipboard'
+    cache.mkdir()
+    def saved(age, size):
+        directory = cache / uuid.uuid4().hex
+        directory.mkdir()
+        (directory/'nested').mkdir()
+        (directory/'nested'/'file').write_bytes(bytes(size))
+        changed = time.time() - age
+        os.utime(directory, (changed, changed))
+        return directory
+
+    active = saved(clipboard.CACHE_AGE + 10, 4)
+    expired = saved(clipboard.CACHE_AGE + 5, 2)
+    oldest, newest = saved(30, 3), saved(10, 2)
+    original = Path(state)/'original'
+    original.mkdir()
+    (original/'file').write_bytes(b'local')
+    link = cache / uuid.uuid4().hex
+    link.symlink_to(original, target_is_directory=True)
+    unmanaged = cache/'notes'
+    unmanaged.mkdir()
+    board = Mock()
+    board.wait_for_uris.return_value = [(active/'nested'/'file').as_uri()]
+    entries = [('new', False, b'xyz')]
+    with patch.object(clipboard, 'CACHE_BYTES', 9):
+        with clipboard.file_snapshot(board, entries) as directory:
+            assert (directory/'new').read_bytes() == b'xyz'
+            assert (directory/'new').stat().st_mode & 0o777 == 0o600
+            assert cache.stat().st_mode & 0o777 == 0o700
+        assert active.exists() and newest.exists() and not expired.exists() and not oldest.exists()
+    with patch.object(clipboard, 'CACHE_SNAPSHOTS', 2), patch.object(clipboard, 'active_snapshot', active):
+        board.wait_for_uris.return_value = []
+        with clipboard.file_snapshot(board, entries) as newest:
+            assert active.exists() and not directory.exists()
+    with patch.object(clipboard, 'CACHE_BYTES', 5), patch.object(clipboard, 'active_snapshot', active):
+        try:
+            with clipboard.file_snapshot(board, entries):
+                raise AssertionError('protected files displaced by an oversized write')
+        except ValueError: pass
+    assert active.exists() and link.is_symlink() and (original/'file').read_bytes() == b'local' and unmanaged.exists()
+    board.wait_for_uris.return_value = [(active/'nested'/'file').as_uri()]
+    before = set(cache.iterdir())
+    try:
+        with clipboard.file_snapshot(board, entries):
+            raise OSError('selection acquisition failed')
+    except OSError: pass
+    assert set(cache.iterdir()) == before
+print('PASS clipboard byte/count/age limits, active URI and owner pins, symlink safety and rollback')
+
+# Selection ownership can be lost after a new snapshot has already been pinned.
+with tempfile.TemporaryDirectory() as state, patch.object(clipboard, 'STATE', Path(state)):
+    gtk = Mock()
+    owners = [Mock(), Mock(), Mock()]
+    gtk.Invisible.side_effect = owners
+    gtk.selection_owner_set.side_effect = [True, True, False]
+    board = Mock()
+    board.wait_for_uris.return_value = []
+    bundle = dict(kind='files', entries=[dict(path='data', size=1, directory=False, data='YQ==')])
+    with patch.dict(sys.modules, {'gi': Mock(), 'gi.repository': SimpleNamespace(Gtk=gtk, Gdk=Mock(), GdkPixbuf=Mock())}):
+        clipboard.write(board, bundle)
+        first = clipboard.active_snapshot
+        clipboard.write(board, bundle)
+        second = clipboard.active_snapshot
+        owners[0].connect.call_args.args[1]()
+        assert first != second and clipboard.active_snapshot == second
+        try: clipboard.write(board, bundle)
+        except ValueError: pass
+        else: raise AssertionError('failed selection acquisition accepted')
+        assert set(second.parent.iterdir()) == {first, second}
+        assert clipboard.active_snapshot == second
+        owners[1].connect.call_args.args[1]()
+        assert clipboard.active_snapshot is None
+print('PASS delayed selection clear protects the new snapshot and failed acquisition rolls back')

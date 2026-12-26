@@ -45,9 +45,33 @@ def presentation(value):
     return source
 
 
+def parse_access_unit(data):
+    """Scan Annex B once. Only SPS/PPS need to outlive the input buffer."""
+    params = []
+    idr = False
+    marker = data.find(b'\0\0\1')
+    while marker >= 0:
+        start = marker + 3
+        marker = data.find(b'\0\0\1', start)
+        end = len(data) if marker < 0 else marker
+        if marker >= 0 and end > start and data[end - 1] == 0:
+            end -= 1  # four-byte start code
+        if start < end:
+            kind = data[start] & 31
+            if kind in (7, 8):
+                params.append(data[start:end])
+            elif kind == 5:
+                idr = True
+    return tuple(params), idr
+
+
 def check_sps(data, width, height, max_pixels=8_000_000):
-    """Validate SPS before permitting a decoder to allocate picture buffers."""
-    units = data.replace(b'\0\0\0\1', b'\0\0\1').split(b'\0\0\1')
+    params, _ = parse_access_unit(data)
+    return validate_sps(params, width, height, max_pixels)
+
+
+def validate_sps(units, width, height, max_pixels):
+    """Validate every SPS before permitting a decoder to allocate buffers."""
     found = False
     for unit in units:
         if not unit or unit[0] & 31 != 7:
@@ -121,9 +145,6 @@ def check_sps(data, width, height, max_pixels=8_000_000):
 
     return found
 
-def parameter_sets(data):
-    return tuple(unit for unit in data.replace(b'\0\0\0\1', b'\0\0\1').split(b'\0\0\1') if unit and unit[0] & 31 in (7, 8))
-
 
 class Video:
     def __init__(self, receive, color='420'):
@@ -135,7 +156,10 @@ class Video:
         self.color = color
         self.color_pipeline = None
         self.stream = None; self.size = None; self.parameters = ()
-        self.frame_ids = {}; self.frame_ids_lock = threading.Lock(); self.next_pts = 0
+        self.frame_ids_lock = threading.Lock()
+        self.frame_ids = {}
+        self.generation = 0
+        self.next_pts = 0
         output = 'NV12' if color != '420' else 'RGB'
         self.pipeline = Gst.parse_launch('appsrc name=source is-live=true format=time block=true max-buffers=4 '
             'caps=video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! ' + decoder +
@@ -156,84 +180,113 @@ class Video:
         data = base64.b64decode(event['data'], validate=True)
         if len(data) > 12 * 1024 * 1024 or not data.startswith((b'\0\0\1', b'\0\0\0\1')):
             raise ValueError('invalid_video')
-        params = parameter_sets(data)
-        sps = check_sps(data, *encoded, max_pixels=8_000_000 if self.color=='420' else 16_000_000)
-        units = data.replace(b'\0\0\0\1', b'\0\0\1').split(b'\0\0\1')
-        idr = any(unit and unit[0] & 31 == 5 for unit in units)
+        params, idr = parse_access_unit(data)
+        sps = validate_sps(params, *encoded, max_pixels=8_000_000 if self.color=='420' else 16_000_000)
+        frame_id = event.get('frame_id')
+        if frame_id is not None and (type(frame_id) is not int or not 0 < frame_id < 2**64):
+            raise ValueError('invalid_video')
         new_stream = event['stream_id'] != self.stream
-        if not new_stream and self.size != (width,height): raise ValueError('invalid_video')
+        with self.frame_ids_lock:
+            if not new_stream and self.size != (width, height):
+                raise ValueError('invalid_video')
         if new_stream or (params and params != self.parameters):
             if not event.get('key_frame') or not idr or not sps or not any(unit[0] & 31 == 8 for unit in params):
                 raise ValueError('invalid_video')
         if event.get('key_frame') and not idr:
             raise ValueError('invalid_video')
         if new_stream:
+            self.reset_frames()
             self.pipeline.set_state(Gst.State.READY)
             if self.color_pipeline:
                 self.color_pipeline.set_state(Gst.State.READY)
                 self.color_source.set_property('caps',Gst.Caps.from_string(f'video/x-raw,format=Y444,colorimetry=bt601,width={width+width%2},height={height+height%2},framerate=90/1'))
                 self.color_pipeline.set_state(Gst.State.PLAYING)
             self.pipeline.set_state(Gst.State.PLAYING)
-            with self.frame_ids_lock: self.frame_ids.clear(); self.next_pts = 0
             self.stream = event['stream_id']
         if params: self.parameters = params
-        self.size = width, height
-        frame_id = event.get('frame_id')
-        if frame_id is not None and (type(frame_id) is not int or not 0 < frame_id < 2**64):
-            raise ValueError('invalid_video')
         buffer = Gst.Buffer.new_wrapped(data)
         with self.frame_ids_lock:
+            self.size = width, height
+            # Never reuse a PTS across READY/PLAYING transitions. Either sink
+            # can still have a delayed sample, including one with no feedback ID.
             self.next_pts += Gst.SECOND // 90
             buffer.pts = self.next_pts
             buffer.duration = Gst.SECOND // 90
-            if frame_id is not None:
-                if len(self.frame_ids) == 128: self.frame_ids.pop(next(iter(self.frame_ids)))
-                self.frame_ids[buffer.pts] = frame_id
+            if len(self.frame_ids) >= 128:
+                self.frame_ids.pop(next(iter(self.frame_ids)))
+            self.frame_ids[buffer.pts] = (self.generation, frame_id)
         if self.source.emit('push-buffer', buffer) != Gst.FlowReturn.OK:
             raise ValueError('video_decoder_failed')
 
+    def reset_frames(self):
+        # Never hold this lock across set_state or push-buffer: either can
+        # wait for a streaming callback on another thread.
+        with self.frame_ids_lock:
+            self.generation += 1
+            self.size = None
+            self.frame_ids.clear()
+
+    def frame_size(self, pts):
+        with self.frame_ids_lock:
+            entry = self.frame_ids.get(pts)
+            return self.size if entry and entry[0] == self.generation else None
+
     def sample(self, sink):
         sample = sink.emit('pull-sample')
-        if not sample or not self.size:
+        if not sample:
+            return Gst.FlowReturn.OK
+        if not self.color_pipeline:
+            return self.deliver_rgb(sample)
+        buffer = sample.get_buffer()
+        size = self.frame_size(buffer.pts)
+        if size is None:
             return Gst.FlowReturn.OK
         caps = sample.get_caps().get_structure(0)
         width, height = caps.get_value('width'), caps.get_value('height')
-        w, h = self.size
-        if (width, height) != carrier_size(w,h,self.color):
+        w, h = size
+        if (width, height) != carrier_size(w, h, self.color):
             return Gst.FlowReturn.ERROR
+        raw = buffer.extract_dup(0, buffer.get_size())
+        try:
+            unpacked = unpack_nv12(raw, (width+3)&~3, w, h, self.color)
+        except ValueError:
+            return Gst.FlowReturn.ERROR
+        packed = Gst.Buffer.new_wrapped(unpacked)
+        packed.pts, packed.duration = buffer.pts, buffer.duration
+        if self.frame_size(buffer.pts) is None:
+            return Gst.FlowReturn.OK
+        return self.color_source.emit('push-buffer', packed)
+
+    def color_sample(self, sink):
+        sample = sink.emit('pull-sample')
+        return self.deliver_rgb(sample) if sample else Gst.FlowReturn.OK
+
+    def deliver_rgb(self, sample):
         buffer = sample.get_buffer()
-        if self.color_pipeline:
-            raw = buffer.extract_dup(0, buffer.get_size())
-            try:
-                unpacked = unpack_nv12(raw,(width+3)&~3,w,h,self.color)
-            except ValueError:
-                return Gst.FlowReturn.ERROR
-            packed = Gst.Buffer.new_wrapped(unpacked)
-            packed.pts, packed.duration = buffer.pts, buffer.duration
-            return self.color_source.emit('push-buffer',packed)
-        return self.deliver_rgb(sample)
-
-    def color_sample(self,sink):
-        sample=sink.emit('pull-sample')
-        return self.deliver_rgb(sample) if sample and self.size else Gst.FlowReturn.OK
-
-    def deliver_rgb(self,sample):
-        caps=sample.get_caps().get_structure(0)
-        width,height=caps.get_value('width'),caps.get_value('height')
-        w,h=self.size
-        if (width,height)!=(w+w%2,h+h%2): return Gst.FlowReturn.ERROR
-        buffer=sample.get_buffer();raw=buffer.extract_dup(0,buffer.get_size())
+        size = self.frame_size(buffer.pts)
+        if size is None:
+            return Gst.FlowReturn.OK
+        caps = sample.get_caps().get_structure(0)
+        width, height = caps.get_value('width'), caps.get_value('height')
+        w, h = size
+        if (width, height) != (w+w%2, h+h%2):
+            return Gst.FlowReturn.ERROR
+        raw = buffer.extract_dup(0, buffer.get_size())
         stride = ((width * 3 + 3) // 4) * 4
         if len(raw) < stride * height:
             return Gst.FlowReturn.ERROR
         pixels = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(raw), GdkPixbuf.Colorspace.RGB, False, 8, width, height, stride)
-        # appsink may drop decoded pictures. Match the submitted PTS instead of
-        # acknowledging the wrong frame after a drop.
-        with self.frame_ids_lock: frame_id = self.frame_ids.pop(buffer.pts, None)
-        self.receive(pixels.new_subpixbuf(0, 0, w, h), frame_id)
+        pixels = pixels.new_subpixbuf(0, 0, w, h)
+        # Reset may have invalidated this sample while the pixels were copied.
+        with self.frame_ids_lock:
+            entry = self.frame_ids.pop(buffer.pts, None)
+            if entry is None or entry[0] != self.generation:
+                return Gst.FlowReturn.OK
+        self.receive(pixels, entry[1])
         return Gst.FlowReturn.OK
 
     def close(self):
+        self.reset_frames()
         self.pipeline.set_state(Gst.State.NULL)
         if self.color_pipeline: self.color_pipeline.set_state(Gst.State.NULL)
 
@@ -451,9 +504,8 @@ class Viewer:
             self.outbound.put_nowait((self.owner.epoch, value))
         except queue.Full:
             # Never drop a key-up while keeping later input. Reattach cleanly.
-            if self.owner.wire:
-                try: self.owner.wire.socket.shutdown(2)
-                except OSError: pass
+            wire = self.owner.wire
+            if wire: wire.interrupt()
         return False
 
     def metadata(self, value, epoch):
@@ -478,8 +530,12 @@ class Viewer:
     def on_ui(self, action, *args):
         """Serialize membership changes before allowing frames or input for them."""
         done = threading.Event(); result = []
+        epoch = self.epoch
         def apply():
-            try: result.append((True, action(*args)))
+            try:
+                if self.closed.is_set() or self.epoch != epoch:
+                    raise EOFError('connection_lost')
+                result.append((True, action(*args)))
             except Exception as error: result.append((False, error))
             finally: done.set()
             return False
@@ -516,7 +572,7 @@ class Viewer:
         return catalog
 
     def apply_members(self, catalog, epoch):
-        if epoch != self.epoch or self.closed.is_set(): return
+        if epoch != self.epoch or self.closed.is_set(): raise EOFError('connection_lost')
         if self.window_id is None:
             self.window_id = next((wid for wid, value in catalog.items() if value.get('parent_id') is None), None)
         if self.window_id not in catalog:
@@ -536,6 +592,9 @@ class Viewer:
         self.catalog = catalog
         self.layout_overlays()
         self.refresh_activity()
+        # GTK owns the live table. A reader keeps this snapshot until the next
+        # ordered window update, even if the UI closes and clears the group.
+        return self.members.copy()
 
     def layout_overlays(self):
         catalog=getattr(self,'catalog',{})
@@ -557,6 +616,7 @@ class Viewer:
             else: viewer.window.hide()
 
     def invalidate(self, text):
+        if self.destroyed: return False
         self.qos_supported = False
         if self is self.owner: self.configured_fps = None
         self.current_activity=None
@@ -730,6 +790,7 @@ class Viewer:
             catalog = {}; failure = message('connection_lost')
             try:
                 wire = Wire(self.peer_id); self.wire = wire
+                if self.closed.is_set(): break
                 if not {'input.key.logical','input.key'}.intersection(wire.capabilities) or 'native.h264' not in wire.capabilities:
                     raise ValueError('protocol_error')
                 self.logical_keys = 'input.key.logical' in wire.capabilities
@@ -758,7 +819,7 @@ class Viewer:
                 if snapshot['session_id'] != self.session_id or not snapshot.get('windows'):
                     raise ValueError('session_exited')
                 catalog = self.validate_windows(snapshot['windows'])
-                self.on_ui(self.apply_members, catalog, epoch)
+                members = self.on_ui(self.apply_members, catalog, epoch)
                 self.on_ui(self.refresh_video_rate)
                 attempt = 0
                 def send_loop(wire=wire, sender_stop=sender_stop):
@@ -768,13 +829,14 @@ class Viewer:
                         if queued_epoch != epoch: continue
                         if value['type'] not in ('video.configure', 'video.feedback','video.activity') and value.get('window_id') not in catalog: continue
                         try: wire.send(**value)
-                        except (OSError, ValueError):
-                            try: wire.socket.shutdown(2)
-                            except OSError: pass
+                        except (OSError, EOFError, ValueError):
+                            wire.interrupt()
                             return
                 sender = threading.Thread(target=send_loop, daemon=True); sender.start()
                 while not self.closed.is_set():
-                    event = wire.read(); kind = event.get('type'); wid = event.get('window_id')
+                    event = wire.read()
+                    if self.closed.is_set(): break
+                    kind = event.get('type'); wid = event.get('window_id')
                     if event.get('session_id') not in ('', self.session_id) or (kind not in ('error','video.activity.changed') and event.get('session_id') != self.session_id):
                         raise ValueError('wrong_session')
                     if kind=='video.activity.changed':
@@ -793,7 +855,7 @@ class Viewer:
                         stamp = (revision, event.get('stream_id'))
                         if video is None or video.stamp != stamp:
                             if video: video.close()
-                            viewer = self.members[wid]; token = object()
+                            viewer = members[wid]; token = object()
                             self.on_ui(setattr, viewer, 'frame_token', token)
                             video = self.videos[wid] = Video(lambda pixels, frame_id, viewer=viewer, epoch=epoch, revision=revision, token=token: viewer.image(pixels, epoch, revision, token, frame_id),self.video_color)
                             video.stamp = stamp
@@ -803,7 +865,7 @@ class Viewer:
                         if wid in catalog and event.get('geometry_revision', 0) < catalog[wid]['geometry_revision']: continue
                         updated = dict(catalog); updated[wid] = event
                         updated = self.validate_windows(list(updated.values()))
-                        self.on_ui(self.apply_members, updated, epoch); catalog = updated
+                        members = self.on_ui(self.apply_members, updated, epoch); catalog = updated
                     elif kind == 'window.destroyed':
                         if wid not in catalog: continue
                         if wid == self.window_id: raise ValueError('session_exited')
@@ -812,38 +874,38 @@ class Viewer:
                             descendants = {key for key, value in catalog.items() if value.get('parent_id') in removed}
                             if descendants <= removed: break
                             removed |= descendants
+                        catalog = {key: value for key, value in catalog.items() if key not in removed}
                         for key in removed:
-                            catalog.pop(key, None)
                             video = self.videos.pop(key, None)
                             if video: video.close()
-                        self.on_ui(self.apply_members, catalog, epoch)
+                        members = self.on_ui(self.apply_members, catalog, epoch)
                     elif kind == 'session.exited':
                         raise ValueError('session_exited')
                     elif kind == 'input.authorization':
                         status={'pending':'请在远端桌面确认输入授权','denied':'远端输入授权被拒绝，请在远端重新授权','paused':'远端输入已暂停','ready':'已连接 · 输入已授权'}.get(event.get('state'))
                         if status:self.on_ui(self.status,status)
                     elif kind == 'clipboard.inline.data':
-                        if wid in catalog: self.on_ui(self.members[wid].copied, event)
+                        if wid in catalog: self.on_ui(members[wid].copied, event)
                     elif kind == 'clipboard.data':
                         if wid in catalog:
                             event['bundle'] = dict(kind='text',text=event.get('text'))
-                            self.on_ui(self.members[wid].copied,event)
+                            self.on_ui(members[wid].copied,event)
                     elif kind == 'clipboard.bundle':
                         if wid in catalog:
-                            viewer=self.members[wid]
+                            viewer=members[wid]
                             def download(event=dict(event),peer=self.peer_id):
                                 event['bundle']=clipboard_transfer.download(peer,event.get('transfer_id'));return event
                             self.on_ui(viewer.clipboard_job,download,viewer.copied)
                     elif kind == 'error':
                         code = event.get('code', '')
-                        viewer = self.members.get(wid, self)
+                        viewer = members.get(wid, self)
                         self.on_ui(viewer.status, message(code))
                         if code in ('session_exited', 'session_expired', 'sharing_disabled', 'desktop_locked'):
                             raise ValueError(code)
                         if code.startswith('clipboard_'):
                             if wid in catalog: self.on_ui(viewer.cancel_copy)
                             else:
-                                for member in list(self.members.values()): self.on_ui(member.cancel_copy)
+                                for member in list(members.values()): self.on_ui(member.cancel_copy)
             except (OSError, ValueError, EOFError, KeyError, TypeError, GLib.Error) as error:
                 self.epoch += 1; failure = message(error)
                 if str(error) in ('session_exited', 'session_expired', 'session_controlled', 'sharing_disabled', 'protocol_error', 'wrong_session'):
@@ -879,9 +941,9 @@ class Viewer:
             self.release_keys(); self.send(type='window.close.request')
             return True
         self.ready = False; self.closed.set()
-        if self.wire:
-            try: self.wire.socket.shutdown(2)
-            except OSError: pass
-        for viewer in list(self.members.values()): viewer.destroy_local()
+        wire = self.wire
+        if wire: wire.interrupt()
+        for viewer in list(self.members.values()):
+            if viewer is not self: viewer.destroy_local()
         self.members.clear(); self.destroy_local()
         return True
