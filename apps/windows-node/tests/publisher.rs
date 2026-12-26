@@ -282,7 +282,10 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
     .unwrap();
     let receiver_task = tokio::spawn(receiver.clone().run());
     receiver
-        .pair(&source.invite().unwrap(), &source.address().to_string())
+        .pair(
+            &source.invite().await.unwrap(),
+            &source.address().to_string(),
+        )
         .await
         .unwrap();
     let route = root

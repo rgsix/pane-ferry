@@ -1,6 +1,7 @@
 //! A slow window cannot block the publisher's control/other-window reader.
 //! After losing a coded frame, discard its dependent frames until an IDR.
-use crate::framing::Packet;
+use crate::framing::{validate_skipped_frame, Packet};
+use serde_json::Value;
 use std::sync::Arc;
 use tokio::{
     sync::{mpsc, Semaphore},
@@ -27,8 +28,12 @@ impl MediaQueue {
     pub fn needs_keyframe(&self) -> bool {
         self.waiting_keyframe
     }
-    pub fn accepts(&self, packet: &Packet) -> bool {
-        !self.waiting_keyframe || packet.value["key_frame"] == true
+    pub fn prepare(&self, value: Value, barrier: u64) -> anyhow::Result<Option<Packet>> {
+        if self.waiting_keyframe && value["key_frame"] != true {
+            validate_skipped_frame(&value)?;
+            return Ok(None);
+        }
+        Ok(Some(Packet::new(value, barrier)?))
     }
     pub fn failed(&mut self) {
         self.sender = None;
@@ -38,7 +43,7 @@ impl MediaQueue {
         self.waiting_keyframe = true;
     }
     pub fn enqueue(&mut self, mut packet: Packet, budget: &Arc<Semaphore>) {
-        if !self.accepts(&packet) {
+        if self.waiting_keyframe && packet.value()["key_frame"] != true {
             return;
         }
         if !packet.try_reserve(budget) {
@@ -76,6 +81,36 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn skipped_dependencies_still_require_valid_frames_and_keep_the_watermark() {
+        let slot = MediaQueue::default();
+        for data in [
+            "", "Zg==", "Zm8=", "YWJj", "Zm9v+/8=", "AA", "G===", "AB==", "!!!/AAAA", "Zg==ZA==",
+        ] {
+            let value = json!({"type":"frame","codec":"h264","data":data,"key_frame":false});
+            let valid = Packet::new(value.clone(), 9).is_ok();
+            let skipped = slot.prepare(value, 9);
+            assert_eq!(valid, skipped.is_ok(), "{data}");
+            if valid {
+                assert!(skipped.unwrap().is_none());
+            }
+        }
+        assert!(slot
+            .prepare(json!({"type":"frame","codec":"h264"}), 9)
+            .is_err());
+        assert!(slot.prepare(json!({"type":"frame","png":null}), 9).is_err());
+        let key = slot
+            .prepare(
+                json!({"type":"frame","codec":"h264","data":"YQ==","key_frame":true}),
+                10,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(key.barrier(), 10);
+        assert_eq!(key.payload(), b"a");
+        assert!(slot.needs_keyframe());
+    }
+
     #[tokio::test]
     async fn slow_window_drops_dependencies_until_a_keyframe_and_releases_quota() {
         let budget = Arc::new(Semaphore::new(1024));
@@ -85,12 +120,12 @@ mod tests {
         slot.enqueue(frame(1, true), &budget);
         slot.enqueue(frame(2, false), &budget);
         slot.enqueue(frame(3, false), &budget); // full: 3 and its dependents cannot be decoded
-        assert_eq!(rx.recv().await.unwrap().value["seq"], 1);
+        assert_eq!(rx.recv().await.unwrap().value()["seq"], 1);
         slot.enqueue(frame(4, false), &budget); // space is available, still reject a dependent
-        assert_eq!(rx.recv().await.unwrap().value["seq"], 2);
+        assert_eq!(rx.recv().await.unwrap().value()["seq"], 2);
         assert!(rx.try_recv().is_err());
         slot.enqueue(frame(5, true), &budget);
-        assert_eq!(rx.recv().await.unwrap().value["seq"], 5);
+        assert_eq!(rx.recv().await.unwrap().value()["seq"], 5);
         assert_eq!(budget.available_permits(), 1024);
     }
     #[tokio::test]

@@ -94,13 +94,13 @@ async fn pairing_bidirectional_three_devices_revoke_and_identity_pins() {
     let (_a, a) = node("A").await;
     let (_b, b) = node("B").await;
     let (_c, c) = node("C").await;
-    let invite = a.invite().unwrap();
+    let invite = a.invite().await.unwrap();
     b.pair(&invite, &a.address().to_string()).await.unwrap();
     assert!(
         c.pair(&invite, &a.address().to_string()).await.is_err(),
         "invitation must be one-use"
     );
-    c.pair(&a.invite().unwrap(), &a.address().to_string())
+    c.pair(&a.invite().await.unwrap(), &a.address().to_string())
         .await
         .unwrap();
     assert_eq!(
@@ -115,7 +115,7 @@ async fn pairing_bidirectional_three_devices_revoke_and_identity_pins() {
         request(&a, c.id(), json!({"type":"app.list","version":1})).await["name"],
         "C"
     );
-    a.revoke(b.id()).unwrap();
+    a.revoke(b.id()).await.unwrap();
     assert_eq!(
         request(&a, c.id(), json!({"type":"app.list","version":1})).await["name"],
         "C"
@@ -123,7 +123,7 @@ async fn pairing_bidirectional_three_devices_revoke_and_identity_pins() {
     let (socket, _) = UnixStream::pair().unwrap();
     assert!(a.receive(b.id(), socket).await.is_err());
     assert!(
-        b.pair(&c.invite().unwrap(), &a.address().to_string())
+        b.pair(&c.invite().await.unwrap(), &a.address().to_string())
             .await
             .is_err(),
         "certificate must match invitation"
@@ -133,7 +133,7 @@ async fn pairing_bidirectional_three_devices_revoke_and_identity_pins() {
 async fn independent_media_keeps_codec_order_and_metadata_before_frames() {
     let (_a, a) = node("A").await;
     let (_b, b) = node("B").await;
-    a.pair(&b.invite().unwrap(), &b.address().to_string())
+    a.pair(&b.invite().await.unwrap(), &b.address().to_string())
         .await
         .unwrap();
     let (x, y) = UnixStream::pair().unwrap();
@@ -176,7 +176,7 @@ async fn independent_media_keeps_codec_order_and_metadata_before_frames() {
 async fn native_peer_cannot_change_local_sharing_or_prepare_ssh_routes() {
     let (_a, a) = node("A").await;
     let (_b, b) = node("B").await;
-    a.pair(&b.invite().unwrap(), &b.address().to_string())
+    a.pair(&b.invite().await.unwrap(), &b.address().to_string())
         .await
         .unwrap();
     for kind in ["sharing.set", "permissions.request", "peer.prepare"] {
@@ -204,7 +204,7 @@ async fn native_peer_cannot_change_local_sharing_or_prepare_ssh_routes() {
 async fn terminal_control_event_is_delivered_before_eof() {
     let (_a, a) = node("A").await;
     let (_b, b) = node("B").await;
-    b.pair(&a.invite().unwrap(), &a.address().to_string())
+    b.pair(&a.invite().await.unwrap(), &a.address().to_string())
         .await
         .unwrap();
     for _ in 0..20 {

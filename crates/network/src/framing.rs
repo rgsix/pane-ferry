@@ -1,6 +1,7 @@
 use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
+use std::sync::OnceLock;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
@@ -36,13 +37,49 @@ pub async fn json<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> Resul
     writer.flush().await?;
     Ok(())
 }
+const HEADER: usize = 16;
+const MAX_FRAME: usize = 12 * 1024 * 1024;
+
+fn frame_key(value: &Value) -> &'static str {
+    if value["codec"] == "h264" {
+        "data"
+    } else {
+        "png"
+    }
+}
+
+// A skipped frame must still be a valid local message. Check the alphabet in
+// place and let STANDARD check only the final quartet (padding and unused bits).
+pub(crate) fn validate_skipped_frame(value: &Value) -> Result<()> {
+    let data = value
+        .get(frame_key(value))
+        .ok_or_else(|| anyhow::anyhow!("missing frame"))?
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid frame"))?
+        .as_bytes();
+    ensure!(data.len() % 4 == 0, "invalid frame");
+    ensure!(data.len() / 4 * 3 <= MAX_FRAME, "frame too large");
+    if !data.is_empty() {
+        let (body, tail) = data.split_at(data.len() - 4);
+        ensure!(
+            body.iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')),
+            "invalid frame"
+        );
+        STANDARD.decode_slice(tail, &mut [0; 3])?;
+    }
+    Ok(())
+}
+
 /// RWN/2: u32 JSON length, u32 binary length, u64 control watermark,
 /// JSON metadata, binary H.264/PNG payload. All integers are big endian.
 #[derive(Debug)]
 pub struct Packet {
-    pub value: Value,
-    pub payload: Vec<u8>,
-    pub barrier: u64,
+    value: Value,
+    payload: Vec<u8>,
+    barrier: u64,
+    // Inbound packets are normally restored directly, without serializing JSON.
+    prefix: OnceLock<Vec<u8>>,
     // Receiver-local QUIC stream identity; never serialized or supplied by peers.
     pub(crate) media_stream: Option<u64>,
     reservation: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -52,11 +89,7 @@ impl Packet {
     pub fn new(mut value: Value, barrier: u64) -> Result<Self> {
         let mut payload = Vec::new();
         if value["type"] == "frame" {
-            let key = if value["codec"] == "h264" {
-                "data"
-            } else {
-                "png"
-            };
+            let key = frame_key(&value);
             let encoded = value
                 .as_object_mut()
                 .and_then(|o| o.remove(key))
@@ -66,12 +99,13 @@ impl Packet {
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("invalid frame"))?,
             )?;
-            ensure!(payload.len() <= 12 * 1024 * 1024, "frame too large");
+            ensure!(payload.len() <= MAX_FRAME, "frame too large");
         }
         Ok(Self {
             value,
             payload,
             barrier,
+            prefix: OnceLock::new(),
             media_stream: None,
             reservation: None,
             peer_reservation: None,
@@ -97,22 +131,43 @@ impl Packet {
     }
     pub fn restore(mut self) -> Value {
         if self.value["type"] == "frame" {
-            let key = if self.value["codec"] == "h264" {
-                "data"
-            } else {
-                "png"
-            };
+            let key = frame_key(&self.value);
             self.value[key] = Value::String(STANDARD.encode(self.payload));
         }
         self.value
     }
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+    pub fn value_mut(&mut self) -> &mut Value {
+        self.prefix.take();
+        &mut self.value
+    }
+    pub fn into_value(self) -> Value {
+        self.value
+    }
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+    pub fn barrier(&self) -> u64 {
+        self.barrier
+    }
+
+    fn prefix(&self) -> &[u8] {
+        self.prefix.get_or_init(|| {
+            let mut bytes = Vec::with_capacity(256);
+            bytes.resize(HEADER, 0);
+            serde_json::to_writer(&mut bytes, &self.value).expect("serialize JSON value to Vec");
+            let meta = bytes.len() - HEADER;
+            bytes[..4].copy_from_slice(&(meta as u32).to_be_bytes());
+            bytes[4..8].copy_from_slice(&(self.payload.len() as u32).to_be_bytes());
+            bytes[8..HEADER].copy_from_slice(&self.barrier.to_be_bytes());
+            bytes
+        })
+    }
     pub async fn write<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> Result<()> {
-        let meta = serde_json::to_vec(&self.value)?;
-        ensure!(meta.len() + self.payload.len() <= MAX, "packet too large");
-        writer.write_u32(meta.len() as u32).await?;
-        writer.write_u32(self.payload.len() as u32).await?;
-        writer.write_u64(self.barrier).await?;
-        writer.write_all(&meta).await?;
+        ensure!(self.bytes() <= MAX, "packet too large");
+        writer.write_all(self.prefix()).await?;
         writer.write_all(&self.payload).await?;
         writer.flush().await?;
         Ok(())
@@ -123,7 +178,7 @@ impl Packet {
             .ok_or_else(|| anyhow::anyhow!("connection closed"))
     }
     pub async fn read_optional<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Self>> {
-        Self::read_bounded(reader, MAX, 12 * 1024 * 1024, true, false, None).await
+        Self::read_bounded(reader, MAX, MAX_FRAME, true, false, None).await
     }
     /// Before authentication (and for stream headers), never allocate from the
     /// media pool or accept a frame-sized metadata/body declaration.
@@ -136,7 +191,7 @@ impl Packet {
         reader: &mut R,
         peer: &std::sync::Arc<tokio::sync::Semaphore>,
     ) -> Result<Option<Self>> {
-        Self::read_bounded(reader, MAX, 12 * 1024 * 1024, true, false, Some(peer)).await
+        Self::read_bounded(reader, MAX, MAX_FRAME, true, false, Some(peer)).await
     }
     pub async fn read_control<R: AsyncRead + Unpin>(
         reader: &mut R,
@@ -154,23 +209,21 @@ impl Packet {
         control: bool,
         peer: Option<&std::sync::Arc<tokio::sync::Semaphore>>,
     ) -> Result<Option<Self>> {
-        let mut first = [0u8; 1];
-        if reader.read(&mut first).await? == 0 {
+        let mut header = [0u8; HEADER];
+        if reader.read(&mut header[..1]).await? == 0 {
             return Ok(None);
         }
         // Idle streams are valid. Once a packet begins, partial progress cannot
         // extend its absolute completion deadline indefinitely.
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            let mut length = [0u8; 4];
-            length[0] = first[0];
-            reader.read_exact(&mut length[1..]).await?;
-            let meta = u32::from_be_bytes(length) as usize;
-            let binary = reader.read_u32().await? as usize;
+            reader.read_exact(&mut header[1..]).await?;
+            let meta = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+            let binary = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
             ensure!(
                 meta > 0 && meta <= limit && binary <= binary_limit && meta + binary <= limit,
                 "packet too large"
             );
-            let barrier = reader.read_u64().await?;
+            let barrier = u64::from_be_bytes(header[8..].try_into().unwrap());
             let (reservation, peer_reservation) = if reserve {
                 let (global, local) = budget(meta + binary, control, peer).await?;
                 (Some(global), local)
@@ -191,6 +244,7 @@ impl Packet {
                 value,
                 payload,
                 barrier,
+                prefix: OnceLock::new(),
                 media_stream: None,
                 reservation,
                 peer_reservation,
@@ -199,7 +253,7 @@ impl Packet {
         .await?
     }
     pub fn bytes(&self) -> usize {
-        self.payload.len() + self.value.to_string().len()
+        self.payload.len() + self.prefix().len() - HEADER
     }
 }
 
@@ -266,6 +320,7 @@ mod tests {
             let mut header = Vec::new();
             header.extend(meta.to_be_bytes());
             header.extend(binary.to_be_bytes());
+            header.extend(0u64.to_be_bytes());
             assert!(Packet::read_header(&mut header.as_slice())
                 .await
                 .unwrap_err()
@@ -310,6 +365,33 @@ mod tests {
         assert_eq!(line_limit(&mut read, 64).await.unwrap()["type"], "hello");
     }
     #[tokio::test]
+    async fn cached_prefix_matches_rwn2_and_quota_excludes_header() {
+        let mut packet = Packet::new(
+            serde_json::json!({"type":"frame","codec":"h264","data":"AAECAw==","seq":55}),
+            0x0102030405060708,
+        )
+        .unwrap();
+        let meta = serde_json::to_vec(packet.value()).unwrap();
+        assert_eq!(packet.bytes(), meta.len() + 4);
+        let cached = packet.prefix().as_ptr();
+        let mut wire = Vec::new();
+        packet.write(&mut wire).await.unwrap();
+        assert_eq!(packet.prefix().as_ptr(), cached);
+        assert_eq!(&wire[..4], &(meta.len() as u32).to_be_bytes());
+        assert_eq!(&wire[4..16], &[0, 0, 0, 4, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&wire[16..16 + meta.len()], meta);
+        assert_eq!(&wire[16 + meta.len()..], &[0, 1, 2, 3]);
+        packet.value_mut()["seq"] = serde_json::json!(1234);
+        wire.clear();
+        packet.write(&mut wire).await.unwrap();
+        assert_eq!(wire.len(), HEADER + packet.bytes());
+        assert_eq!(
+            Packet::read(&mut wire.as_slice()).await.unwrap().value()["seq"],
+            1234
+        );
+    }
+
+    #[tokio::test]
     async fn binary_frame_roundtrip_and_oversize_before_allocation() {
         let packet = Packet::new(
             serde_json::json!({"type":"frame","codec":"h264","data":"AAECAw==","seq":55}),
@@ -321,7 +403,7 @@ mod tests {
         let packet = Packet::read(&mut wire.as_slice()).await.unwrap();
         assert_eq!(packet.barrier, 9);
         assert_eq!(packet.restore()["data"], "AAECAw==");
-        let mut hostile: &[u8] = &[255, 255, 255, 255, 255, 255, 255, 255];
+        let mut hostile: &[u8] = &[255; HEADER];
         assert!(Packet::read(&mut hostile).await.is_err());
     }
 }

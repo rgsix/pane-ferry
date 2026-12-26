@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
-    sync::{mpsc, Semaphore},
+    sync::{mpsc, Notify, Semaphore},
     task::JoinSet,
     time::Instant,
 };
@@ -110,6 +110,8 @@ pub struct Service {
     identity: Identity,
     endpoint: quinn::Endpoint,
     state: Mutex<State>,
+    persistence: Arc<tokio::sync::Mutex<()>>,
+    routes_changed: Notify,
     slots: Arc<Semaphore>,
     handshake_slots: Arc<Semaphore>,
     management_slots: Arc<Semaphore>,
@@ -169,6 +171,8 @@ impl Service {
                 dialers: HashMap::new(),
                 media: HashMap::new(),
             }),
+            persistence: Arc::new(tokio::sync::Mutex::new(())),
+            routes_changed: Notify::new(),
             slots: Arc::new(Semaphore::new(64)),
             handshake_slots: Arc::new(Semaphore::new(16)),
             management_slots: Arc::new(Semaphore::new(16)),
@@ -191,7 +195,33 @@ impl Service {
             address: self.address().to_string(),
         }
     }
-    pub fn invite(&self) -> Result<String> {
+    // Serialize the entire read/modify/save/publish operation. The blocking
+    // job owns the guard so even a cancelled handshake cannot let a later
+    // writer race a pending fsync or leave memory behind the committed file.
+    async fn persist<T: Send + 'static>(
+        self: &Arc<Self>,
+        operation: impl FnOnce(&Service) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let guard = self.persistence.clone().lock_owned().await;
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            operation(&service)
+        })
+        .await?
+    }
+    fn save_pending(&self, pending: Option<Pending>) -> Result<()> {
+        identity::save(&self.config.state.join("invitation.json"), &pending)?;
+        self.state.lock().unwrap().pending = pending;
+        Ok(())
+    }
+    fn save_peers(&self, peers: HashMap<String, Peer>) -> Result<()> {
+        identity::save(&self.config.state.join("peers.json"), &peers)?;
+        self.state.lock().unwrap().peers = peers;
+        self.routes_changed.notify_one();
+        Ok(())
+    }
+    pub async fn invite(self: &Arc<Self>) -> Result<String> {
         let token = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -203,10 +233,8 @@ impl Service {
             expires,
             claimed: None,
         });
-        let mut state = self.state.lock().unwrap();
-        identity::save(&self.config.state.join("invitation.json"), &pending)?;
-        state.pending = pending;
-        drop(state);
+        self.persist(move |service| service.save_pending(pending))
+            .await?;
         Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&Invitation {
             version: 2,
             peer: self.local_peer(),
@@ -222,25 +250,64 @@ impl Service {
             .get(peer)
             .is_some_and(|p| p.certificate == certificate)
     }
-    fn persist_peer(&self, peer: Peer) -> Result<()> {
+    async fn persist_peer(self: &Arc<Self>, peer: Peer) -> Result<()> {
+        self.persist(move |service| service.save_peer(peer, None))
+            .await
+    }
+    async fn accept_pair(self: &Arc<Self>, peer: Peer, token: &str) -> Result<String> {
+        let token = token.to_owned();
+        let id = peer.device_id.clone();
+        self.persist(move |service| service.save_peer(peer, Some(&token)))
+            .await?;
+        Ok(id)
+    }
+    fn save_peer(&self, peer: Peer, token: Option<&str>) -> Result<()> {
         peer.validate()?;
-        ensure!(peer.device_id != self.identity.id, "cannot pair with self");
-        let mut state = self.state.lock().unwrap();
-        if let Some(old) = state.peers.get(&peer.device_id) {
+        ensure!(peer.device_id != self.id(), "cannot pair with self");
+        let (mut peers, pending) = {
+            let state = self.state.lock().unwrap();
+            (state.peers.clone(), state.pending.clone())
+        };
+        if let Some(old) = peers.get(&peer.device_id) {
             ensure!(
                 old.certificate == peer.certificate,
                 "device identity changed; revoke before pairing again"
             );
         }
         ensure!(
-            state.peers.contains_key(&peer.device_id) || state.peers.len() < PEER_LIMIT,
+            peers.contains_key(&peer.device_id) || peers.len() < PEER_LIMIT,
             "too many peers"
         );
-        let mut next = state.peers.clone();
-        next.insert(peer.device_id.clone(), peer);
-        identity::save(&self.config.state.join("peers.json"), &next)?;
-        state.peers = next;
-        Ok(())
+        if let Some(token) = token {
+            let mut pending = pending.context("pairing disabled")?;
+            ensure!(
+                pending.expires >= now() && pending.token == token,
+                "invalid invitation"
+            );
+            let claim = (peer.device_id.clone(), peer.certificate.clone());
+            ensure!(
+                pending
+                    .claimed
+                    .as_ref()
+                    .is_none_or(|previous| previous == &claim),
+                "invitation already claimed"
+            );
+            // Preserve retry for this certificate alone even if the second save fails.
+            pending.claimed = Some(claim);
+            self.save_pending(Some(pending))?;
+        }
+        peers.insert(peer.device_id.clone(), peer);
+        self.save_peers(peers)
+    }
+    async fn update_address(self: &Arc<Self>, id: &str, address: SocketAddr) -> Result<()> {
+        let id = id.to_owned();
+        self.persist(move |service| {
+            // A queued address change must never reinsert a revoked device.
+            let mut peers = service.state.lock().unwrap().peers.clone();
+            peers.get_mut(&id).context("unknown device")?.address = address.to_string();
+            service.save_peers(peers)
+        })
+        .await
     }
     pub async fn pair(self: &Arc<Self>, invitation: &str, address: &str) -> Result<Peer> {
         ensure!(invitation.len() < 16384, "invalid invitation");
@@ -267,7 +334,7 @@ impl Service {
             )
             .await?;
         let connection = pending.connection.clone();
-        self.persist_peer(peer.clone())?;
+        self.persist_peer(peer.clone()).await?;
         self.register(&peer.device_id, &connection)?;
         pending.registered = true;
         let service = self.clone();
@@ -278,43 +345,53 @@ impl Service {
         Ok(peer)
     }
     fn register(&self, id: &str, connection: &Connection) -> Result<()> {
+        let certificate = identity::remote_certificate(connection)?;
+        let mut state = self.state.lock().unwrap();
         ensure!(
-            self.trusted(id, &identity::remote_certificate(connection)?),
+            state
+                .peers
+                .get(id)
+                .is_some_and(|p| p.certificate == certificate),
             "untrusted device"
         );
-        let mut state = self.state.lock().unwrap();
         let list = state.connections.entry(id.into()).or_default();
         list.retain(|c| c.close_reason().is_none());
         ensure!(list.len() < 4, "device connection limit");
         list.push(connection.clone());
         Ok(())
     }
-    pub fn revoke(&self, id: &str) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        if state
-            .pending
-            .as_ref()
-            .and_then(|p| p.claimed.as_ref())
-            .is_some_and(|(peer, _)| peer == id)
-        {
-            // Clear recovery before revoking trust: a crash cannot resurrect it.
-            identity::save(
-                &self.config.state.join("invitation.json"),
-                &Option::<Pending>::None,
-            )?;
-            state.pending = None;
-        }
-        let mut peers = state.peers.clone();
-        peers.remove(id);
-        identity::save(&self.config.state.join("peers.json"), &peers)?;
-        state.peers = peers;
-        state.quotas.remove(id);
-        if let Some(list) = state.connections.remove(id) {
-            for c in list {
-                c.close(1u32.into(), b"device revoked");
+    pub async fn revoke(self: &Arc<Self>, id: &str) -> Result<()> {
+        let id = id.to_owned();
+        self.persist(move |service| {
+            let (mut peers, claimed) = {
+                let state = service.state.lock().unwrap();
+                let claimed = state
+                    .pending
+                    .as_ref()
+                    .and_then(|p| p.claimed.as_ref())
+                    .is_some_and(|(peer, _)| peer == &id);
+                (state.peers.clone(), claimed)
+            };
+            if claimed {
+                // Clear recovery before revoking trust: a crash cannot resurrect it.
+                service.save_pending(None)?;
             }
-        }
-        Ok(())
+            peers.remove(&id);
+            service.save_peers(peers)?;
+            let connections = {
+                let mut state = service.state.lock().unwrap();
+                state.quotas.remove(&id);
+                state.dialers.remove(&id);
+                state.connections.remove(&id)
+            };
+            if let Some(list) = connections {
+                for c in list {
+                    c.close(1u32.into(), b"device revoked");
+                }
+            }
+            Ok(())
+        })
+        .await
     }
     pub fn status(&self) -> Value {
         let state = self.state.lock().unwrap();
@@ -331,10 +408,14 @@ impl Service {
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let listener = bind(&self.config.state.join("control.sock"))?;
         self.diagnostics.record("service_started", None, None);
+        let mut listeners = JoinSet::new();
         let service = self.clone();
-        let routes = tokio::spawn(async move { service.routes().await });
+        listeners.spawn(async move {
+            service.routes().await;
+            "routes"
+        });
         let service = self.clone();
-        let incoming = tokio::spawn(async move {
+        listeners.spawn(async move {
             while let Some(incoming) = service.endpoint.accept().await {
                 let Ok(permit) = service.handshake_slots.clone().try_acquire_owned() else {
                     incoming.refuse();
@@ -356,9 +437,16 @@ impl Service {
                     }
                 });
             }
+            "incoming"
         });
         loop {
-            let (socket, _) = listener.accept().await?;
+            let (socket, _) = tokio::select! {
+                stopped = listeners.join_next() => {
+                    let name = stopped.context("network listeners gone")?.context("network listener failed")?;
+                    bail!("network listener stopped: {name}");
+                }
+                accepted = listener.accept() => accepted?,
+            };
             if !same_user(&socket) {
                 continue;
             }
@@ -370,59 +458,17 @@ impl Service {
                 let _permit = permit;
                 let _ = service.management(socket).await;
             });
-            if routes.is_finished() || incoming.is_finished() {
-                bail!("network listener stopped");
-            }
         }
-    }
-    fn accept_pair(&self, peer: Peer, token: &str) -> Result<String> {
-        peer.validate()?;
-        ensure!(peer.device_id != self.id(), "cannot pair with self");
-        let mut state = self.state.lock().unwrap();
-        let mut pending = state.pending.clone().context("pairing disabled")?;
-        ensure!(
-            pending.expires >= now() && pending.token == token,
-            "invalid invitation"
-        );
-        let claim = (peer.device_id.clone(), peer.certificate.clone());
-        ensure!(
-            pending
-                .claimed
-                .as_ref()
-                .is_none_or(|previous| previous == &claim),
-            "invitation already claimed"
-        );
-        ensure!(
-            state
-                .peers
-                .get(&peer.device_id)
-                .is_none_or(|old| old.certificate == peer.certificate),
-            "device identity changed"
-        );
-        ensure!(
-            state.peers.contains_key(&peer.device_id) || state.peers.len() < PEER_LIMIT,
-            "too many peers"
-        );
-        pending.claimed = Some(claim);
-        // Persist the claim first so a lost acknowledgment or restart can retry
-        // the same authenticated identity, without authorizing a second peer.
-        identity::save(&self.config.state.join("invitation.json"), &Some(&pending))?;
-        state.pending = Some(pending);
-        let id = peer.device_id.clone();
-        let mut peers = state.peers.clone();
-        peers.insert(id.clone(), peer);
-        identity::save(&self.config.state.join("peers.json"), &peers)?;
-        state.peers = peers;
-        Ok(id)
     }
     async fn accept(
         self: Arc<Self>,
         connection: Connection,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) {
+        let mut registered = None;
         let result = tokio::time::timeout(TIMEOUT, async {
             let (mut send, mut recv) = connection.accept_bi().await?;
-            let request = Packet::read_header(&mut recv).await?.value;
+            let request = Packet::read_header(&mut recv).await?.into_value();
             let cert = identity::remote_certificate(&connection)?;
             let id = match request["op"].as_str() {
                 Some("auth") => {
@@ -439,28 +485,32 @@ impl Service {
                     self.accept_pair(
                         peer,
                         request["token"].as_str().context("missing invitation")?,
-                    )?
+                    )
+                    .await?
                 }
                 _ => bail!("unauthorized operation"),
             };
+            let slot = self
+                .slots
+                .clone()
+                .try_acquire_owned()
+                .context("trusted connection limit")?;
             self.register(&id, &connection)?;
+            registered = Some(id);
             Packet::new(json!({"ok":true}), 0)?.write(&mut send).await?;
             send.finish()?;
-            Ok::<_, anyhow::Error>(id)
+            Ok::<_, anyhow::Error>(slot)
         })
         .await
         .map_err(anyhow::Error::from)
         .and_then(|r| r);
         drop(permit);
         match result {
-            Ok(id) => {
-                if let Ok(_permit) = self.slots.clone().try_acquire_owned() {
-                    self.connected(connection, id).await;
-                } else {
-                    connection.close(1u32.into(), b"trusted connection limit");
-                }
-            }
+            Ok(_slot) => self.connected(connection, registered.unwrap()).await,
             Err(error) => {
+                if let Some(id) = registered {
+                    self.unregister(&id, &connection);
+                }
                 self.diagnostics
                     .record("authentication_failed", None, Some(&format!("{error:#}")));
                 connection.close(1u32.into(), b"authentication rejected");
@@ -557,7 +607,7 @@ impl Service {
                 Packet::read_header(&mut recv)
             )
             .await?
-            .value["ok"]
+            .value()["ok"]
                 == true,
             "authentication rejected"
         );
@@ -604,11 +654,18 @@ impl Service {
         self.diagnostics
             .record("connection_closed", Some(&id), Some(&reason));
         tasks.abort_all();
-        self.state
-            .lock()
-            .unwrap()
-            .media
-            .retain(|(cid, _), _| *cid != connection.stable_id());
+        self.unregister(&id, &connection);
+    }
+    fn unregister(&self, id: &str, connection: &Connection) {
+        let closed = connection.stable_id();
+        let mut state = self.state.lock().unwrap();
+        state.media.retain(|(cid, _), _| *cid != closed);
+        if let Some(list) = state.connections.get_mut(id) {
+            list.retain(|c| c.stable_id() != closed);
+            if list.is_empty() {
+                state.connections.remove(id);
+            }
+        }
     }
     async fn stream(
         self: Arc<Self>,
@@ -620,7 +677,7 @@ impl Service {
     ) -> Result<()> {
         let head = tokio::time::timeout(TIMEOUT, Packet::read_header(&mut recv))
             .await??
-            .value;
+            .into_value();
         match head["op"].as_str() {
             Some("rwp") => {
                 let channel = head["channel"].as_str().context("missing channel")?;
@@ -656,8 +713,8 @@ impl Service {
                             return Ok(());
                         };
                         ensure!(
-                            packet.value["type"] == "frame"
-                                && packet.value["window_id"] == head["window_id"],
+                            packet.value()["type"] == "frame"
+                                && packet.value()["window_id"] == head["window_id"],
                             "invalid media"
                         );
                         packet.media_stream = Some(media_stream);
@@ -692,9 +749,12 @@ impl Service {
         }
     }
     async fn routes(self: Arc<Self>) {
-        let mut listeners: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+        let mut tasks = JoinSet::new();
+        let mut listeners: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
         loop {
+            while tasks.try_join_next().is_some() {}
             let ids: Vec<_> = self.state.lock().unwrap().peers.keys().cloned().collect();
+            let has_peers = !ids.is_empty();
             listeners.retain(|id, task| {
                 if ids.contains(id) && !task.is_finished() {
                     true
@@ -715,7 +775,7 @@ impl Service {
                 let peer = id.clone();
                 listeners.insert(
                     id,
-                    tokio::spawn(async move {
+                    tasks.spawn(async move {
                         while let Ok((socket, _)) = listener.accept().await {
                             if !same_user(&socket) {
                                 continue;
@@ -733,7 +793,12 @@ impl Service {
                     }),
                 );
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // Notify retains a permit if peers changed during reconciliation.
+            // Retry failed binds and replace stopped listeners even without a change.
+            tokio::select! {
+                _ = self.routes_changed.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)), if has_peers => {}
+            }
         }
     }
     async fn management(self: Arc<Self>, socket: UnixStream) -> Result<()> {
@@ -743,7 +808,7 @@ impl Service {
         let result: Result<Value> = async {
             match request["op"].as_str() {
                 Some("status") => Ok(self.status()),
-                Some("invite") => Ok(json!({"invitation":self.invite()?,"expires_in":300})),
+                Some("invite") => Ok(json!({"invitation":self.invite().await?,"expires_in":300})),
                 Some("pair") => {
                     let peer = self
                         .pair(
@@ -756,25 +821,17 @@ impl Service {
                     Ok(json!({"device_id":peer.device_id}))
                 }
                 Some("revoke") => {
-                    self.revoke(request["device_id"].as_str().context("device required")?)?;
+                    self.revoke(request["device_id"].as_str().context("device required")?)
+                        .await?;
                     Ok(json!({"ok":true}))
                 }
                 Some("address") => {
                     let id = request["device_id"].as_str().context("device required")?;
-                    let mut peer = self
-                        .state
-                        .lock()
-                        .unwrap()
-                        .peers
-                        .get(id)
-                        .context("unknown device")?
-                        .clone();
-                    peer.address = request["address"]
+                    let address = request["address"]
                         .as_str()
                         .context("address required")?
-                        .parse::<SocketAddr>()?
-                        .to_string();
-                    self.persist_peer(peer)?;
+                        .parse::<SocketAddr>()?;
+                    self.update_address(id, address).await?;
                     Ok(json!({"ok":true}))
                 }
                 Some("bulk-upload" | "bulk-download") => {
@@ -827,9 +884,9 @@ impl Service {
                     tokio::select! {
                         packet = &mut packet => {
                             let mut packet = packet?;
-                            ensure!(packet.payload.is_empty() && allowed_request(&packet.value), "request not allowed");
-                            bind_display_peer(&mut packet.value, peer)?;
-                            tokio::time::timeout(TIMEOUT, framing::json(&mut write, &packet.value)).await??;
+                            ensure!(packet.payload().is_empty() && allowed_request(packet.value()), "request not allowed");
+                            bind_display_peer(packet.value_mut(), peer)?;
+                            tokio::time::timeout(TIMEOUT, framing::json(&mut write, packet.value())).await??;
                             break;
                         }
                         Some(id) = key_rx.recv() => {
@@ -859,8 +916,7 @@ impl Service {
                                 let window = value["window_id"].as_u64().context("missing window")?;
                                 ensure!(media.contains_key(&window) || media.len() < 64, "too many active windows");
                                 let slot = media.entry(window).or_default();
-                                let packet = Packet::new(value,barrier)?;
-                                if !slot.accepts(&packet) { break; }
+                                let Some(packet) = slot.prepare(value, barrier)? else { break; };
                                 if slot.sender.is_none() {
                                     serial = serial.checked_add(1).context("media generation overflow")?;
                                     slot.serial = serial;
@@ -1000,26 +1056,26 @@ impl Service {
                     tokio::select! {
                         biased;
                         packet = control_rx.recv() => {
-                            let packet = packet.context("control ended")??; ensure!(packet.value["type"] != "frame" && packet.barrier == merge.barrier+1, "control ordering");
-                            merge.barrier = packet.barrier; merge.observe(&packet.value)?;
-                            let value = merge.deliver(packet); framing::json(&mut write,&value).await?;
+                            let packet = packet.context("control ended")??; ensure!(packet.value()["type"] != "frame" && packet.barrier() == merge.barrier+1, "control ordering");
+                            merge.barrier = packet.barrier(); merge.observe(packet.value())?;
+                            merge.deliver(&mut write, packet).await?;
                         }
                         packet = rx.recv(), if pending.len() < 8 => {
                             let packet = packet.context("media ended")?;
-                            if packet.value["type"] == "media.failed" {
+                            if packet.value()["type"] == "media.failed" {
                                 // A single media stream may reset independently.
                                 // Its publisher restarts at an IDR; control and
                                 // other windows must remain usable meanwhile.
                             } else {
-                                ensure!(packet.value["type"] == "frame", "invalid media"); pending.push(packet);
+                                ensure!(packet.value()["type"] == "frame", "invalid media"); pending.push(packet);
                             }
                         }
                     }
                     let mut i = 0;
                     while i < pending.len() {
-                        if pending[i].barrier <= merge.barrier {
+                        if pending[i].barrier() <= merge.barrier {
                             let packet = pending.remove(i);
-                            if merge.current(&packet) { let value = merge.deliver(packet); framing::json(&mut write,&value).await?; }
+                            if merge.current(&packet) { merge.deliver(&mut write, packet).await?; }
                         } else { i += 1; }
                     }
                 }
@@ -1221,17 +1277,17 @@ impl Merge {
         Ok(())
     }
     fn current(&mut self, packet: &Packet) -> bool {
-        let Some(id) = packet.value["window_id"].as_u64() else {
+        let Some(id) = packet.value()["window_id"].as_u64() else {
             return false;
         };
-        if packet.barrier < self.reset
+        if packet.barrier() < self.reset
             || !self
                 .windows
                 .get(&id)
                 .is_some_and(|(born, revision, hidden)| {
                     !hidden
-                        && packet.barrier >= *born
-                        && packet.value["geometry_revision"].as_u64() == Some(*revision)
+                        && packet.barrier() >= *born
+                        && packet.value()["geometry_revision"].as_u64() == Some(*revision)
                 })
         {
             return false;
@@ -1248,13 +1304,17 @@ impl Merge {
         }
         true
     }
-    fn deliver(&mut self, packet: Packet) -> Value {
+    async fn deliver<W: tokio::io::AsyncWrite + Unpin>(
+        &mut self,
+        write: &mut W,
+        packet: Packet,
+    ) -> Result<()> {
         let mut value = packet.restore();
         if value.get("seq").is_some() {
             self.sequence += 1;
             value["seq"] = json!(self.sequence);
         }
-        value
+        tokio::time::timeout(TIMEOUT, framing::json(write, &value)).await?
     }
 }
 // The publisher socket is shared by paired devices. Only the network service
@@ -1342,9 +1402,10 @@ pub async fn receive_bulk<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWr
     write: &mut W,
     framed: bool,
 ) -> Result<()> {
+    let mut buffer = vec![0; 64 * 1024];
     loop {
         let size = read.read_u32().await?;
-        ensure!(size <= 64 * 1024, "bulk chunk too large");
+        ensure!(size as usize <= buffer.len(), "bulk chunk too large");
         if framed {
             write.write_u32(size).await?;
         }
@@ -1352,9 +1413,9 @@ pub async fn receive_bulk<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWr
             write.flush().await?;
             return Ok(());
         }
-        let mut bytes = vec![0; size as usize];
-        read.read_exact(&mut bytes).await?;
-        write.write_all(&bytes).await?;
+        let bytes = &mut buffer[..size as usize];
+        read.read_exact(bytes).await?;
+        write.write_all(bytes).await?;
     }
 }
 
@@ -1407,6 +1468,156 @@ mod tests {
         })
         .unwrap();
         (root, service)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_local_output_times_out_for_control_and_media() {
+        for value in [
+            json!({"type":"hello"}),
+            json!({"type":"frame","codec":"h264","data":"YQ=="}),
+        ] {
+            let (mut write, _reader) = tokio::io::duplex(1);
+            let packet = Packet::new(value, 1).unwrap();
+            let error = Merge::default()
+                .deliver(&mut write, packet)
+                .await
+                .unwrap_err();
+            assert!(error.is::<tokio::time::error::Elapsed>());
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_endpoint_stops_service_without_a_management_request() {
+        let (_root, service) = test_service();
+        let task = tokio::spawn(service.clone().run());
+        service.endpoint.close(0u32.into(), b"test complete");
+        let error = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("incoming"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn peer_changes_wake_idle_routes_and_revoke_removes_dialer() {
+        let (_root, service) = test_service();
+        let (_other, remote) = test_service();
+        let path = route_path(&service.config.state, remote.id());
+        let routes = tokio::spawn(service.clone().routes());
+        tokio::task::yield_now().await;
+        service.persist_peer(remote.local_peer()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !path.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        service
+            .state
+            .lock()
+            .unwrap()
+            .dialers
+            .insert(remote.id().into(), Arc::default());
+        service.revoke(remote.id()).await.unwrap();
+        assert!(!service
+            .state
+            .lock()
+            .unwrap()
+            .dialers
+            .contains_key(remote.id()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while path.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        routes.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_persistence_keeps_its_turn_until_disk_and_memory_agree() {
+        let (_root, service) = test_service();
+        let (_a, first) = test_service();
+        let (_b, second) = test_service();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let writer = service.clone();
+        let peer = first.local_peer();
+        let task = tokio::spawn(async move {
+            writer
+                .persist(move |service| {
+                    started.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5))?;
+                    service.save_peer(peer, None)
+                })
+                .await
+        });
+        ready.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(service.persistence.try_lock().is_err());
+        assert!(service.status()["peers"].as_array().unwrap().is_empty());
+        release.send(()).unwrap();
+        service.persist_peer(second.local_peer()).await.unwrap();
+        let path = service.config.state.join("peers.json");
+        let peers: HashMap<String, Peer> = identity::read(&path).unwrap();
+        assert!(peers.contains_key(first.id()) && peers.contains_key(second.id()));
+        assert_eq!(service.state.lock().unwrap().peers.len(), 2);
+        service.revoke(first.id()).await.unwrap();
+        assert!(service
+            .update_address(first.id(), second.address())
+            .await
+            .is_err());
+        let peers: HashMap<String, Peer> = identity::read(&path).unwrap();
+        assert!(!peers.contains_key(first.id()));
+    }
+
+    #[tokio::test]
+    async fn connection_exit_only_removes_its_own_generation() {
+        let (_root, service) = test_service();
+        let (_other, remote) = test_service();
+        service.persist_peer(remote.local_peer()).await.unwrap();
+        let connect = || async {
+            let dialing = service
+                .endpoint
+                .connect_with(
+                    service
+                        .identity
+                        .client(&remote.identity.certificate)
+                        .unwrap(),
+                    remote.address(),
+                    "lan-remoteapp",
+                )
+                .unwrap();
+            let (client, server) = tokio::join!(dialing, async {
+                remote.endpoint.accept().await.unwrap().await.unwrap()
+            });
+            let client = client.unwrap();
+            service.register(remote.id(), &client).unwrap();
+            (client, server)
+        };
+        let (old, _old_server) = connect().await;
+        let (new, _new_server) = connect().await;
+        old.close(0u32.into(), b"old");
+        service.clone().connected(old, remote.id().into()).await;
+        {
+            let state = service.state.lock().unwrap();
+            let live = &state.connections[remote.id()];
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].stable_id(), new.stable_id());
+        }
+        new.close(0u32.into(), b"new");
+        service.clone().connected(new, remote.id().into()).await;
+        assert!(!service
+            .state
+            .lock()
+            .unwrap()
+            .connections
+            .contains_key(remote.id()));
     }
 
     #[tokio::test]
@@ -1476,7 +1687,7 @@ mod tests {
             }
         });
         assert_eq!(
-            Packet::read(&mut responses).await.unwrap().value["type"],
+            Packet::read(&mut responses).await.unwrap().value()["type"],
             "hello"
         );
         Packet::new(json!({"version":1,"type":"audio.subscribe"}), 0)
@@ -1485,13 +1696,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            Packet::read(&mut responses).await.unwrap().value["type"],
+            Packet::read(&mut responses).await.unwrap().value()["type"],
             "audio.format"
         );
         for sequence in 1..=3 {
             let packet = Packet::read(&mut responses).await.unwrap();
-            assert_eq!(packet.barrier, sequence + 2);
-            assert!(packet.payload.is_empty());
+            assert_eq!(packet.barrier(), sequence + 2);
+            assert!(packet.payload().is_empty());
             assert_eq!(packet.restore()["data"], "AQID");
             Packet::new(
                 json!({"version":1,"type":"audio.ack","sequence":sequence}),
@@ -1633,9 +1844,9 @@ mod tests {
             for _ in 0..2 {
                 let (send, mut read) = client.accept_bi().await.unwrap();
                 let header = Packet::read_header(&mut read).await.unwrap();
-                assert_eq!(header.value["op"], "media");
+                assert_eq!(header.value()["op"], "media");
                 assert_ne!(read.id(), controls.id(), "video entered the control stream");
-                if header.value["window_id"] == 1 {
+                if header.value()["window_id"] == 1 {
                     // Consume one byte to prove a video packet is in flight,
                     // then put it back for the later recovery read. No complete
                     // frame can fit in the negotiated 32 KiB receive window.
@@ -1645,7 +1856,10 @@ mod tests {
                     let read = std::io::Cursor::new(prefix).chain(read);
                     stalled = Some((send, read));
                 } else {
-                    assert_eq!(Packet::read(&mut read).await.unwrap().value["window_id"], 2);
+                    assert_eq!(
+                        Packet::read(&mut read).await.unwrap().value()["window_id"],
+                        2
+                    );
                     other = true;
                 }
             }
@@ -1660,10 +1874,10 @@ mod tests {
             let mut control_live = false;
             loop {
                 let packet = Packet::read(&mut controls).await.unwrap();
-                if packet.value["text"] == "control-live" {
+                if packet.value()["text"] == "control-live" {
                     control_live = true;
                 }
-                if packet.value["text"] == "ordered-input-seen" {
+                if packet.value()["text"] == "ordered-input-seen" {
                     assert!(control_live);
                     break;
                 }
@@ -1678,8 +1892,8 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let packet = Packet::read(&mut stalled).await.unwrap();
-                if packet.value["recovery"] == true {
-                    assert_eq!(packet.value["key_frame"], true);
+                if packet.value()["recovery"] == true {
+                    assert_eq!(packet.value()["key_frame"], true);
                     break;
                 }
             }
@@ -1710,7 +1924,7 @@ mod tests {
         transport.max_concurrent_bidi_streams(0u32.into());
         config.transport_config(Arc::new(transport));
         remote.endpoint.set_server_config(Some(config));
-        service.persist_peer(peer.clone()).unwrap();
+        service.persist_peer(peer.clone()).await.unwrap();
         let dialing = service
             .endpoint
             .connect_with(
@@ -1746,15 +1960,20 @@ mod tests {
     async fn lost_pair_ack_can_retry_same_identity_but_not_after_revoke() {
         let (root, service) = test_service();
         let (_other_root, other) = test_service();
-        let invitation: Invitation =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(service.invite().unwrap()).unwrap())
-                .unwrap();
+        let invitation: Invitation = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(service.invite().await.unwrap())
+                .unwrap(),
+        )
+        .unwrap();
         let peer = other.local_peer();
         service
             .accept_pair(peer.clone(), &invitation.token)
+            .await
             .unwrap();
         service
             .accept_pair(peer.clone(), &invitation.token)
+            .await
             .unwrap();
         let persisted: Option<Pending> =
             identity::read(&root.path().join("n/invitation.json")).unwrap();
@@ -1762,9 +1981,10 @@ mod tests {
         let (_third_root, third) = test_service();
         assert!(service
             .accept_pair(third.local_peer(), &invitation.token)
+            .await
             .is_err());
-        service.revoke(&peer.device_id).unwrap();
-        assert!(service.accept_pair(peer, &invitation.token).is_err());
+        service.revoke(&peer.device_id).await.unwrap();
+        assert!(service.accept_pair(peer, &invitation.token).await.is_err());
     }
     #[tokio::test(start_paused = true)]
     async fn queued_dials_share_one_deadline_instead_of_serial_timeouts() {
@@ -1873,7 +2093,7 @@ mod tests {
         transport.max_concurrent_bidi_streams(0u32.into());
         config.transport_config(Arc::new(transport));
         remote.endpoint.set_server_config(Some(config));
-        service.persist_peer(peer.clone()).unwrap();
+        service.persist_peer(peer.clone()).await.unwrap();
         let endpoint = remote.endpoint.clone();
         let stalled = tokio::spawn(async move {
             let connection = endpoint.accept().await.unwrap().await.unwrap();
@@ -1902,7 +2122,7 @@ mod tests {
         remote
             .endpoint
             .set_server_config(Some(remote.identity.server().unwrap()));
-        remote.persist_peer(service.local_peer()).unwrap();
+        remote.persist_peer(service.local_peer()).await.unwrap();
         let accepting = remote.clone();
         let server = tokio::spawn(async move {
             let connection = accepting.endpoint.accept().await.unwrap().await.unwrap();
@@ -2013,7 +2233,7 @@ mod tests {
         );
         assert!(merge.current(&frame(5, false)));
         let mut obsolete_geometry = frame(9, true);
-        obsolete_geometry.value["geometry_revision"] = json!(0);
+        obsolete_geometry.value_mut()["geometry_revision"] = json!(0);
         assert!(!merge.current(&obsolete_geometry));
         assert!(
             merge.current(&frame(5, false)),
@@ -2023,7 +2243,7 @@ mod tests {
             .observe(&json!({"type":"window.created","window_id":8,"geometry_revision":1}))
             .unwrap();
         let mut other = frame(1, true);
-        other.value["window_id"] = json!(8);
+        other.value_mut()["window_id"] = json!(8);
         assert!(
             merge.current(&other),
             "stream generations are scoped to a window"
@@ -2057,6 +2277,30 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(requests.iter().filter(|&&b| b == b'\n').count(), 2);
     }
+    #[tokio::test]
+    async fn bulk_reuses_only_the_declared_part_of_each_chunk() {
+        let mut input = Vec::new();
+        input.extend(65536u32.to_be_bytes());
+        input.extend([7u8; 65536]);
+        input.extend([0, 0, 0, 1, 42, 0, 0, 0, 0]);
+        let mut output = Vec::new();
+        receive_bulk(&mut input.as_slice(), &mut output, true)
+            .await
+            .unwrap();
+        assert_eq!(output, input);
+        output.clear();
+        receive_bulk(&mut input.as_slice(), &mut output, false)
+            .await
+            .unwrap();
+        assert_eq!(output.len(), 65537);
+        assert_eq!(output[65536], 42);
+        assert!(
+            receive_bulk(&mut 65537u32.to_be_bytes().as_slice(), &mut output, false)
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn truncated_bulk_has_no_success_terminator() {
         let mut bytes: &[u8] = &[0, 0, 0, 3, b'a', b'b', b'c'];
