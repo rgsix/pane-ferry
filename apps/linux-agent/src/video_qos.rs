@@ -62,6 +62,7 @@ impl VideoQos {
     pub fn feedback_enabled(&self) -> bool {
         self.feedback
     }
+    #[cfg(test)]
     pub fn target(&self) -> u8 {
         self.target
     }

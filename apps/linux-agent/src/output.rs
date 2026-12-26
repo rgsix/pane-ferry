@@ -165,6 +165,7 @@ impl Output {
     pub fn take_refreshes(&self) -> Vec<u32> {
         self.queue.0.lock().unwrap().refresh.drain().collect()
     }
+    #[cfg(test)]
     pub fn enable_video(&self, max_fps: u8, feedback: bool) -> Result<()> {
         self.enable_video_color(max_fps, feedback, Default::default())
     }
@@ -323,14 +324,13 @@ fn write_loop(
                     shared.0.lock().unwrap().request_refresh(window.window_id)?;
                     continue;
                 }
-                if !generations.contains_key(&window.window_id) {
+                let generation = *generations.entry(window.window_id).or_insert_with(|| {
                     next_generation += 1;
-                    generations.insert(window.window_id, next_generation);
-                }
+                    next_generation
+                });
                 if generations.len() > 64 {
                     bail!("video window limit")
                 }
-                let generation = generations[&window.window_id];
                 let (fps, bitrate_percent) = {
                     let state = qos.lock().unwrap();
                     (state.cap(), state.bitrate_percent())

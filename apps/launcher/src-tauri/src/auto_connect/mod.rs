@@ -695,18 +695,20 @@ async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>) {
     // A manual request arriving now reuses this exact session after the gate.
     let result = crate::launch_connected(
         peer,
-        app.clone(),
-        endpoint.clone(),
-        window.id.clone(),
-        request,
-        Some(1),
-        None,
-        window.icon_png,
-        Some(window.name),
-        Some(fps),
-        Some(key),
-        None,
-        background,
+        app,
+        endpoint,
+        crate::LaunchRequest {
+            app_id: window.id.clone(),
+            request_id: request,
+            render_scale: Some(1),
+            scene: None,
+            icon_png: window.icon_png,
+            app_name: Some(window.name),
+            video_fps: Some(fps),
+            application_key: Some(key),
+            launch_mode: None,
+            background,
+        },
     )
     .await;
     let mut data = peer.data.lock_recover();
@@ -748,7 +750,7 @@ mod tests {
             ("desktop_authorization_denied", false),
         ] {
             let error = crate::LaunchFailure {
-                kind: "remote".into(),
+                kind: "remote",
                 message: code.into(),
                 retry_same_request: false,
                 code: Some(code.into()),

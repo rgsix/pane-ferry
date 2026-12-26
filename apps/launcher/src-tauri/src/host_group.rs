@@ -169,22 +169,33 @@ pub fn lookup(
     query().map_err(|_| "无法读取本机接收会话，请稍后重试。".into())
 }
 
+pub struct AttachRequest<'a> {
+    pub session: &'a str,
+    pub target: Option<&'a str>,
+    pub fps: u8,
+    pub background: bool,
+    pub icon: Option<&'a str>,
+    pub picture_mode: crate::display_settings::PictureMode,
+    pub video_color: crate::display_settings::VideoColor,
+}
+
 /// The lock serializes startup across threads and launcher processes. A live
 /// owner's socket is never unlinked, even if its main loop is temporarily busy.
 pub fn attach_or_start(
     group: &str,
     command: &mut Command,
-    session: &str,
-    target: Option<&str>,
-    fps: u8,
-    background: bool,
-    icon: Option<&str>,
-    picture_mode: crate::display_settings::PictureMode,
-    video_color: crate::display_settings::VideoColor,
+    request: AttachRequest<'_>,
 ) -> Result<Attachment, String> {
-    attach_inner(
-        group,
-        command,
+    let session = request.session;
+    attach_inner(group, command, request)
+        .map_err(|_| format!("无法接入本机应用入口。远端会话 {session} 已保留，可重试连接。"))
+}
+fn attach_inner(
+    group: &str,
+    command: &mut Command,
+    request: AttachRequest<'_>,
+) -> io::Result<Attachment> {
+    let AttachRequest {
         session,
         target,
         fps,
@@ -192,20 +203,7 @@ pub fn attach_or_start(
         icon,
         picture_mode,
         video_color,
-    )
-    .map_err(|_| format!("无法接入本机应用入口。远端会话 {session} 已保留，可重试连接。"))
-}
-fn attach_inner(
-    group: &str,
-    command: &mut Command,
-    session: &str,
-    target: Option<&str>,
-    fps: u8,
-    background: bool,
-    icon: Option<&str>,
-    picture_mode: crate::display_settings::PictureMode,
-    video_color: crate::display_settings::VideoColor,
-) -> io::Result<Attachment> {
+    } = request;
     if group.len() != 64
         || !group
             .bytes()
@@ -445,25 +443,29 @@ mod tests {
         let one = attach_or_start(
             &group,
             &mut Command::new("/usr/bin/false"),
-            "one",
-            Some("window-one"),
-            30,
-            false,
-            None,
-            crate::display_settings::PictureMode::Adapt,
-            crate::display_settings::VideoColor::Compatible,
+            AttachRequest {
+                session: "one",
+                target: Some("window-one"),
+                fps: 30,
+                background: false,
+                icon: None,
+                picture_mode: crate::display_settings::PictureMode::Adapt,
+                video_color: crate::display_settings::VideoColor::Compatible,
+            },
         )
         .unwrap();
         let two = attach_or_start(
             &group,
             &mut Command::new("/usr/bin/false"),
-            "two",
-            Some("window-two"),
-            60,
-            true,
-            None,
-            crate::display_settings::PictureMode::Source,
-            crate::display_settings::VideoColor::Full,
+            AttachRequest {
+                session: "two",
+                target: Some("window-two"),
+                fps: 60,
+                background: true,
+                icon: None,
+                picture_mode: crate::display_settings::PictureMode::Source,
+                video_color: crate::display_settings::VideoColor::Full,
+            },
         )
         .unwrap();
         assert_eq!(one.pid, two.pid);
@@ -531,25 +533,29 @@ mod tests {
         let one = attach_or_start(
             &group,
             &mut command(),
-            "one",
-            Some("window-one"),
-            30,
-            false,
-            None,
-            crate::display_settings::PictureMode::Adapt,
-            crate::display_settings::VideoColor::Compatible,
+            AttachRequest {
+                session: "one",
+                target: Some("window-one"),
+                fps: 30,
+                background: false,
+                icon: None,
+                picture_mode: crate::display_settings::PictureMode::Adapt,
+                video_color: crate::display_settings::VideoColor::Compatible,
+            },
         )
         .unwrap();
         let two = attach_or_start(
             &group,
             &mut Command::new("/usr/bin/false"),
-            "two",
-            Some("window-two"),
-            60,
-            true,
-            None,
-            crate::display_settings::PictureMode::Adapt,
-            crate::display_settings::VideoColor::Compatible,
+            AttachRequest {
+                session: "two",
+                target: Some("window-two"),
+                fps: 60,
+                background: true,
+                icon: None,
+                picture_mode: crate::display_settings::PictureMode::Adapt,
+                video_color: crate::display_settings::VideoColor::Compatible,
+            },
         )
         .unwrap();
         assert_eq!(one.pid, two.pid);
@@ -591,13 +597,15 @@ mod tests {
         let three = attach_or_start(
             &group,
             &mut Command::new("/usr/bin/false"),
-            "three",
-            Some("window-three"),
-            30,
-            true,
-            None,
-            crate::display_settings::PictureMode::Adapt,
-            crate::display_settings::VideoColor::Compatible,
+            AttachRequest {
+                session: "three",
+                target: Some("window-three"),
+                fps: 30,
+                background: true,
+                icon: None,
+                picture_mode: crate::display_settings::PictureMode::Adapt,
+                video_color: crate::display_settings::VideoColor::Compatible,
+            },
         )
         .unwrap();
         assert_eq!(three.pid, pid);

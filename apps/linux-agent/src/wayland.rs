@@ -1385,7 +1385,7 @@ pub struct X11Geometry {
     input_priority: bool,
 }
 impl X11Geometry {
-    fn compositor_id<'a>(windows: &'a Value, pid: u32, xid: u32) -> Option<&'a str> {
+    fn compositor_id(windows: &Value, pid: u32, xid: u32) -> Option<&str> {
         windows.as_array()?.iter().find_map(|window| {
             (window["xwindow"] == xid && window["pid"] == pid)
                 .then(|| window["id"].as_str())

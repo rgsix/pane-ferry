@@ -165,27 +165,34 @@ impl Service {
         });
         Ok(())
     }
+    fn remove_receiver(mut current: std::sync::MutexGuard<'_, Option<Receiver>>) {
+        // Receiver::drop waits for the child to exit. Keep status queries live.
+        let removed = current.take();
+        drop(current);
+        drop(removed);
+    }
     fn detach(&self, peer: &str, offer: &str) -> Result<(), String> {
-        let mut current = self.current(Some(peer))?;
-        if let Some(r) = current.as_mut() {
-            if r.peer != peer || r.offer != offer {
-                return Err("当前设备已切换，请刷新。".into());
-            }
-            *current = None;
+        let current = self.current(Some(peer))?;
+        if current
+            .as_ref()
+            .is_some_and(|r| r.peer != peer || r.offer != offer)
+        {
+            return Err("当前设备已切换，请刷新。".into());
         }
+        Self::remove_receiver(current);
         Ok(())
     }
     fn forget(&self, peer: &str) {
         use crate::runtime::MutexExt;
-        let mut current = self.receiver.lock_recover();
+        let current = self.receiver.lock_recover();
         if current.as_ref().is_some_and(|r| r.peer == peer) {
-            *current = None;
+            Self::remove_receiver(current);
         }
     }
     pub fn shutdown(&self) {
         use crate::runtime::MutexExt;
         self.closed.store(true, Ordering::Release);
-        *self.receiver.lock_recover() = None;
+        Self::remove_receiver(self.receiver.lock_recover());
     }
 }
 
@@ -344,6 +351,40 @@ pub async fn display_extension_action(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn receiver_slot_is_unlocked_while_detach_waits_for_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("delayed_exit.py");
+        std::fs::write(
+            &script,
+            "import os, sys, time\nos.write(1, b'A')\nsys.stdin.buffer.read()\nos.write(1, b'E')\ntime.sleep(30)\n",
+        ).unwrap();
+        let service = Service::default();
+        service.accept(&script, "a", "one").unwrap();
+        let mut status = service
+            .current(None)
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .status
+            .try_clone()
+            .unwrap();
+        status.set_nonblocking(false).unwrap();
+        status
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut marker = [0];
+        status.read_exact(&mut marker).unwrap();
+        assert_eq!(&marker, b"A");
+        std::thread::scope(|scope| {
+            scope.spawn(|| service.detach("a", "one").unwrap());
+            // EOF on the child's stdin signals that Receiver::drop has begun.
+            status.read_exact(&mut marker).unwrap();
+            assert_eq!(&marker, b"E");
+            assert!(service.receiver.try_lock().unwrap().is_none());
+        });
+    }
+
     #[test]
     fn unresponsive_receiver_is_reaped_on_detach_forget_shutdown_and_drop() {
         let dir = tempfile::tempdir().unwrap();

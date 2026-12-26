@@ -76,7 +76,6 @@ pub(super) struct Candidate {
     pub id: u32,
     pub pid: u32,
     pub parent: Option<u32>,
-    pub visible: bool,
 }
 struct Member {
     identity: Identity,
@@ -248,7 +247,6 @@ mod tests {
             id,
             pid: std::process::id(),
             parent,
-            visible: true,
         }
     }
     #[test]

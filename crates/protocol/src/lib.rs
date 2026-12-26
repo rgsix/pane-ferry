@@ -31,8 +31,8 @@ impl SceneSize {
         dimensions(self.width, self.height)?;
         if self.width < 640
             || self.height < 480
-            || self.width % u32::from(scale) != 0
-            || self.height % u32::from(scale) != 0
+            || !self.width.is_multiple_of(u32::from(scale))
+            || !self.height.is_multiple_of(u32::from(scale))
         {
             bail!("invalid scene dimensions")
         }

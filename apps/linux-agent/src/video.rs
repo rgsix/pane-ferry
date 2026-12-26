@@ -318,9 +318,6 @@ fn connect_wake(api: &'static Api, sink: Object, wake: Arc<FrameWake>) -> Result
 // the streaming thread is stopped before the final references are released.
 unsafe impl Send for PipeWireCapture {}
 impl PipeWireCapture {
-    pub fn new(node: u32, wake: Arc<FrameWake>) -> Result<Self> {
-        Self::new_colored(node, wake, paneferry_protocol::ColorMode::Compatible)
-    }
     pub fn new_colored(
         node: u32,
         wake: Arc<FrameWake>,
@@ -1467,17 +1464,19 @@ mod tests {
         assert!(!source.is_null());
         // gst_buffer_add_video_crop_meta is a public header macro over these
         // two exported functions, rather than an exported function itself.
-        let (add_meta, crop_info): (
-            unsafe extern "C" fn(Object, *const c_void, Object) -> *mut VideoCropMeta,
-            unsafe extern "C" fn() -> *const c_void,
-        ) = unsafe {
+        type AddMeta = unsafe extern "C" fn(Object, *const c_void, Object) -> *mut VideoCropMeta;
+        type CropInfo = unsafe extern "C" fn() -> *const c_void;
+        let (add_meta, crop_info) = unsafe {
             let core = libc::dlopen(c"libgstreamer-1.0.so.0".as_ptr(), libc::RTLD_NOW);
             let video = libc::dlopen(c"libgstvideo-1.0.so.0".as_ptr(), libc::RTLD_NOW);
             assert!(!core.is_null() && !video.is_null());
             let add = libc::dlsym(core, c"gst_buffer_add_meta".as_ptr());
             let info = libc::dlsym(video, c"gst_video_crop_meta_get_info".as_ptr());
             assert!(!add.is_null() && !info.is_null());
-            (std::mem::transmute(add), std::mem::transmute(info))
+            (
+                std::mem::transmute::<Object, AddMeta>(add),
+                std::mem::transmute::<Object, CropInfo>(info),
+            )
         };
         let mut ready = libc::pollfd {
             fd: wake.event_fd(),
@@ -1564,8 +1563,13 @@ mod tests {
     fn ninety_fps_timestamps_fit_identity_datarate_at_maximum_resolution() {
         let description = pipeline(4000, 2000, 90, EncoderKind::X264);
         assert!(description.contains("framerate=90/1"));
-        assert!(description.contains("datarate=1080000000"));
-        assert!(1_080_000_000 < i32::MAX);
+        let datarate = description
+            .split_ascii_whitespace()
+            .find_map(|word| word.strip_prefix("datarate="))
+            .expect("missing identity datarate")
+            .parse::<i32>()
+            .expect("identity datarate must fit a signed 32-bit integer");
+        assert_eq!(datarate, 1_080_000_000);
     }
     #[test]
     fn gpu_timestamps_use_pitched_input_before_va_conversion() {

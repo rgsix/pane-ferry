@@ -60,7 +60,7 @@ pub(super) fn fit(
     // At most 4096 widths, with only two candidate heights per width. The
     // budget and aspect limits give an interval before increment alignment.
     for w in lo.0..=hi.0 {
-        if w < base.0 || (w - base.0) % inc.0 != 0 {
+        if w < base.0 || !(w - base.0).is_multiple_of(inc.0) {
             continue;
         }
         let mut low = lo.1.max(base.1);

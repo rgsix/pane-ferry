@@ -348,7 +348,7 @@ impl Driver {
                     _ = self.painted.changed() => {
                         let ticket = *self.painted.borrow_and_update();
                         let Some(index) = pending.iter().position(|(n, _)| *n == ticket) else { continue; };
-                        let (_, id) = pending.drain(..=index).last().unwrap();
+                        let (_, id) = pending.drain(..=index).next_back().unwrap();
                         active = true;
                         *self.display.phase.lock_recover() = "active";
                         if let Some(id) = id {

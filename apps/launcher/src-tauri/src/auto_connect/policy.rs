@@ -195,6 +195,7 @@ impl Planner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::slice::from_ref;
     fn window(id: &str, app: &str) -> DesktopWindowInfo {
         serde_json::from_value(
             serde_json::json!({"id":id,"app_id":app,"application_key":app,
@@ -227,8 +228,8 @@ mod tests {
     fn multiple_applications_union_rules_and_connect_each_window_once() {
         let mut p = Planner::default();
         let old = window("old", "editor");
-        p.observe(&[old.clone()], &[all(), all()], 0);
-        assert!(next(&p, &[old.clone()], &[all()], 0).is_none());
+        p.observe(from_ref(&old), &[all(), all()], 0);
+        assert!(next(&p, from_ref(&old), &[all()], 0).is_none());
         let windows = [old, window("new", "chooser")];
         let rules = [all(), selected("chooser")];
         p.observe(&windows, &rules, 100);
@@ -278,16 +279,16 @@ mod tests {
         p.baseline(&[]);
         let mut w = window("new", "chooser");
         w.session_id = Some("session".into());
-        p.observe(&[w.clone()], &[all(), all()], 0);
-        p.dismiss(&[w.id.clone()], "session", 100);
+        p.observe(from_ref(&w), &[all(), all()], 0);
+        p.dismiss(from_ref(&w.id), "session", 100);
         p.disarm();
         p.baseline(&[]);
-        p.observe(&[w.clone()], &[all()], 4999);
-        assert!(next(&p, &[w.clone()], &[all()], 4999).is_none());
-        p.observe(&[w.clone()], &[all()], 9000);
+        p.observe(from_ref(&w), &[all()], 4999);
+        assert!(next(&p, from_ref(&w), &[all()], 4999).is_none());
+        p.observe(from_ref(&w), &[all()], 9000);
         assert!(next(&p, &[w], &[all()], 9000).is_none());
         let fresh = window("different", "chooser");
-        p.observe(&[fresh.clone()], &[all()], 9001);
+        p.observe(from_ref(&fresh), &[all()], 9001);
         assert!(next(&p, &[fresh], &[all()], 9001).is_some());
     }
     #[test]
@@ -295,10 +296,10 @@ mod tests {
         let mut p = Planner::default();
         p.baseline(&[]);
         let w = window("new", "chooser");
-        p.observe(&[w.clone()], &[all()], 0);
-        let (_, first) = next(&p, &[w.clone()], &[all()], 0).unwrap();
+        p.observe(from_ref(&w), &[all()], 0);
+        let (_, first) = next(&p, from_ref(&w), &[all()], 0).unwrap();
         p.finish(&w.id, true, 0);
-        assert!(next(&p, &[w.clone()], &[all()], 4999).is_none());
+        assert!(next(&p, from_ref(&w), &[all()], 4999).is_none());
         assert_eq!(next(&p, &[w], &[all()], 5000).unwrap().1, first);
         let mut unsupported = window("tooltip", "editor");
         unsupported.auto_connectable = false;

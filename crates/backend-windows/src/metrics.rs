@@ -42,22 +42,6 @@ fn percentile(sorted: &[u64], percent: usize) -> u64 {
     sorted[(sorted.len() * percent).div_ceil(100).saturating_sub(1)]
 }
 
-#[cfg(test)]
-mod tests {
-    use super::percentile;
-    #[test]
-    fn nearest_rank_percentiles_remain_ordered_for_small_samples() {
-        for len in 1..=2048 {
-            let values: Vec<_> = (0..len).collect();
-            let p50 = percentile(&values, 50);
-            let p95 = percentile(&values, 95);
-            let p99 = percentile(&values, 99);
-            assert!(p50 <= p95 && p95 <= p99);
-        }
-        assert_eq!(percentile(&[10, 20], 95), 20);
-        assert_eq!(percentile(&[10, 20], 50), 10);
-    }
-}
 pub struct Span {
     stage: &'static str,
     start: Option<Instant>,
@@ -73,5 +57,22 @@ impl Drop for Span {
         if let Some(start) = self.start {
             sample(self.stage, start.elapsed());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percentile;
+    #[test]
+    fn nearest_rank_percentiles_remain_ordered_for_small_samples() {
+        for len in 1..=2048 {
+            let values: Vec<_> = (0..len).collect();
+            let p50 = percentile(&values, 50);
+            let p95 = percentile(&values, 95);
+            let p99 = percentile(&values, 99);
+            assert!(p50 <= p95 && p95 <= p99);
+        }
+        assert_eq!(percentile(&[10, 20], 95), 20);
+        assert_eq!(percentile(&[10, 20], 50), 10);
     }
 }

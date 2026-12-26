@@ -80,7 +80,7 @@ async fn run(ack_ms: Option<u64>, bbr: bool, drop_every: usize, mbps: u64) {
                     } else { now };
                     if source == server_addr && len >= 1000 {
                         eligible += 1;
-                        if drop_every != 0 && eligible % drop_every == 0 {
+                        if drop_every != 0 && eligible.is_multiple_of(drop_every) {
                             continue;
                         }
                     }

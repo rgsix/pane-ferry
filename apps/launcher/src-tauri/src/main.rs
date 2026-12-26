@@ -364,13 +364,15 @@ fn spawn_host(
     let attached = host_group::attach_or_start(
         &path.group,
         &mut command,
-        session_id,
-        source.as_ref().map(|s| s.target_id.as_str()),
-        video_fps,
-        background,
-        icon.as_deref(),
-        picture_mode,
-        video_color,
+        host_group::AttachRequest {
+            session: session_id,
+            target: source.as_ref().map(|s| s.target_id.as_str()),
+            fps: video_fps,
+            background,
+            icon: icon.as_deref(),
+            picture_mode,
+            video_color,
+        },
     )?;
     let pid = attached.pid;
     let (stop, stop_requests) = std::sync::mpsc::channel();
@@ -500,6 +502,10 @@ async fn resume_session(
     })
 }
 #[tauri::command]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep the flat launch_app invoke arguments"
+)]
 async fn launch_app(
     app: tauri::AppHandle,
     endpoint: Device,
@@ -538,18 +544,20 @@ async fn launch_app(
     }
     let result = launch_connected(
         &peer,
-        app,
-        endpoint,
-        app_id,
-        request_id,
-        render_scale,
-        scene,
-        icon_png,
-        app_name,
-        video_fps,
-        application_key,
-        launch_mode,
-        false,
+        &app,
+        &endpoint,
+        LaunchRequest {
+            app_id,
+            request_id,
+            render_scale,
+            scene,
+            icon_png,
+            app_name,
+            video_fps,
+            application_key,
+            launch_mode,
+            background: false,
+        },
     )
     .await;
     if result
@@ -568,10 +576,7 @@ fn launch_target_id(app_id: &str, mode: Option<transport::LaunchMode>) -> String
         _ => app_id.to_owned(),
     }
 }
-async fn launch_connected(
-    peer: &Arc<auto_connect::Peer>,
-    app: tauri::AppHandle,
-    endpoint: Device,
+struct LaunchRequest {
     app_id: String,
     request_id: String,
     render_scale: Option<u8>,
@@ -582,6 +587,12 @@ async fn launch_connected(
     application_key: Option<String>,
     launch_mode: Option<transport::LaunchMode>,
     background: bool,
+}
+async fn launch_connected(
+    peer: &Arc<auto_connect::Peer>,
+    app: &tauri::AppHandle,
+    endpoint: &Device,
+    request: LaunchRequest,
 ) -> Result<LaunchResult, LaunchFailure> {
     endpoint.validate()?;
     // A local-sized scene canvas would resize the source even when the receiver
@@ -591,16 +602,18 @@ async fn launch_connected(
     {
         None
     } else {
-        scene
+        request.scene
     };
-    let video_fps = requested_video_fps(video_fps)?;
-    transport::validate_id(&app_id)?;
-    transport::validate_id(&request_id)?;
-    let key = application_key.unwrap_or_else(|| app_id.clone());
-    let host = PreparedHost::prepare(&app, &endpoint, peer, key.clone(), app_name)
+    let video_fps = requested_video_fps(request.video_fps)?;
+    transport::validate_id(&request.app_id)?;
+    transport::validate_id(&request.request_id)?;
+    let key = request
+        .application_key
+        .unwrap_or_else(|| request.app_id.clone());
+    let host = PreparedHost::prepare(app, endpoint, peer, key.clone(), request.app_name)
         .await
         .map_err(|message| LaunchFailure::local(message, false))?;
-    let target_id = launch_target_id(&app_id, launch_mode);
+    let target_id = launch_target_id(&request.app_id, request.launch_mode);
     let existing = host
         .lookup(None, Some(&target_id))
         .await
@@ -609,18 +622,18 @@ async fn launch_connected(
         (session_id, None, "该窗口已连接，继续使用现有接收窗口。")
     } else {
         // Startup uses ordinary resolution. Existing sessions retain source scale.
-        let target = resolve_target(&app, &endpoint).await?;
+        let target = resolve_target(app, endpoint).await?;
         peer.check_active()?;
         let session = transport::launch_native(
             &target,
-            &app_id,
-            &request_id,
-            render_scale.unwrap_or(1),
+            &request.app_id,
+            &request.request_id,
+            request.render_scale.unwrap_or(1),
             scene,
-            launch_mode,
+            request.launch_mode,
         )
         .await?;
-        let message = if app_id.starts_with("window-") {
+        let message = if request.app_id.starts_with("window-") {
             "现有窗口客户端已启动，原应用的内容和登录状态保留。"
         } else {
             "已连接应用窗口；已有窗口保留原缩放。实际接收像素与放大比例见窗口标题。"
@@ -632,7 +645,13 @@ async fn launch_connected(
         target_id,
     };
     let pid = host
-        .attach(&session_id, icon_png, video_fps, Some(source), background)
+        .attach(
+            &session_id,
+            request.icon_png,
+            video_fps,
+            Some(source),
+            request.background,
+        )
         .await
         .map_err(|message| LaunchFailure::local(message, true))?;
     Ok(LaunchResult {

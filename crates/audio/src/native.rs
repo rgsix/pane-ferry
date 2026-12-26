@@ -40,67 +40,6 @@ struct Sample {
     captured: Instant,
 }
 
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-    #[test]
-    #[ignore = "plays a quiet 440 Hz tone on the real default output device"]
-    fn real_loopback_opus_playback_and_last_subscriber_cleanup() {
-        let mut first = subscribe().unwrap();
-        let second = subscribe().unwrap();
-        assert!(Arc::ptr_eq(&first._capture, &second._capture));
-        let capture_stop = first._capture.stop.clone();
-        let player = Player::start().unwrap();
-        let playback_stop = player.stop.clone();
-        let mut encoder = crate::encoder().unwrap();
-        let mut decoder = opus::Decoder::new(RATE, opus::Channels::Stereo).unwrap();
-        let mut encoded = [0; MAX_PACKET];
-        let mut decoded = [0.0; SAMPLES * 2];
-        let mut peak_rms = 0.0f32;
-        let mut packets = 0;
-        for sequence in 1..=100 {
-            let pcm: Vec<f32> = (0..SAMPLES)
-                .flat_map(|i| {
-                    let phase = ((sequence - 1) as usize * SAMPLES + i) as f32
-                        * 440.0
-                        * std::f32::consts::TAU
-                        / RATE as f32;
-                    [phase.sin() * 0.03; 2]
-                })
-                .collect();
-            let count = encoder.encode_float(&pcm, &mut encoded).unwrap();
-            player
-                .push(Packet {
-                    sequence,
-                    created: Instant::now(),
-                    data: encoded[..count].to_vec(),
-                })
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(10));
-            while let Ok(packet) = first.receiver.try_recv() {
-                let packet = packet.unwrap();
-                let count = decoder
-                    .decode_float(&packet.data, &mut decoded, false)
-                    .unwrap();
-                assert_eq!(count, SAMPLES);
-                let rms =
-                    (decoded.iter().map(|v| v * v).sum::<f32>() / decoded.len() as f32).sqrt();
-                peak_rms = peak_rms.max(rms);
-                packets += 1;
-            }
-        }
-        drop(player);
-        assert!(playback_stop.load(Ordering::Acquire));
-        drop(first);
-        assert!(!capture_stop.load(Ordering::Acquire));
-        drop(second);
-        assert!(capture_stop.load(Ordering::Acquire));
-        eprintln!("loopback packets={packets} peak_rms={peak_rms:.5}; shared capture and stop guards verified");
-        assert!(packets >= 50, "not enough captured audio packets");
-        assert!(peak_rms > 0.001, "system output was silent or muted");
-    }
-}
-
 #[cfg(windows)]
 fn input_stream<T>(
     device: &cpal::Device,
@@ -342,32 +281,6 @@ pub struct PlaybackSnapshot {
     pub sample_rate: u64,
     pub prebuffer_ms: u64,
 }
-#[cfg(test)]
-mod playback_tests {
-    use super::*;
-    #[test]
-    fn retransmission_burst_drops_old_packets_without_disconnect() {
-        let player = Player {
-            packets: Arc::new(ArrayQueue::new(16)),
-            stop: Arc::new(AtomicBool::new(false)),
-            failed: Arc::new(AtomicBool::new(false)),
-            stats: Arc::new(PlaybackStats::default()),
-        };
-        for sequence in 1..=24 {
-            player
-                .push(Packet {
-                    sequence,
-                    created: Instant::now(),
-                    data: vec![1],
-                })
-                .unwrap();
-        }
-        assert!(player.healthy());
-        assert_eq!(player.stats().packet_drops, 8);
-        assert_eq!(player.packets.pop().unwrap().sequence, 9);
-        assert_eq!(player.packets.len(), 15);
-    }
-}
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -594,4 +507,92 @@ fn playback_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "plays a quiet 440 Hz tone on the real default output device"]
+    fn real_loopback_opus_playback_and_last_subscriber_cleanup() {
+        let mut first = subscribe().unwrap();
+        let second = subscribe().unwrap();
+        assert!(Arc::ptr_eq(&first._capture, &second._capture));
+        let capture_stop = first._capture.stop.clone();
+        let player = Player::start().unwrap();
+        let playback_stop = player.stop.clone();
+        let mut encoder = crate::encoder().unwrap();
+        let mut decoder = opus::Decoder::new(RATE, opus::Channels::Stereo).unwrap();
+        let mut encoded = [0; MAX_PACKET];
+        let mut decoded = [0.0; SAMPLES * 2];
+        let mut peak_rms = 0.0f32;
+        let mut packets = 0;
+        for sequence in 1..=100 {
+            let pcm: Vec<f32> = (0..SAMPLES)
+                .flat_map(|i| {
+                    let phase = ((sequence - 1) as usize * SAMPLES + i) as f32
+                        * 440.0
+                        * std::f32::consts::TAU
+                        / RATE as f32;
+                    [phase.sin() * 0.03; 2]
+                })
+                .collect();
+            let count = encoder.encode_float(&pcm, &mut encoded).unwrap();
+            player
+                .push(Packet {
+                    sequence,
+                    created: Instant::now(),
+                    data: encoded[..count].to_vec(),
+                })
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            while let Ok(packet) = first.receiver.try_recv() {
+                let packet = packet.unwrap();
+                let count = decoder
+                    .decode_float(&packet.data, &mut decoded, false)
+                    .unwrap();
+                assert_eq!(count, SAMPLES);
+                let rms =
+                    (decoded.iter().map(|v| v * v).sum::<f32>() / decoded.len() as f32).sqrt();
+                peak_rms = peak_rms.max(rms);
+                packets += 1;
+            }
+        }
+        drop(player);
+        assert!(playback_stop.load(Ordering::Acquire));
+        drop(first);
+        assert!(!capture_stop.load(Ordering::Acquire));
+        drop(second);
+        assert!(capture_stop.load(Ordering::Acquire));
+        eprintln!("loopback packets={packets} peak_rms={peak_rms:.5}; shared capture and stop guards verified");
+        assert!(packets >= 50, "not enough captured audio packets");
+        assert!(peak_rms > 0.001, "system output was silent or muted");
+    }
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+    #[test]
+    fn retransmission_burst_drops_old_packets_without_disconnect() {
+        let player = Player {
+            packets: Arc::new(ArrayQueue::new(16)),
+            stop: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(AtomicBool::new(false)),
+            stats: Arc::new(PlaybackStats::default()),
+        };
+        for sequence in 1..=24 {
+            player
+                .push(Packet {
+                    sequence,
+                    created: Instant::now(),
+                    data: vec![1],
+                })
+                .unwrap();
+        }
+        assert!(player.healthy());
+        assert_eq!(player.stats().packet_drops, 8);
+        assert_eq!(player.packets.pop().unwrap().sequence, 9);
+        assert_eq!(player.packets.len(), 15);
+    }
 }

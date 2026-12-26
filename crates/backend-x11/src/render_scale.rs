@@ -11,6 +11,340 @@ struct Canvas {
     linear: Option<Arc<crate::linear_capture::Buffer>>,
 }
 
+pub(super) struct RenderScale {
+    formats: Option<render::QueryPictFormatsReply>,
+    root: u32,
+    visual: u32,
+    depth: u8,
+    canvas: Option<Canvas>,
+    leased: Vec<Canvas>,
+    linear: Option<crate::linear_capture::Device>,
+    linear_enabled: bool,
+    linear_probed: bool,
+}
+impl RenderScale {
+    pub fn new(conn: &RustConnection, root: u32) -> Self {
+        let screen = conn.setup().roots.iter().find(|s| s.root == root).unwrap();
+        let formats = conn
+            .render_query_pict_formats()
+            .ok()
+            .and_then(|c| c.reply().ok());
+        let visual = screen
+            .allowed_depths
+            .iter()
+            .flat_map(|d| &d.visuals)
+            .find(|v| v.visual_id == screen.root_visual);
+        let linear_enabled = formats.is_some()
+            && screen.root_depth == 24
+            && conn.setup().image_byte_order == ImageOrder::LSB_FIRST
+            && conn
+                .setup()
+                .pixmap_formats
+                .iter()
+                .any(|f| f.depth == 24 && f.bits_per_pixel == 32 && f.scanline_pad == 32)
+            && visual.is_some_and(|v| {
+                (v.red_mask, v.green_mask, v.blue_mask) == (0xff0000, 0xff00, 0xff)
+            });
+        Self {
+            formats,
+            root,
+            visual: screen.root_visual,
+            depth: screen.root_depth,
+            canvas: None,
+            leased: Vec::new(),
+            linear: None,
+            linear_enabled,
+            linear_probed: false,
+        }
+    }
+    fn format(&self, visual: u32) -> Result<u32> {
+        self.formats
+            .as_ref()
+            .context("RENDER unavailable")?
+            .screens
+            .iter()
+            .flat_map(|s| &s.depths)
+            .flat_map(|d| &d.visuals)
+            .find(|v| v.visual == visual)
+            .map(|v| v.format)
+            .context("RENDER visual unavailable")
+    }
+    fn clear_current(&mut self, conn: &RustConnection) {
+        if let Some(c) = self.canvas.take() {
+            if let Some(b) = &c.linear {
+                b.retire(conn);
+            }
+            let _ = conn.render_free_picture(c.picture);
+            let _ = conn.free_pixmap(c.pixmap);
+        }
+    }
+    fn clear(&mut self, conn: &RustConnection) {
+        for c in self.canvas.take().into_iter().chain(self.leased.drain(..)) {
+            if let Some(linear) = &c.linear {
+                linear.retire(conn);
+            }
+            let _ = conn.render_free_picture(c.picture);
+            let _ = conn.free_pixmap(c.pixmap);
+        }
+    }
+    fn available_canvas(&mut self, conn: &RustConnection, target: (u32, u32)) -> Result<()> {
+        if self
+            .canvas
+            .as_ref()
+            .and_then(|c| c.linear.as_ref())
+            .is_some_and(|b| Arc::strong_count(b) > 1)
+        {
+            self.leased.push(self.canvas.take().unwrap());
+        }
+        for i in (0..self.leased.len()).rev() {
+            if self.leased[i]
+                .linear
+                .as_ref()
+                .is_some_and(|b| Arc::strong_count(b) == 1)
+            {
+                let c = self.leased.swap_remove(i);
+                if self.canvas.is_none() && c.size == target {
+                    self.canvas = Some(c);
+                } else {
+                    if let Some(b) = &c.linear {
+                        b.retire(conn);
+                    }
+                    let _ = conn.render_free_picture(c.picture);
+                    let _ = conn.free_pixmap(c.pixmap);
+                }
+            }
+        }
+        // Four targets, at most 32 MP, independent of pending frame budgets.
+        // Backpressure retries damage instead of overwriting an in-flight BO.
+        ensure!(
+            self.canvas.is_some() || self.leased.len() < 4,
+            "GPU target pool busy"
+        );
+        Ok(())
+    }
+    fn scale(
+        &mut self,
+        conn: &RustConnection,
+        drawable: u32,
+        visual: u32,
+        source: (u32, u32),
+        target: (u32, u32),
+    ) -> Result<u32> {
+        let source_format = self.format(visual)?;
+        let target_format = self.format(self.visual)?;
+        if self
+            .canvas
+            .as_ref()
+            .is_none_or(|c| c.size != target || (c.linear.is_some() && !self.linear_enabled))
+        {
+            self.clear_current(conn);
+            let pixmap = conn.generate_id()?;
+            let picture = conn.generate_id()?;
+            let linear = if self.linear_enabled {
+                self.linear
+                    .as_ref()
+                    .and_then(|d| d.buffer(conn, self.root, pixmap, target).ok())
+                    .map(Arc::new)
+            } else {
+                None
+            };
+            if linear.is_none() {
+                self.linear_enabled = false;
+                conn.create_pixmap(
+                    self.depth,
+                    pixmap,
+                    self.root,
+                    target.0 as u16,
+                    target.1 as u16,
+                )?
+                .check()?;
+            }
+            if let Err(error) = (|| -> Result<()> {
+                conn.render_create_picture(
+                    picture,
+                    pixmap,
+                    target_format,
+                    &render::CreatePictureAux::new(),
+                )?
+                .check()?;
+                if linear.is_some() {
+                    // Initialize even-sized chroma borders once on the GPU.
+                    // Every visible pixel is subsequently overwritten by SRC.
+                    conn.render_fill_rectangles(
+                        render::PictOp::SRC,
+                        picture,
+                        render::Color {
+                            red: 0,
+                            green: 0,
+                            blue: 0,
+                            alpha: u16::MAX,
+                        },
+                        &[Rectangle {
+                            x: 0,
+                            y: 0,
+                            width: (target.0 + target.0 % 2) as u16,
+                            height: (target.1 + target.1 % 2) as u16,
+                        }],
+                    )?
+                    .check()?;
+                }
+                Ok(())
+            })() {
+                let _ = conn.free_pixmap(pixmap);
+                return Err(error);
+            }
+            self.canvas = Some(Canvas {
+                pixmap,
+                picture,
+                size: target,
+                linear,
+            });
+        }
+        let source_picture = conn.generate_id()?;
+        let result = (|| -> Result<()> {
+            let created = conn.render_create_picture(
+                source_picture,
+                drawable,
+                source_format,
+                &render::CreatePictureAux::new().repeat(render::Repeat::PAD),
+            )?;
+            let filtered = conn.render_set_picture_filter(source_picture, b"bilinear", &[])?;
+            let fixed = |a: u32, b: u32| ((u64::from(a) << 16) / u64::from(b)) as i32;
+            let transformed = conn.render_set_picture_transform(
+                source_picture,
+                render::Transform {
+                    matrix11: fixed(source.0, target.0),
+                    matrix12: 0,
+                    matrix13: 0,
+                    matrix21: 0,
+                    matrix22: fixed(source.1, target.1),
+                    matrix23: 0,
+                    matrix31: 0,
+                    matrix32: 0,
+                    matrix33: 1 << 16,
+                },
+            )?;
+            let composed = conn.render_composite(
+                render::PictOp::SRC,
+                source_picture,
+                0u32,
+                self.canvas.as_ref().unwrap().picture,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                target.0 as u16,
+                target.1 as u16,
+            )?;
+            // Queue the whole ordered operation before checking its final
+            // sequence. Earlier checks then use the same server round trip.
+            for check in [
+                composed.check(),
+                transformed.check(),
+                filtered.check(),
+                created.check(),
+            ] {
+                check?;
+            }
+            Ok(())
+        })();
+        let _ = conn.render_free_picture(source_picture);
+        result?;
+        Ok(self.canvas.as_ref().unwrap().pixmap)
+    }
+    pub fn capture_drawable(
+        &mut self,
+        conn: &RustConnection,
+        drawable: u32,
+        visual: u32,
+        source: (u32, u32),
+        target: (u32, u32),
+    ) -> Result<Option<(u32, u32)>> {
+        if self.formats.is_none() || target.0 > source.0 || target.1 > source.1 {
+            return Ok(None);
+        }
+        self.available_canvas(conn, target)?;
+        // Keymap-only X11 connections and native Wayland capture must not open
+        // a render device. Probe once, on this backend's first pixel request.
+        if !self.linear_probed {
+            self.linear_probed = true;
+            if self.linear_enabled {
+                self.linear = crate::linear_capture::Device::new(conn, self.root);
+                self.linear_enabled = self.linear.is_some();
+            }
+        }
+        if source == target && !self.linear_enabled {
+            return Ok(None);
+        }
+        // A resized named pixmap must never be stretched using stale metadata.
+        let geometry = conn.get_geometry(drawable)?.reply()?;
+        ensure!(
+            (u32::from(geometry.width), u32::from(geometry.height)) == source,
+            "capture drawable changed size"
+        );
+        let source_format = self
+            .format(visual)
+            .ok()
+            .and_then(|id| self.formats.as_ref()?.formats.iter().find(|f| f.id == id));
+        if source_format.is_some_and(|f| f.depth != geometry.depth) {
+            bail!("capture drawable changed depth");
+        }
+        match self.scale(conn, drawable, visual, source, target) {
+            Ok(pixmap) => Ok(Some((pixmap, self.visual))),
+            Err(_) => {
+                self.clear(conn);
+                self.formats = None;
+                Ok(None)
+            }
+        }
+    }
+    pub fn capture_linear(
+        &mut self,
+        conn: &RustConnection,
+        drawable: u32,
+    ) -> Option<(u8, u32, Vec<u8>)> {
+        let canvas = self.canvas.as_mut().filter(|c| c.pixmap == drawable)?;
+        if !self.linear_enabled {
+            return None;
+        }
+        match Arc::get_mut(canvas.linear.as_mut()?)?.snapshot(conn, drawable) {
+            Ok(bytes) => Some((self.depth, self.visual, bytes)),
+            Err(_) => {
+                // Keep this valid pixmap alive for the ordinary SHM fallback.
+                // The next frame replaces it with a standard render target.
+                self.linear_enabled = false;
+                None
+            }
+        }
+    }
+    pub fn capture_gpu(
+        &mut self,
+        conn: &RustConnection,
+        drawable: u32,
+    ) -> Result<Option<Arc<DmaBufFrame>>> {
+        let Some(canvas) = self.canvas.as_mut().filter(|c| c.pixmap == drawable) else {
+            return Ok(None);
+        };
+        if !self.linear_enabled {
+            return Ok(None);
+        }
+        let Some(buffer) = canvas.linear.as_mut() else {
+            return Ok(None);
+        };
+        if Arc::get_mut(buffer)
+            .context("GPU target still leased")?
+            .ready(conn, drawable)
+            .is_err()
+        {
+            self.linear_enabled = false;
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(DmaBufFrame::new(buffer.clone()))))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,338 +823,5 @@ mod tests {
         conn.free_pixmap(source)?;
         conn.flush()?;
         Ok(())
-    }
-}
-pub(super) struct RenderScale {
-    formats: Option<render::QueryPictFormatsReply>,
-    root: u32,
-    visual: u32,
-    depth: u8,
-    canvas: Option<Canvas>,
-    leased: Vec<Canvas>,
-    linear: Option<crate::linear_capture::Device>,
-    linear_enabled: bool,
-    linear_probed: bool,
-}
-impl RenderScale {
-    pub fn new(conn: &RustConnection, root: u32) -> Self {
-        let screen = conn.setup().roots.iter().find(|s| s.root == root).unwrap();
-        let formats = conn
-            .render_query_pict_formats()
-            .ok()
-            .and_then(|c| c.reply().ok());
-        let visual = screen
-            .allowed_depths
-            .iter()
-            .flat_map(|d| &d.visuals)
-            .find(|v| v.visual_id == screen.root_visual);
-        let linear_enabled = formats.is_some()
-            && screen.root_depth == 24
-            && conn.setup().image_byte_order == ImageOrder::LSB_FIRST
-            && conn
-                .setup()
-                .pixmap_formats
-                .iter()
-                .any(|f| f.depth == 24 && f.bits_per_pixel == 32 && f.scanline_pad == 32)
-            && visual.is_some_and(|v| {
-                (v.red_mask, v.green_mask, v.blue_mask) == (0xff0000, 0xff00, 0xff)
-            });
-        Self {
-            formats,
-            root,
-            visual: screen.root_visual,
-            depth: screen.root_depth,
-            canvas: None,
-            leased: Vec::new(),
-            linear: None,
-            linear_enabled,
-            linear_probed: false,
-        }
-    }
-    fn format(&self, visual: u32) -> Result<u32> {
-        self.formats
-            .as_ref()
-            .context("RENDER unavailable")?
-            .screens
-            .iter()
-            .flat_map(|s| &s.depths)
-            .flat_map(|d| &d.visuals)
-            .find(|v| v.visual == visual)
-            .map(|v| v.format)
-            .context("RENDER visual unavailable")
-    }
-    fn clear_current(&mut self, conn: &RustConnection) {
-        if let Some(c) = self.canvas.take() {
-            if let Some(b) = &c.linear {
-                b.retire(conn);
-            }
-            let _ = conn.render_free_picture(c.picture);
-            let _ = conn.free_pixmap(c.pixmap);
-        }
-    }
-    fn clear(&mut self, conn: &RustConnection) {
-        for c in self.canvas.take().into_iter().chain(self.leased.drain(..)) {
-            if let Some(linear) = &c.linear {
-                linear.retire(conn);
-            }
-            let _ = conn.render_free_picture(c.picture);
-            let _ = conn.free_pixmap(c.pixmap);
-        }
-    }
-    fn available_canvas(&mut self, conn: &RustConnection, target: (u32, u32)) -> Result<()> {
-        if self
-            .canvas
-            .as_ref()
-            .and_then(|c| c.linear.as_ref())
-            .is_some_and(|b| Arc::strong_count(b) > 1)
-        {
-            self.leased.push(self.canvas.take().unwrap());
-        }
-        for i in (0..self.leased.len()).rev() {
-            if self.leased[i]
-                .linear
-                .as_ref()
-                .is_some_and(|b| Arc::strong_count(b) == 1)
-            {
-                let c = self.leased.swap_remove(i);
-                if self.canvas.is_none() && c.size == target {
-                    self.canvas = Some(c);
-                } else {
-                    if let Some(b) = &c.linear {
-                        b.retire(conn);
-                    }
-                    let _ = conn.render_free_picture(c.picture);
-                    let _ = conn.free_pixmap(c.pixmap);
-                }
-            }
-        }
-        // Four targets, at most 32 MP, independent of pending frame budgets.
-        // Backpressure retries damage instead of overwriting an in-flight BO.
-        ensure!(
-            self.canvas.is_some() || self.leased.len() < 4,
-            "GPU target pool busy"
-        );
-        Ok(())
-    }
-    fn scale(
-        &mut self,
-        conn: &RustConnection,
-        drawable: u32,
-        visual: u32,
-        source: (u32, u32),
-        target: (u32, u32),
-    ) -> Result<u32> {
-        let source_format = self.format(visual)?;
-        let target_format = self.format(self.visual)?;
-        if self
-            .canvas
-            .as_ref()
-            .is_none_or(|c| c.size != target || (c.linear.is_some() && !self.linear_enabled))
-        {
-            self.clear_current(conn);
-            let pixmap = conn.generate_id()?;
-            let picture = conn.generate_id()?;
-            let linear = if self.linear_enabled {
-                self.linear
-                    .as_ref()
-                    .and_then(|d| d.buffer(conn, self.root, pixmap, target).ok())
-                    .map(Arc::new)
-            } else {
-                None
-            };
-            if linear.is_none() {
-                self.linear_enabled = false;
-                conn.create_pixmap(
-                    self.depth,
-                    pixmap,
-                    self.root,
-                    target.0 as u16,
-                    target.1 as u16,
-                )?
-                .check()?;
-            }
-            if let Err(error) = (|| -> Result<()> {
-                conn.render_create_picture(
-                    picture,
-                    pixmap,
-                    target_format,
-                    &render::CreatePictureAux::new(),
-                )?
-                .check()?;
-                if linear.is_some() {
-                    // Initialize even-sized chroma borders once on the GPU.
-                    // Every visible pixel is subsequently overwritten by SRC.
-                    conn.render_fill_rectangles(
-                        render::PictOp::SRC,
-                        picture,
-                        render::Color {
-                            red: 0,
-                            green: 0,
-                            blue: 0,
-                            alpha: u16::MAX,
-                        },
-                        &[Rectangle {
-                            x: 0,
-                            y: 0,
-                            width: (target.0 + target.0 % 2) as u16,
-                            height: (target.1 + target.1 % 2) as u16,
-                        }],
-                    )?
-                    .check()?;
-                }
-                Ok(())
-            })() {
-                let _ = conn.free_pixmap(pixmap);
-                return Err(error.into());
-            }
-            self.canvas = Some(Canvas {
-                pixmap,
-                picture,
-                size: target,
-                linear,
-            });
-        }
-        let source_picture = conn.generate_id()?;
-        let result = (|| -> Result<()> {
-            let created = conn.render_create_picture(
-                source_picture,
-                drawable,
-                source_format,
-                &render::CreatePictureAux::new().repeat(render::Repeat::PAD),
-            )?;
-            let filtered = conn.render_set_picture_filter(source_picture, b"bilinear", &[])?;
-            let fixed = |a: u32, b: u32| ((u64::from(a) << 16) / u64::from(b)) as i32;
-            let transformed = conn.render_set_picture_transform(
-                source_picture,
-                render::Transform {
-                    matrix11: fixed(source.0, target.0),
-                    matrix12: 0,
-                    matrix13: 0,
-                    matrix21: 0,
-                    matrix22: fixed(source.1, target.1),
-                    matrix23: 0,
-                    matrix31: 0,
-                    matrix32: 0,
-                    matrix33: 1 << 16,
-                },
-            )?;
-            let composed = conn.render_composite(
-                render::PictOp::SRC,
-                source_picture,
-                0u32,
-                self.canvas.as_ref().unwrap().picture,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                target.0 as u16,
-                target.1 as u16,
-            )?;
-            // Queue the whole ordered operation before checking its final
-            // sequence. Earlier checks then use the same server round trip.
-            for check in [
-                composed.check(),
-                transformed.check(),
-                filtered.check(),
-                created.check(),
-            ] {
-                check?;
-            }
-            Ok(())
-        })();
-        let _ = conn.render_free_picture(source_picture);
-        result?;
-        Ok(self.canvas.as_ref().unwrap().pixmap)
-    }
-    pub fn capture_drawable(
-        &mut self,
-        conn: &RustConnection,
-        drawable: u32,
-        visual: u32,
-        source: (u32, u32),
-        target: (u32, u32),
-    ) -> Result<Option<(u32, u32)>> {
-        if self.formats.is_none() || target.0 > source.0 || target.1 > source.1 {
-            return Ok(None);
-        }
-        self.available_canvas(conn, target)?;
-        // Keymap-only X11 connections and native Wayland capture must not open
-        // a render device. Probe once, on this backend's first pixel request.
-        if !self.linear_probed {
-            self.linear_probed = true;
-            if self.linear_enabled {
-                self.linear = crate::linear_capture::Device::new(conn, self.root);
-                self.linear_enabled = self.linear.is_some();
-            }
-        }
-        if source == target && !self.linear_enabled {
-            return Ok(None);
-        }
-        // A resized named pixmap must never be stretched using stale metadata.
-        let geometry = conn.get_geometry(drawable)?.reply()?;
-        ensure!(
-            (u32::from(geometry.width), u32::from(geometry.height)) == source,
-            "capture drawable changed size"
-        );
-        let source_format = self
-            .format(visual)
-            .ok()
-            .and_then(|id| self.formats.as_ref()?.formats.iter().find(|f| f.id == id));
-        if source_format.is_some_and(|f| f.depth != geometry.depth) {
-            bail!("capture drawable changed depth");
-        }
-        match self.scale(conn, drawable, visual, source, target) {
-            Ok(pixmap) => Ok(Some((pixmap, self.visual))),
-            Err(_) => {
-                self.clear(conn);
-                self.formats = None;
-                Ok(None)
-            }
-        }
-    }
-    pub fn capture_linear(
-        &mut self,
-        conn: &RustConnection,
-        drawable: u32,
-    ) -> Option<(u8, u32, Vec<u8>)> {
-        let canvas = self.canvas.as_mut().filter(|c| c.pixmap == drawable)?;
-        if !self.linear_enabled {
-            return None;
-        }
-        match Arc::get_mut(canvas.linear.as_mut()?)?.snapshot(conn, drawable) {
-            Ok(bytes) => Some((self.depth, self.visual, bytes)),
-            Err(_) => {
-                // Keep this valid pixmap alive for the ordinary SHM fallback.
-                // The next frame replaces it with a standard render target.
-                self.linear_enabled = false;
-                None
-            }
-        }
-    }
-    pub fn capture_gpu(
-        &mut self,
-        conn: &RustConnection,
-        drawable: u32,
-    ) -> Result<Option<Arc<DmaBufFrame>>> {
-        let Some(canvas) = self.canvas.as_mut().filter(|c| c.pixmap == drawable) else {
-            return Ok(None);
-        };
-        if !self.linear_enabled {
-            return Ok(None);
-        }
-        let Some(buffer) = canvas.linear.as_mut() else {
-            return Ok(None);
-        };
-        if Arc::get_mut(buffer)
-            .context("GPU target still leased")?
-            .ready(conn, drawable)
-            .is_err()
-        {
-            self.linear_enabled = false;
-            return Ok(None);
-        }
-        Ok(Some(Arc::new(DmaBufFrame::new(buffer.clone()))))
     }
 }

@@ -683,15 +683,13 @@ impl Service {
                 let channel = head["channel"].as_str().context("missing channel")?;
                 uuid::Uuid::parse_str(channel)?;
                 let socket = UnixStream::connect(&self.config.publisher).await?;
-                self.publish(
+                PublishChannel {
                     connection,
-                    send,
-                    recv,
-                    socket,
-                    channel.to_owned(),
+                    channel: channel.to_owned(),
                     quota,
                     peer,
-                )
+                }
+                .publish(send, recv, socket)
                 .await
             }
             Some("media") => {
@@ -856,17 +854,25 @@ impl Service {
         .await
     }
 }
-impl Service {
+struct PublishChannel<'a> {
+    connection: Connection,
+    channel: String,
+    quota: Arc<DeviceQuota>,
+    peer: &'a str,
+}
+impl PublishChannel<'_> {
     async fn publish(
-        self: &Arc<Self>,
-        connection: Connection,
+        self,
         mut send: SendStream,
         mut recv: RecvStream,
         socket: UnixStream,
-        channel: String,
-        quota: Arc<DeviceQuota>,
-        peer: &str,
     ) -> Result<()> {
+        let Self {
+            connection,
+            channel,
+            quota,
+            peer,
+        } = self;
         send.set_priority(CONTROL_PRIORITY)?;
         let (read, mut write) = socket.into_split();
         let mut read = BufReader::new(read);
@@ -976,6 +982,8 @@ impl Service {
         workers.abort_all();
         result
     }
+}
+impl Service {
     pub async fn receive(self: &Arc<Self>, peer: &str, socket: UnixStream) -> Result<()> {
         let result = self.receive_route(peer, socket).await;
         if let Err(error) = &result {
@@ -1651,19 +1659,13 @@ mod tests {
         let (fixture, publisher) = tokio::join!(UnixStream::connect(&path), listener.accept());
         let fixture = fixture.unwrap();
         let (publisher, _) = publisher.unwrap();
-        let publishing = tokio::spawn(async move {
-            source
-                .publish(
-                    server,
-                    send,
-                    recv,
-                    publisher,
-                    "audio-test".into(),
-                    Arc::new(DeviceQuota::default()),
-                    "test-peer",
-                )
-                .await
-        });
+        let channel = PublishChannel {
+            connection: server,
+            channel: "audio-test".into(),
+            quota: Arc::new(DeviceQuota::default()),
+            peer: "test-peer",
+        };
+        let publishing = tokio::spawn(channel.publish(send, recv, publisher));
         let fixture = tokio::spawn(async move {
             let (read, mut write) = fixture.into_split();
             let mut read = BufReader::new(read);
@@ -1766,23 +1768,13 @@ mod tests {
         let fixture = fixture.unwrap();
         let (publisher, _) = publisher.unwrap();
         let quota = Arc::new(DeviceQuota::default());
-        let publishing = {
-            let service = service.clone();
-            let quota = quota.clone();
-            tokio::spawn(async move {
-                service
-                    .publish(
-                        server,
-                        send,
-                        recv,
-                        publisher,
-                        "test".into(),
-                        quota,
-                        "test-peer",
-                    )
-                    .await
-            })
+        let channel = PublishChannel {
+            connection: server,
+            channel: "test".into(),
+            quota: quota.clone(),
+            peer: "test-peer",
         };
+        let publishing = tokio::spawn(channel.publish(send, recv, publisher));
         let (refreshed, refresh_seen) = tokio::sync::oneshot::channel();
         let fixture = tokio::spawn(async move {
             let (read, mut write) = fixture.into_split();

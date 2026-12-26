@@ -51,17 +51,21 @@ impl MediaQueue {
             self.waiting_keyframe = true;
             return;
         }
-        match self.sender.as_ref().map(|sender| sender.try_send(packet)) {
-            Some(Ok(())) => self.waiting_keyframe = false,
-            Some(Err(mpsc::error::TrySendError::Closed(_))) | None => {
-                eprintln!("PF_MEDIA dropped=closed");
-                self.failed();
+        match self.sender.as_ref().map(mpsc::Sender::try_reserve) {
+            Some(Ok(permit)) => {
+                permit.send(packet);
+                self.waiting_keyframe = false;
+                return;
             }
-            Some(Err(mpsc::error::TrySendError::Full(_))) => {
+            Some(Err(mpsc::error::TrySendError::Full(()))) => {
                 eprintln!("PF_MEDIA dropped=queue_full");
                 self.waiting_keyframe = true;
+                return;
             }
+            Some(Err(mpsc::error::TrySendError::Closed(()))) | None => {}
         }
+        eprintln!("PF_MEDIA dropped=closed");
+        self.failed();
     }
 }
 impl Drop for MediaQueue {
@@ -126,6 +130,20 @@ mod tests {
         assert!(rx.try_recv().is_err());
         slot.enqueue(frame(5, true), &budget);
         assert_eq!(rx.recv().await.unwrap().value()["seq"], 5);
+        assert_eq!(budget.available_permits(), 1024);
+    }
+    #[test]
+    fn closed_queue_releases_quota_and_requires_a_new_keyframe() {
+        let budget = Arc::new(Semaphore::new(1024));
+        let (tx, rx) = mpsc::channel(1);
+        let mut slot = MediaQueue::default();
+        slot.sender = Some(tx);
+        slot.enqueue(frame(1, true), &budget);
+        assert!(!slot.needs_keyframe());
+        drop(rx);
+        slot.enqueue(frame(2, false), &budget);
+        assert!(slot.sender.is_none());
+        assert!(slot.needs_keyframe());
         assert_eq!(budget.available_permits(), 1024);
     }
     #[tokio::test]

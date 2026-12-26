@@ -466,19 +466,15 @@ impl Backend {
     fn window_candidates(&self, ids: &[u32]) -> Vec<related_windows::Candidate> {
         ids.iter()
             .filter_map(|&id| {
-                let attributes = self.conn.get_window_attributes(id).ok()?.reply().ok()?;
+                // A client can outlive the XID in the window list.
+                self.conn.get_window_attributes(id).ok()?.reply().ok()?;
                 let pid = self.client_pid(id).ok()?;
                 let parent = self
                     .prop(id, "WM_TRANSIENT_FOR", AtomEnum::WINDOW)
                     .ok()
                     .and_then(|p| p.value32().and_then(|mut v| v.next()))
                     .filter(|p| *p != self.root && *p != id);
-                Some(related_windows::Candidate {
-                    id,
-                    pid,
-                    parent,
-                    visible: attributes.map_state == MapState::VIEWABLE,
-                })
+                Some(related_windows::Candidate { id, pid, parent })
             })
             .collect()
     }
