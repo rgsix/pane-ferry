@@ -8,6 +8,7 @@ import OSLog
 /// encoded access units remain ordered, with a fresh IDR on every attachment.
 final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
+    private let sampleQueue = DispatchQueue(label: "paneferry.capture", qos: .userInteractive)
     private let queue = DispatchQueue(label: "paneferry.encode", qos: .userInteractive)
     // Owned by the serial encoder queue, including cancellation on feedback.
     private var delayedDrain: DispatchWorkItem?
@@ -37,6 +38,9 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         self.token=token; self.rate=rate; self.failed=failed; self.displayID=displayID
         timing = displayID == nil ? nil : DisplayTiming()
     }
+    deinit {
+        if let encoder { VTCompressionSessionInvalidate(encoder) }
+    }
     func start(_ window: SCWindow) async throws {
         try await start(filter: SCContentFilter(desktopIndependentWindow: window))
     }
@@ -59,7 +63,7 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private func start(filter: SCContentFilter) async throws {
         let configuration = config()
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
-        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue.global(qos: .userInteractive))
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
         self.stream=stream
         try await stream.startCapture()
         if rawLock.withLock({ stopped }) { try? await stream.stopCapture() }
@@ -128,8 +132,7 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             if lastCaptureAt > 0 && now-lastCaptureAt < rate.interval(now:now)*0.9 { rawLock.unlock(); return }
             lastCaptureAt=now
         } else if pts.isNumeric {
-            // Concurrent callbacks can finish checking display state out of
-            // order. A late callback must not replace a more recent picture.
+            // A stale or duplicate source timestamp cannot replace a newer picture.
             if let lastDisplayPTS, pts <= lastDisplayPTS { rawLock.unlock(); return }
             lastDisplayPTS = pts
         }
@@ -230,25 +233,43 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                 result.append(contentsOf:[0,0,0,1]);result.append(pointer,count:count)
             }
         }
-        let length=CMBlockBufferGetDataLength(block)
-        guard length>0, length<12*1024*1024 else { reportFailure();return }
-        var bytes=[UInt8](repeating:0,count:length)
-        guard CMBlockBufferCopyDataBytes(block,atOffset:0,dataLength:length,destination:&bytes) == noErr else { reportFailure();return }
-        var offset=0
-        while offset+4<=length {
-            let size=bytes[offset..<offset+4].reduce(0){($0<<8)|Int($1)};offset+=4
-            guard size>0, size<=length-offset else { reportFailure();return }
-            result.append(contentsOf:[0,0,0,1]);result.append(contentsOf:bytes[offset..<offset+size]);offset+=size
-        }
-        guard offset==length else { reportFailure();return }
-        // Stop and destruction must precede any future frame for this member.
-        rawLock.lock(); defer { rawLock.unlock() }; guard !stopped else { return }
+        guard Self.appendNALUnits(block, to: &result) else { reportFailure(); return }
         let sending = ProcessInfo.processInfo.systemUptime
-        var frame: [String:Any] = ["type":"frame","window_id":windowID,"geometry_revision":info.revision,"codec":"h264",
+        let frame: [String:Any] = ["type":"frame","window_id":windowID,"geometry_revision":info.revision,"codec":"h264",
             "width":info.width,"height":info.height,"encoded_width":info.width+info.width%2,"encoded_height":info.height+info.height%2,
             "stream_id":info.stream,"key_frame":keyframe,"data":result.base64EncodedString()]
-        if let id=rate.sent() { frame["frame_id"]=id }
-        if wire.send(frame,session:session) { timing?.submitted(since: sending) }
+        guard var prepared = Wire.Prepared(frame, session: session) else { reportFailure(); return }
+        // Atomically order the final enqueue against stop/window.destroyed.
+        let sent = rawLock.withLock { !stopped && wire.enqueue(&prepared, rate: rate) }
+        if sent { timing?.submitted(since: sending) }
+    }
+    static func appendNALUnits(_ block: CMBlockBuffer, to result: inout Data) -> Bool {
+        let length = CMBlockBufferGetDataLength(block)
+        guard length > 0, length < 12 * 1024 * 1024 else { return false }
+        result.reserveCapacity(result.count + length)
+        func append(_ bytes: UnsafeRawBufferPointer) -> Bool {
+            var offset = 0
+            while offset + 4 <= length {
+                let size = Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
+                offset += 4
+                guard size > 0, size <= length - offset else { return false }
+                result.append(contentsOf: [0, 0, 0, 1])
+                result.append(bytes.baseAddress!.advanced(by: offset).assumingMemoryBound(to: UInt8.self), count: size)
+                offset += size
+            }
+            return offset == length
+        }
+        var pointer: UnsafeMutablePointer<Int8>?, contiguous = 0
+        if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &contiguous,
+            totalLengthOut: nil, dataPointerOut: &pointer) == noErr, let pointer, contiguous == length {
+            return withExtendedLifetime(block) { append(UnsafeRawBufferPointer(start: pointer, count: length)) }
+        }
+        var copy = Data(count: length)
+        return copy.withUnsafeMutableBytes { bytes in
+            guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length,
+                destination: bytes.baseAddress!) == noErr else { return false }
+            return append(UnsafeRawBufferPointer(bytes))
+        }
     }
 }
 

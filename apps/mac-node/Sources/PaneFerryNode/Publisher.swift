@@ -6,11 +6,33 @@ import Darwin
 
 struct PublishedApp {
     let id:String, name:String, url:URL, bundleID:String
-    var publicValue:[String:Any] {
-        ["id":id,"name":name,"description":"Mac 本机应用","source":"desktop","icon_png":icon(url) ?? NSNull()]
+    @MainActor func publicValue(icons: AppIconCache) -> [String:Any] {
+        ["id":id,"name":name,"description":"Mac 本机应用","source":"desktop","icon_png":icons.png(for: url) ?? NSNull()]
     }
 }
-func icon(_ url:URL) -> String? {
+@MainActor final class AppIconCache {
+    private var entries: [URL: (modified: Date, png: String?)] = [:]
+    private let render: (URL) -> String?
+    init(render: @escaping (URL) -> String? = renderIcon) { self.render = render }
+
+    func png(for url: URL) -> String? {
+        // URLs from the directory enumerator may cache resource values.
+        // Read the live modification time before reusing a rendered icon.
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modified = attrs[.modificationDate] as? Date else {
+            entries.removeValue(forKey: url)
+            return nil
+        }
+        if let entry = entries[url], entry.modified == modified { return entry.png }
+        let png = render(url)
+        if entries.count >= 512, entries[url] == nil, let oldest = entries.keys.first {
+            entries.removeValue(forKey: oldest)
+        }
+        entries[url] = (modified, png)
+        return png
+    }
+}
+private func renderIcon(_ url:URL) -> String? {
     let image=NSWorkspace.shared.icon(forFile:url.path)
     for size in [64,48,32] {
         guard let bitmap=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:size,pixelsHigh:size,bitsPerSample:8,samplesPerPixel:4,

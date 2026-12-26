@@ -48,17 +48,36 @@ final class Wire {
     }
     deinit { finish(); Darwin.close(fd) }
     func finish() { lock.lock(); defer { lock.unlock() }; if !ended { ended = true; shutdown(fd, SHUT_RDWR) } }
+    struct Prepared {
+        fileprivate var data: Data
+        init?(_ message: [String: Any], session: String) {
+            var body = message
+            body["version"] = 1; body["session_id"] = session; body.removeValue(forKey: "seq")
+            guard var json = try? JSONSerialization.data(withJSONObject: body),
+                  json.count < wireLimit, json.last == 0x7d else { return nil }
+            // Leave room for the two ordered integer fields and the closing
+            // brace. All strings, including session IDs, go through Foundation.
+            json.removeLast()
+            json.reserveCapacity(json.count + 64)
+            data = json
+        }
+    }
     @discardableResult func send(_ message: [String: Any], session: String = "") -> Bool {
+        guard var prepared = Prepared(message, session: session) else { return false }
+        return enqueue(&prepared)
+    }
+    func enqueue(_ message: inout Prepared, rate: VideoRateController? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard !ended else { return false }
         sequence += 1
-        var body = message; body["version"] = 1; body["seq"] = sequence; body["session_id"] = session
-        guard var data = try? JSONSerialization.data(withJSONObject: body), data.count < wireLimit else { return false }
-        data.append(10)
-        guard pending.count < 128, queuedBytes + data.count <= 32 * 1024 * 1024 else {
+        message.data.append(contentsOf: ",\"seq\":\(sequence)".utf8)
+        if let id = rate?.sent() { message.data.append(contentsOf: ",\"frame_id\":\(id)".utf8) }
+        message.data.append(contentsOf: "}\n".utf8)
+        guard message.data.count <= wireLimit else { return false }
+        guard pending.count < 128, queuedBytes + message.data.count <= 32 * 1024 * 1024 else {
             ended=true; pending.removeAll(); shutdown(fd, SHUT_RDWR); return false
         }
-        queuedBytes += data.count; pending.append(data)
+        queuedBytes += message.data.count; pending.append(message.data)
         if !writing { writing=true; writer.async { [self] in drain() } }
         return true
     }

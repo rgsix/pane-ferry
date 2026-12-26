@@ -27,6 +27,7 @@ final class Client {
 }
 @MainActor final class Node: NSObject, NSApplicationDelegate {
     let publisher:Publisher
+    private let icons = AppIconCache()
     let screenExtension = ScreenExtension()
     let instanceLock:Int32
     var clients=[UUID:Client](),timer:Timer?,discovering=false
@@ -257,13 +258,14 @@ final class Client {
         case "app.list":
             guard publisher.sharing else { throw NodeError.sharing_disabled }
             publisher.apps=installedApps()
-            client.wire.send(["type":"app.list","apps":publisher.apps.values.sorted{$0.name<$1.name}.map{$0.publicValue},"discovery_supported":true,"discovery_error":NSNull()])
+            let apps = publisher.apps.values.sorted { $0.name < $1.name }.map { $0.publicValue(icons: icons) }
+            client.wire.send(["type":"app.list","apps":apps,"discovery_supported":true,"discovery_error":NSNull()])
         case "window.list":
             let targets=try await publisher.scan()
             let windows=targets.filter{target in target.rootEligible || publisher.sessions.values.contains{$0.windows[target.window.windowID]?.target.id==target.id && $0.valid()}}.prefix(128).map{target -> [String:Any] in
                 let session=publisher.sessions.values.first{$0.windows[target.window.windowID]?.target.id==target.id && $0.valid()}
                 return ["id":target.id,"window_id":target.window.windowID,"name":target.app.name,"title":String((target.window.title ?? "").prefix(512)),
-                    "icon_png":icon(target.app.url) ?? NSNull(),"minimized":!target.window.isOnScreen,"controlled":session?.controller != nil,"session_id":session?.id ?? NSNull()]
+                    "icon_png":icons.png(for: target.app.url) ?? NSNull(),"minimized":!target.window.isOnScreen,"controlled":session?.controller != nil,"session_id":session?.id ?? NSNull()]
             }
             client.wire.send(["type":"window.list","windows":windows,"unavailable_reason":NSNull()])
         case "session.list":

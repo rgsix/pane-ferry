@@ -57,6 +57,29 @@ import Darwin
         blocked.finish()
         precondition(ProcessInfo.processInfo.systemUptime-started<1)
         Darwin.close(sockets[1])
+        precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        let sender = Wire(sockets[0]), receiver = Wire(sockets[1])
+        let sharedRate = VideoRateController()
+        sharedRate.configure(cap: 60, feedback: true)
+        DispatchQueue.concurrentPerform(iterations: 48) { i in
+            if i.isMultiple(of: 2) {
+                var frame = Wire.Prepared(["type":"frame", "data":"a/b+c="], session: "test")!
+                precondition(sender.enqueue(&frame, rate: sharedRate))
+            } else {
+                precondition(sender.send(["type":"window.metadata","seq":999], session: "test"))
+            }
+        }
+        var frameCount = 0
+        for expected in 1...48 {
+            let message = try receiver.read()!
+            precondition(message["seq"] as? Int == expected && message["session_id"] as? String == "test")
+            if message["type"] as? String == "frame" {
+                frameCount += 1
+                precondition(message["frame_id"] as? Int == frameCount && message["data"] as? String == "a/b+c=")
+            }
+        }
+        precondition(frameCount == 24)
+        sender.finish(); receiver.finish()
         let identity=ProcessIdentity.read(getpid())!.identity
         precondition(identity.current && identity.descends(from:identity))
         let reused=ProcessIdentity(pid:identity.pid,started:identity.started+1,executable:identity.executable)
@@ -71,6 +94,16 @@ import Darwin
         for (w,h) in [(0,1),(4096,4096),(4097,1),(-1,100)] { precondition(!dimensions(w,h)) }
         let cache=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at:cache) }
+        let bundle = cache.appendingPathComponent("Fixture.app")
+        try privateDirectory(bundle)
+        var renders = 0
+        let icons = AppIconCache { _ in renders += 1; return "icon\(renders)" }
+        let app = PublishedApp(id: "fixture", name: "Fixture", url: bundle, bundleID: "test.fixture")
+        precondition(app.publicValue(icons: icons)["icon_png"] as? String == "icon1")
+        precondition(icons.png(for: bundle) == "icon1" && renders == 1)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 10)], ofItemAtPath: bundle.path)
+        precondition(icons.png(for: bundle) == "icon2" && renders == 2)
+        print("PASS: ordered concurrent video/control messages and icon cache invalidation")
         let pinned=UUID().uuidString, expired=UUID().uuidString
         for id in [pinned,expired] {
             try privateDirectory(cache.appendingPathComponent(id))

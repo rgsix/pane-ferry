@@ -3,7 +3,29 @@ import CoreVideo
 import CoreMedia
 import Darwin
 @main struct MacEncoderGenerationSmoke {
+    static func checkBlockLayout() {
+        let avcc: [UInt8] = [0,0,0,2,0x65,0x42,0,0,0,1,0x41]
+        for chunks in [[avcc], [Array(avcc.prefix(3)), Array(avcc.dropFirst(3))]] {
+            var block: CMBlockBuffer?
+            precondition(CMBlockBufferCreateEmpty(allocator: nil, capacity: 2, flags: 0, blockBufferOut: &block) == noErr)
+            for bytes in chunks {
+                let start = CMBlockBufferGetDataLength(block!)
+                precondition(CMBlockBufferAppendMemoryBlock(block!, memoryBlock: nil, length: bytes.count,
+                    blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+                    dataLength: bytes.count, flags: kCMBlockBufferAssureMemoryNowFlag) == noErr)
+                precondition(bytes.withUnsafeBytes {
+                    CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block!,
+                        offsetIntoDestination: start, dataLength: bytes.count)
+                } == noErr)
+            }
+            precondition(CMBlockBufferIsRangeContiguous(block!, atOffset: 0, length: avcc.count) == (chunks.count == 1))
+            var annexB = Data()
+            precondition(WindowCapture.appendNALUnits(block!, to: &annexB))
+            precondition(annexB == Data([0,0,0,1,0x65,0x42,0,0,0,1,0x41]))
+        }
+    }
     static func main() async throws {
+        checkBlockLayout()
         precondition(WindowCapture.displayFPS(reported: 0, configured: 120) == 120)
         precondition(WindowCapture.displayFPS(reported: nil, configured: 60) == 60)
         precondition(WindowCapture.displayFPS(reported: 59.94, configured: 120) == 60)
