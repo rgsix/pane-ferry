@@ -17,17 +17,59 @@ function call(path, iface, method, parameters = null) {
     });
 }
 
-export function delay(milliseconds) {
-    return new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, milliseconds, () => {
-        resolve(); return GLib.SOURCE_REMOVE;
-    }));
+// One group per enable(), shared by live leases and outputs already detached
+// for asynchronous teardown. Cancelling a wait must also settle its Promise.
+export class BridgeTimers {
+    constructor() {
+        this.sources = new Map();
+        this.disabled = false;
+    }
+
+    add(milliseconds, callback, cancelled) {
+        if (this.disabled) {
+            cancelled();
+            return 0;
+        }
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, milliseconds, () => {
+            let again = GLib.SOURCE_REMOVE;
+            try {
+                again = callback();
+                return again;
+            } finally {
+                if (again !== GLib.SOURCE_CONTINUE) this.sources.delete(id);
+            }
+        });
+        this.sources.set(id, cancelled);
+        return id;
+    }
+
+    delay(milliseconds) {
+        return new Promise(resolve => this.add(milliseconds, () => {
+            resolve();
+            return GLib.SOURCE_REMOVE;
+        }, resolve));
+    }
+
+    remove(id) {
+        if (this.sources.delete(id)) GLib.source_remove(id);
+    }
+
+    disable() {
+        this.disabled = true;
+        for (const [id, cancelled] of this.sources) {
+            this.remove(id);
+            try { cancelled(); }
+            catch (error) { console.error('PaneFerry timer cleanup failed', error); }
+        }
+    }
 }
 
 // A private output changes the selected client's Wayland output scale, so the
 // client redraws its own buffers. No screenshot resampling or application flags.
 // RecordWindow still captures only the leased window, never this whole output.
 export class VirtualOutput {
-    constructor(root, canvas, localPointer) {
+    constructor(root, canvas, localPointer, timers = new BridgeTimers()) {
+        this.timers = timers;
         this.canvas = canvas;
         this.localPointer = localPointer;
         if (root.get_monitor() < 0) throw new Error('window_unavailable');
@@ -52,7 +94,7 @@ export class VirtualOutput {
 
     requireRoot() {
         const root = this.liveRoot();
-        if (this.cancelled || !root) throw new Error('window_unavailable');
+        if (this.cancelled || this.timers.disabled || !root) throw new Error('window_unavailable');
         return root;
     }
 
@@ -104,7 +146,7 @@ export class VirtualOutput {
                         return;
                     }
                 }
-                await delay(25);
+                await this.timers.delay(25);
             }
             throw new Error('wayland_capture_unavailable');
         } catch (error) {
@@ -148,7 +190,7 @@ export class VirtualOutput {
                 this.scale = scale;
                 return;
             }
-            await delay(25);
+            await this.timers.delay(25);
         }
         throw new Error('wayland_capture_unavailable');
     }
@@ -201,9 +243,9 @@ export class VirtualOutput {
         if (path) {
             try { await call(path, SESSION, 'Stop'); } catch { /* Already stopped. */ }
             // Mutter can reply before removing the monitor from the layout.
-            for (let attempt = 0; connector && attempt < 80; attempt++) {
+            for (let attempt = 0; connector && !this.timers.disabled && attempt < 80; attempt++) {
                 if (this.manager.get_monitor_for_connector(connector) < 0) break;
-                await delay(25);
+                await this.timers.delay(25);
             }
         }
         this.unwatchPointer?.();

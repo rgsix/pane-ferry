@@ -23,6 +23,10 @@ export class ApplicationScene {
         this.connector = output.connector;
         this.scope = scope;
         this.clones = new Map();
+        this.windows = [];
+        this.parents = new Map();
+        this.order = [];
+        this.disposeTimer = 0;
         this.cover = new Clutter.Actor({reactive: false, clip_to_allocation: true,
             background_color: new Cogl.Color({red: 0, green: 0, blue: 0, alpha: 255})});
         global.stage.add_child(this.cover);
@@ -33,50 +37,96 @@ export class ApplicationScene {
         // Synchronous signal handling prevents a newly added Shell actor from
         // appearing above the cover for even one captured frame.
         this.childSignal = global.stage.connect('child-added', this.raise);
-        this.paintSignal = global.stage.connect('before-update', () => this.update());
+        const invalidate = () => { this.dirty = true; };
+        this.scopeSignals = [
+            [global.display, global.display.connect('restacked', invalidate)],
+            [global.display, global.display.connect('window-created', invalidate)],
+            [global.window_manager, global.window_manager.connect('map', invalidate)],
+            [global.window_manager, global.window_manager.connect('destroy', invalidate)],
+        ];
+        this.paintSignal = global.stage.connect('before-update', () => this.update(false));
         this.update();
     }
     geometry() {
-        const index = this.output.manager.get_monitor_for_connector(this.output.connector);
+        const index = this.output.manager.get_monitor_for_connector(this.connector);
         if (index < 0) throw new Error('window_unavailable');
         return global.display.get_monitor_geometry(index);
     }
-    update() {
+    refreshScope(blocked) {
+        this.dirty = false;
+        this.blocked = blocked;
+        this.windows = blocked ? [] : global.display.sort_windows_by_stacking(this.scope());
+        this.parents.clear();
+        for (const window of this.windows)
+            this.parents.set(window, window.get_transient_for());
+        for (const [window, clone] of this.clones) {
+            if (!this.parents.has(window)) {
+                clone.destroy();
+                this.clones.delete(window);
+            }
+        }
+    }
+    update(force = true) {
         this.raise();
         try {
             const area = this.geometry();
-            this.cover.set_position(area.x, area.y);
-            this.cover.set_size(area.width, area.height);
-            const allowed = this.retiring || Main.sessionMode.isLocked ? [] :
-                global.display.sort_windows_by_stacking(this.scope()).filter(w => !w.minimized);
-            if (allowed.length > 16) throw new Error('window_unavailable');
-            const live = new Set(allowed);
-            for (const [window, clone] of this.clones) {
-                if (!live.has(window)) { clone.destroy(); this.clones.delete(window); }
+            if (this.cover.x !== area.x || this.cover.y !== area.y)
+                this.cover.set_position(area.x, area.y);
+            if (this.cover.width !== area.width || this.cover.height !== area.height)
+                this.cover.set_size(area.width, area.height);
+
+            // Recheck lock and transient ownership before every paint. Moving a
+            // popup out of the leased tree must never leave its clone visible.
+            const blocked = !!this.retiring || Main.sessionMode.isLocked;
+            if (!force && !this.dirty && !this.failed && !blocked) {
+                for (let i = 0; i < this.windows.length; i++) {
+                    const window = this.windows[i];
+                    if (window.get_transient_for() !== this.parents.get(window)) {
+                        this.dirty = true;
+                        break;
+                    }
+                }
             }
-            for (const window of allowed) {
-                const source = window.get_compositor_private();
+            if (force || this.dirty || this.failed || this.blocked !== blocked)
+                this.refreshScope(blocked);
+
+            // Geometry, source allocation and visibility can change without a
+            // restack. Compare in place; only a changed order needs restacking.
+            let count = 0, live = 0, restack = false;
+            for (let i = 0; i < this.windows.length; i++) {
+                const window = this.windows[i];
+                if (!window.minimized && ++live > 16) throw new Error('window_unavailable');
+                const source = window.minimized ? null : window.get_compositor_private();
+                let clone = this.clones.get(window);
+                if (clone && (!source || clone.source !== source)) {
+                    clone.destroy();
+                    this.clones.delete(window);
+                    clone = null;
+                }
                 if (!source) continue;
                 const rect = window.get_buffer_rect();
-                if (rect.width <= 0 || rect.height <= 0 || source.width <= 0 || source.height <= 0) {
-                    this.clones.get(window)?.hide();
-                    continue;
-                }
-                let clone = this.clones.get(window);
+                // Leave natural size to the source. A zero source allocation
+                // during unmap would otherwise produce NaN scales.
+                const allocated = rect.width > 0 && rect.height > 0 && source.width > 0 && source.height > 0;
                 if (!clone) {
+                    if (!allocated) continue;
                     clone = new Clutter.Clone({source, reactive: false});
                     this.cover.add_child(clone);
                     this.clones.set(window, clone);
                 }
-                clone.set_position(rect.x - area.x, rect.y - area.y);
-                // Leave natural size to the source. Forcing a size while a
-                // popup unmaps (zero source allocation) produces NaN scales.
-                clone.visible = source.visible;
+                const x = rect.x - area.x, y = rect.y - area.y;
+                if (allocated && (clone.x !== x || clone.y !== y)) clone.set_position(x, y);
+                const visible = allocated && source.visible;
+                if (clone.visible !== visible) clone.visible = visible;
+                if (this.order[count] !== clone) {
+                    restack = true;
+                    this.order[count] = clone;
+                }
+                count++;
             }
-            const desired = allowed.map(w => this.clones.get(w)).filter(Boolean);
-            const current = this.cover.get_children();
-            if (current.length !== desired.length || current.some((actor, i) => actor !== desired[i]))
-                for (const clone of desired) this.cover.set_child_above_sibling(clone, null);
+            if (this.order.length !== count) this.order.length = count;
+            if (restack)
+                for (const clone of this.order) this.cover.set_child_above_sibling(clone, null);
             this.failed = false;
         } catch {
             this.failed = true;
@@ -89,8 +139,10 @@ export class ApplicationScene {
         this.update();
         [this.session] = await call('/org/gnome/Mutter/ScreenCast', BUS, 'CreateSession',
             new GLib.Variant('(a{sv})', [{}]));
+        if (this.retiring) return;
         const [stream] = await call(this.session, `${BUS}.Session`, 'RecordMonitor',
             new GLib.Variant('(sa{sv})', [this.output.connector, {'cursor-mode': new GLib.Variant('u', 0)}]));
+        if (this.retiring) return;
         this.signal = Gio.DBus.session.signal_subscribe(BUS, `${BUS}.Stream`, 'PipeWireStreamAdded', stream,
             null, Gio.DBusSignalFlags.NONE, (_c, _s, _p, _i, _n, params) => { [this.node] = params.deep_unpack(); });
         await call(this.session, `${BUS}.Session`, 'Start');
@@ -143,6 +195,8 @@ export class ApplicationScene {
     close() {
         if (this.closing) return this.closing;
         this.retiring = true;
+        for (const [source, id] of this.scopeSignals) source.disconnect(id);
+        this.scopeSignals.length = 0;
         this.update();
         this.closing = (async () => {
             // start() may still be awaiting a D-Bus round trip on owner loss.
@@ -157,14 +211,23 @@ export class ApplicationScene {
                 // the opaque cover until compositor disappearance is confirmed.
                 if (this.output.manager.get_monitor_for_connector(this.connector) >= 0)
                     return GLib.SOURCE_CONTINUE;
+                this.disposeTimer = 0;
+                if (this.removalSignal) this.output.manager.disconnect(this.removalSignal);
                 global.stage.disconnect(this.paintSignal);
                 global.stage.disconnect(this.childSignal);
                 this.cover.destroy();
                 this.clones.clear();
                 return GLib.SOURCE_REMOVE;
             };
-            if (dispose() === GLib.SOURCE_CONTINUE)
-                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, dispose);
+            if (dispose() === GLib.SOURCE_CONTINUE) {
+                this.disposeTimer = this.output.timers.add(1000, dispose, () => {
+                    this.disposeTimer = 0;
+                    // On disable stop polling, but keep the cover raised until
+                    // Mutter confirms removal, even if Stop timed out.
+                    if (dispose() === GLib.SOURCE_CONTINUE)
+                        this.removalSignal = this.output.manager.connect('monitors-changed', dispose);
+                });
+            }
         })();
         return this.closing;
     }

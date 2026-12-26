@@ -5,6 +5,8 @@ import {windowKind, preservesPopupFocus} from '../../apps/linux-agent/gnome-exte
 
 const source = readFileSync(new URL('../../apps/linux-agent/gnome-extension/extension.js', import.meta.url), 'utf8')
     .replace(/^import .*;\n/gm, '').replace('export default class', 'class');
+const timerSource = readFileSync(new URL('../../apps/linux-agent/gnome-extension/virtualOutput.js', import.meta.url), 'utf8')
+    .replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
 const types = {NORMAL: 0, POPUP_MENU: 1, DESKTOP: 2, DOCK: 3};
 let now = 1;
 function fixture(native = false, VirtualOutput, ClickCopy) {
@@ -24,9 +26,30 @@ function fixture(native = false, VirtualOutput, ClickCopy) {
     const activations = [], windows = [root];
     const stage = {get_actor_at_pos: () => ({meta_window: root}), get_key_focus: () => null};
     const display = {focus_window: null, sort_windows_by_stacking: value => value};
+    let nextTimer = 0;
+    const timers = new Map();
+    const GLib = {get_monotonic_time: () => ++now, uuid_string_random: () => 'token-' + ++now,
+        Variant: class { constructor(_signature, value) { this.value = value; } },
+        PRIORITY_DEFAULT: 0, SOURCE_REMOVE: false, SOURCE_CONTINUE: true,
+        timeout_add(_priority, ms, callback) {
+            timers.set(++nextTimer, {ms, callback});
+            return nextTimer;
+        },
+        source_remove(id) { assert.ok(timers.delete(id), 'removed an inactive timer'); },
+    };
+    const BridgeTimers = vm.runInNewContext(timerSource + '\nBridgeTimers;', {GLib});
+    const reads = [];
+    const St = {ClipboardType: {CLIPBOARD: 0}, Clipboard: {get_default: () => ({
+        get_text: (_type, callback) => reads.push(callback),
+    })}};
+    const Gio = {
+        DBusExportedObject: {wrapJSObject: () => ({export() {}, unexport() {}})},
+        DBus: {session: {signal_subscribe: () => 1, signal_unsubscribe() {}}},
+        bus_own_name_on_connection: () => 1, bus_unown_name() {},
+        BusNameOwnerFlags: {NONE: 0}, DBusSignalFlags: {NONE: 0},
+    };
     const ShellBridge = vm.runInNewContext(source + '\nPaneFerry;', {
-        Extension: class {}, Gio: {}, GLib: {get_monotonic_time: () => ++now, uuid_string_random: () => `token-${++now}`,
-            Variant: class { constructor(_signature, value) { this.value = value; } }},
+        Extension: class {}, Gio, GLib, BridgeTimers, St, LocalPointer: class {destroy() {}}, TextInput: class {destroy() {}},
         Meta: {WindowClientType: {WAYLAND: 1, X11: 2}, WindowType: types},
         Clutter: {PickMode: {REACTIVE: 1}}, TextEncoder,
         Main: main, global: {get_window_actors: () => windows.map(meta_window => ({meta_window})), display, stage},
@@ -44,7 +67,7 @@ function fixture(native = false, VirtualOutput, ClickCopy) {
         });
         return {promise, replies};
     }
-    return {bridge, lease, root, main, display, stage, activations, windows, call};
+    return {bridge, lease, root, main, display, stage, activations, windows, call, timers, reads};
 }
 for (const native of [false, true]) {
     const f = fixture(native);
@@ -474,3 +497,55 @@ for (const native of [true, false]) {
     assert.deepEqual(f.activations, []);
 }
 console.log('PASS: local input protects focus, clicks and clipboard in both app paths; priority is checked again after async setup');
+
+{
+    const f = fixture();
+    f.bridge.enable();
+    assert.equal(f.timers.size, 0, 'enable must not start idle polling');
+    const first = f.call('acquire', {id:'7', pid:123}).replies[0].result.token;
+    const idle = f.bridge.idleTimer;
+    assert.equal(f.timers.get(idle).ms, 500);
+    const second = f.call('acquire_desktop').replies[0].result.token;
+    assert.equal(f.timers.size, 1);
+    assert.equal(f.timers.get(idle).callback(), true);
+    f.bridge.release(first);
+    assert.equal(f.bridge.idleTimer, idle);
+    f.bridge.release(second);
+    assert.equal(f.timers.size, 0);
+    assert.equal(f.bridge.idleTimer, 0);
+    const next = f.call('acquire_desktop').replies[0].result.token;
+    assert.notEqual(f.bridge.idleTimer, idle);
+    const retiring = f.bridge.timers.delay(25);
+    f.bridge.release(next);
+    assert.equal(f.timers.size, 1, 'detached output still owns its removal wait');
+    const previous = f.bridge.timers;
+    f.bridge.disable();
+    assert.equal(f.timers.size, 0);
+    await retiring;
+    f.bridge.enable();
+    await previous.delay(25);
+    assert.equal(f.timers.size, 0, 'a late D-Bus reply must not schedule an old timer after re-enable');
+    f.call('acquire_desktop');
+    assert.equal(f.timers.size, 1);
+    f.bridge.disable();
+    assert.equal(f.timers.size, 0);
+    assert.equal(f.bridge.leases.size, 0);
+}
+console.log('PASS: idle timer follows first and last lease, disable cancels detached waits across re-enable');
+
+{
+    const f = fixture();
+    f.bridge.enable();
+    const read = f.bridge.readClipboardText();
+    f.reads.shift()(null, 'ok');
+    assert.equal((await read).text, 'ok');
+    assert.equal(f.timers.size, 0);
+    const pending = assert.rejects(f.bridge.readClipboardText(), /clipboard_copy_failed/);
+    assert.equal(f.timers.size, 1);
+    f.bridge.disable();
+    await pending;
+    assert.equal(f.timers.size, 0);
+    f.reads.shift()(null, 'late');
+    assert.equal(f.timers.size, 0);
+}
+console.log('PASS: clipboard read timeout is removed on reply and rejected once on disable');

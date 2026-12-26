@@ -7,7 +7,7 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {VirtualOutput, applicationOutputSize, delay} from './virtualOutput.js';
+import {VirtualOutput, applicationOutputSize, BridgeTimers} from './virtualOutput.js';
 import {ApplicationScene} from './applicationScene.js';
 import {LocalPointer} from './localPointer.js';
 import {TextInput} from './textInput.js';
@@ -67,9 +67,37 @@ export default class PaneFerry extends Extension {
         this.leases = new Map();
         this.localPointer = new LocalPointer();
         this.textInput = new TextInput();
+        this.timers = new BridgeTimers();
+        this.idleTimer = 0;
+        this.object = Gio.DBusExportedObject.wrapJSObject(XML, this);
+        this.object.export(Gio.DBus.session, '/io/paneferry/Windows');
+        this.name = Gio.bus_own_name_on_connection(Gio.DBus.session, 'io.paneferry.Windows', Gio.BusNameOwnerFlags.NONE, null, null);
+        this.ownerSignal = Gio.DBus.session.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged', '/org/freedesktop/DBus', null, Gio.DBusSignalFlags.NONE,
+            (_c, _s, _p, _i, _n, params) => {
+                const [name, , owner] = params.deep_unpack();
+                if (!owner && this.receiverScreen?.owner === name) this.endReceiverScreen();
+                if (!owner) for (const [token, lease] of this.leases) if (lease.owner === name) this.release(token);
+            });
+    }
+    disable() {
+        this.endReceiverScreen();
+        this.stopIdleTimer();
+        this.timers.disable();
+        this.textInput?.destroy();
+        if (this.ownerSignal) Gio.DBus.session.signal_unsubscribe(this.ownerSignal);
+        if (this.name) Gio.bus_unown_name(this.name);
+        this.object?.unexport();
+        for (const token of this.leases?.keys() ?? []) this.release(token);
+        this.localPointer?.destroy();
+        this.object = null; this.ownerSignal = 0; this.name = 0;
+    }
+    addLease(token, lease) {
+        this.leases.set(token, lease);
+        if (this.idleTimer) return;
         this.idleTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
             const now = GLib.get_monotonic_time();
             for (const lease of this.leases.values()) {
+                if (lease.desktop) continue;
                 // GNOME may place a newly opened unrelated application on the
                 // focused window's monitor. Keep private outputs scoped to their
                 // root/transients, returning such arrivals to the source monitor.
@@ -86,31 +114,15 @@ export default class PaneFerry extends Extension {
             }
             return GLib.SOURCE_CONTINUE;
         });
-        this.object = Gio.DBusExportedObject.wrapJSObject(XML, this);
-        this.object.export(Gio.DBus.session, '/io/paneferry/Windows');
-        this.name = Gio.bus_own_name_on_connection(Gio.DBus.session, 'io.paneferry.Windows', Gio.BusNameOwnerFlags.NONE, null, null);
-        this.ownerSignal = Gio.DBus.session.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged', '/org/freedesktop/DBus', null, Gio.DBusSignalFlags.NONE,
-            (_c, _s, _p, _i, _n, params) => {
-                const [name, , owner] = params.deep_unpack();
-                if (!owner && this.receiverScreen?.owner === name) this.endReceiverScreen();
-                if (!owner) for (const [token, lease] of this.leases) if (lease.owner === name) this.release(token);
-            });
     }
-    disable() {
-        this.endReceiverScreen();
+    stopIdleTimer() {
         if (this.idleTimer) GLib.source_remove(this.idleTimer);
         this.idleTimer = 0;
-        this.textInput?.destroy();
-        if (this.ownerSignal) Gio.DBus.session.signal_unsubscribe(this.ownerSignal);
-        if (this.name) Gio.bus_unown_name(this.name);
-        this.object?.unexport();
-        for (const token of this.leases?.keys() ?? []) this.release(token);
-        this.localPointer?.destroy();
-        this.object = null; this.ownerSignal = 0; this.name = 0;
     }
     release(token) {
         const lease = this.leases.get(token);
         this.leases.delete(token);
+        if (!this.leases.size) this.stopIdleTimer();
         if (lease) {
             lease.cancelled = true;
             cancelClicks(lease);
@@ -147,7 +159,7 @@ export default class PaneFerry extends Extension {
         if (lease.retiring) throw new Error('capture_pending');
         if (!lease.prepared) {
             this.requireOutputSlot();
-            const output = new VirtualOutput(lease.root, null, this.localPointer);
+            const output = new VirtualOutput(lease.root, null, this.localPointer, this.timers);
             const prepared = {output, scale};
             lease.prepared = prepared;
             // D-Bus provisioning can outlast the calling helper or controller.
@@ -191,11 +203,11 @@ export default class PaneFerry extends Extension {
             for (const other of this.leases.values()) {
                 if (other !== lease && other.output?.contains(lease.root)) {
                     other.output.rehome(lease.root);
-                    await delay(25);
+                    await this.timers.delay(25);
                 }
             }
             if (lease.cancelled) throw new Error('window_unavailable');
-            lease.output = new VirtualOutput(lease.root, lease.canvas, this.localPointer);
+            lease.output = new VirtualOutput(lease.root, lease.canvas, this.localPointer, this.timers);
             await lease.output.open(lease.scale, beforeMove);
             if (lease.cancelled) throw new Error('window_unavailable');
             if (lease.canvas) {
@@ -429,12 +441,15 @@ export default class PaneFerry extends Extension {
     }
     readClipboardText() {
         return new Promise((resolve, reject) => {
-            let timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+            let timer = 0;
+            const fail = () => {
                 timer = 0; reject(new Error('clipboard_copy_failed')); return GLib.SOURCE_REMOVE;
-            });
+            };
+            timer = this.timers.add(1500, fail, fail);
+            if (!timer) return;
             St.Clipboard.get_default().get_text(St.ClipboardType.CLIPBOARD, (_c, text) => {
                 if (!timer) return;
-                GLib.source_remove(timer); timer = 0;
+                this.timers.remove(timer); timer = 0;
                 if (new TextEncoder().encode(text ?? '').length > 8192 || text?.includes('\0')) reject(new Error('invalid_text'));
                 else resolve({text: text ?? ''});
             });
@@ -479,16 +494,18 @@ export default class PaneFerry extends Extension {
                 const deferCapture = !!window && r.defer_capture === true;
                 const onDesktop = !!window && (deferCapture || !exceedsCapture(window));
                 const lease = {owner, root, output: null, scale, canvas: r.scene ?? null, preferDesktop: !!window, onDesktop, deferCapture};
-                this.leases.set(token, lease);
-                lease.unmanaged = root.connect('unmanaged', () => this.release(token));
-                try { const ready = this.prepareOutput(lease); if (ready) await ready; }
-                catch (error) { this.release(token); throw error; }
+                this.addLease(token, lease);
+                try {
+                    lease.unmanaged = root.connect('unmanaged', () => this.release(token));
+                    const ready = this.prepareOutput(lease);
+                    if (ready) await ready;
+                } catch (error) { this.release(token); throw error; }
                 if (this.leases.get(token) !== lease) throw new Error('window_unavailable');
                 result = {token, on_desktop: onDesktop, window: onDesktop ? window : this.describe(root)};
             } else if (r.op === 'acquire_desktop') {
                 if (this.leases.size >= 16) throw new Error('session_limit');
                 const token = GLib.uuid_string_random();
-                this.leases.set(token, {owner, desktop: true, root: null, output: null});
+                this.addLease(token, {owner, desktop: true, root: null, output: null});
                 result = {token};
             } else {
                 const lease = this.leases.get(r.token);
@@ -633,7 +650,7 @@ export default class PaneFerry extends Extension {
                                 w.move_resize_frame(true, rect.x, rect.y,
                                     width > 1 ? width - 1 : width + 1,
                                     height > 1 ? height - 1 : height + 1);
-                                await delay(250);
+                                await this.timers.delay(250);
                                 if (this.leases.get(r.token) !== lease || lease.output !== output ||
                                     !this.windows().includes(w)) throw new Error('window_unavailable');
                                 lease.primedWindows.set(windowId, output);

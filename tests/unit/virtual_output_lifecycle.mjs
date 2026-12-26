@@ -8,7 +8,7 @@ import vm from 'node:vm';
 const source = readFileSync(new URL('../../apps/linux-agent/gnome-extension/virtualOutput.js', import.meta.url), 'utf8')
     .replace(/^import .*;\n/gm, '').replace(/^export /gm, '');
 
-function fixture({hold, fail, scale = 1, width = 700, height = 450} = {}) {
+function fixture({hold, fail, keepMonitor = false, scale = 1, width = 700, height = 450} = {}) {
     const requests = [], pending = [], timers = [], unsafe = [], moves = [], handlers = new Map();
     const watched = new Set();
     const placements = [];
@@ -44,7 +44,7 @@ function fixture({hold, fail, scale = 1, width = 700, height = 450} = {}) {
             requests.push(method);
             const reply = () => {
                 if (method === 'Start') virtual = true;
-                if (method === 'Stop') virtual = false;
+                if (method === 'Stop' && !keepMonitor) virtual = false;
                 callback({call_finish() {
                     if (method === fail) throw new Error('injected D-Bus failure');
                     return {deep_unpack: () => method === 'CreateSession' ? ['/session/1'] : []};
@@ -53,8 +53,16 @@ function fixture({hold, fail, scale = 1, width = 700, height = 450} = {}) {
             if (method === hold) pending.push(reply); else queueMicrotask(reply);
         },
     }}};
-    const GLib = {Variant: class {}, PRIORITY_DEFAULT: 0, SOURCE_REMOVE: false,
-        timeout_add(_priority, _ms, callback) { timers.push(callback); }};
+    let nextTimer = 0;
+    const GLib = {Variant: class {}, PRIORITY_DEFAULT: 0, SOURCE_REMOVE: false, SOURCE_CONTINUE: true,
+        timeout_add(_priority, _ms, callback) {
+            callback.id = ++nextTimer; timers.push(callback); return callback.id;
+        },
+        source_remove(id) {
+            const index = timers.findIndex(callback => callback.id === id);
+            assert.notEqual(index, -1);
+            timers.splice(index, 1);
+        }};
     const VirtualOutput = vm.runInNewContext(source + '\nVirtualOutput;',
         {Gio, GLib, global: {backend: {get_monitor_manager: () => manager}, display: {get_monitor_geometry: () => area}}});
     return {output: () => new VirtualOutput(root, null, localPointer),
@@ -65,8 +73,10 @@ function fixture({hold, fail, scale = 1, width = 700, height = 450} = {}) {
             if (clearMonitor) monitor = -1;
         },
         loseMonitor() { monitor = -1; },
+        removeVirtual() { virtual = false; },
         assertClean() {
             assert.deepEqual(unsafe, []);
+            assert.equal(timers.length, 0);
             assert.equal(handlers.size, 0);
             assert.equal(virtual, false);
             assert.equal(watched.size, 0);
@@ -153,6 +163,31 @@ await test('activity at placement time stops the new output without changing ori
     await output.close();
     assert.deepEqual(f.moves, []);
     assert.equal(f.requests.filter(x => x === 'Stop').length, 1);
+    f.assertClean();
+});
+for (const hold of [undefined, 'Stop']) await test('disable settles delayed monitor removal, held Stop=' + !!hold, async () => {
+    const f = fixture({hold, keepMonitor: true}), output = f.output();
+    await output.open(1);
+    const closing = output.close();
+    await tick();
+    assert.equal(f.timers.length, hold ? 0 : 1);
+    output.timers.disable();
+    if (hold) f.pending.shift()();
+    await closing;
+    assert.equal(output.timers.sources.size, 0);
+    assert.equal(f.requests.filter(x => x === 'Stop').length, 1);
+    f.removeVirtual();
+    f.assertClean();
+});
+await test('disable during repaint cannot strand provisioning or restart a timer', async () => {
+    const f = fixture(), output = f.output();
+    const opening = assert.rejects(output.open(2), /window_unavailable/);
+    await tick();
+    assert.equal(f.timers.length, 1);
+    output.timers.disable();
+    await opening;
+    await output.close();
+    assert.equal(output.timers.sources.size, 0);
     f.assertClean();
 });
 console.log(`PASS: ${passed} virtual output lifecycle cases`);
