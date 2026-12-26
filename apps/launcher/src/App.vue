@@ -71,8 +71,7 @@ async function saveVideoColor(event: Event) {
   catch { videoColorError.value = "色彩设置保存失败，请重试。"; }
   finally { (event.target as HTMLSelectElement).value = videoColor.value; videoColorSaving.value = false; }
 }
-const busy = ref(false),
-  videoFPS = ref<30 | 60>(60),
+const videoFPS = ref<30 | 60>(60),
   applicationScene = ref(false),
   error = ref(""),
   notice = ref(""),
@@ -100,6 +99,13 @@ const catalogExpanded = ref(false);
 const connectionNames = ref<Record<string, string>>({});
 const savedConnectionError = ref(""), savedConnectionNotice = ref("");
 const switchingConnection = ref("");
+const catalogLoading = ref(false), runtimeLoading = ref(false), opening = ref(false);
+// Each operation releases only its own flag. Address changes, selection and
+// the first inventory all belong to one uninterrupted device switch.
+const connectionBusy = computed(() => !!switchingConnection.value || opening.value);
+const catalogBusy = computed(() => connectionBusy.value || catalogLoading.value);
+const runtimeBusy = computed(() => connectionBusy.value || runtimeLoading.value);
+const busy = computed(() => catalogBusy.value || runtimeBusy.value);
 type StartingApp = { endpoint: string; appId: string; name: string; requestKey: string; missingReads: number; mode?: LaunchMode };
 const startingApps = ref<StartingApp[]>([]), launchingAppId = ref<string | null>(null);
 type LocalNode = {device_id:string; name:string; platform?:string; sharing_enabled:boolean; display_extension_source?:boolean; display_extension_receive?:boolean; permissions?:{screen_recording:boolean; accessibility:boolean}; launcher_defaults?:{applicationScene:boolean}; legacy_saved_connections?:unknown};
@@ -108,9 +114,11 @@ const localNode = ref<LocalNode|null>(null), localWarning=ref(""), localBusy=ref
 type NativePeer = {device_id:string; name:string; address:string; fingerprint:string; connected:boolean};
 const nativePeers = ref<NativePeer[]>([]), nativeWarning=ref(""), pairAddress=ref(""), pairCode=ref(""), ownInvite=ref(""), pairing=ref(false);
 const pairNotice = ref("");
-const selectedPeer = computed(() => nativePeers.value.find(peer => peer.device_id === endpoint.value.peerId));
+const peersById = computed(() => new Map(nativePeers.value.map(peer => [peer.device_id, peer])));
+const savedByPeer = computed(() => new Map(savedConnections.value.map(row => [row.peerId, row])));
+const selectedPeer = computed(() => peersById.value.get(endpoint.value.peerId));
 function peerLabel(peer: NativePeer): string {
-  return savedConnections.value.find(row => row.peerId === peer.device_id)?.name || peer.name;
+  return savedByPeer.value.get(peer.device_id)?.name || peer.name;
 }
 const displayPeers = computed(() => nativePeers.value.map(peer => ({
   id: peer.device_id, name: peerLabel(peer), address: peer.address, connected: peer.connected,
@@ -131,11 +139,14 @@ const automaticError = ref("");
 const takeoverError = ref("");
 let automaticRevision = 0;
 const automaticOptions = computed(() => automaticApplications(apps.value, desktopWindows.value, automaticStatus.value.rules, automaticStatus.value.connectedApplications));
-const automaticKey = computed(() => automaticOptions.value.some(app => app.id === automaticApp.value)
-  ? automaticApp.value : automaticOptions.value.find(app => automaticStatus.value.connectedApplications.includes(app.id))?.id || automaticOptions.value[0]?.id || "");
-const automaticUnavailable = computed(() => automaticOptions.value.find(app => app.id === automaticKey.value)?.unavailableReason || "");
+const automaticById = computed(() => new Map(automaticOptions.value.map(app => [app.id, app])));
+const enabledRules = computed(() => automaticStatus.value.rules.filter(item => item.rule.mode !== "off"));
+const automaticKey = computed(() => automaticById.value.has(automaticApp.value)
+  ? automaticApp.value : automaticOptions.value.find(app => app.connected)?.id || automaticOptions.value[0]?.id || "");
+const automaticUnavailable = computed(() => automaticById.value.get(automaticKey.value)?.unavailableReason || "");
 const automaticRule = computed<AutomaticRule>(() => automaticStatus.value.rules.find(
   item => item.applicationKey === automaticKey.value)?.rule || { mode: "off", applications: [] });
+const allowedApplications = computed(() => new Set(automaticRule.value.applications));
 async function readAutomatic() {
   if (!valid.value || automaticSaving.value) return;
   const sent = { ...endpoint.value }, revision = ++automaticRevision;
@@ -151,7 +162,7 @@ async function readAutomatic() {
 }
 async function saveAutomatic(rule: AutomaticRule) {
   if (automaticSaving.value || automaticStatus.value.takeoverEnabled || !valid.value || !automaticKey.value) return;
-  const selected = automaticOptions.value.find(app => app.id === automaticKey.value)!;
+  const selected = automaticById.value.get(automaticKey.value)!;
   if (rule.mode !== "off" && selected.unavailableReason) return;
   const sent = { ...endpoint.value }, revision = ++automaticRevision;
   automaticSaving.value = true; automaticError.value = "";
@@ -227,7 +238,7 @@ async function readNetwork() {
     if (disposed || revision !== networkRevision) return;
     nativePeers.value=status.peers; networkReady.value = true;
     for(const peer of nativePeers.value) {
-      const saved = savedConnections.value.find(row => row.peerId === peer.device_id);
+      const saved = savedByPeer.value.get(peer.device_id);
       addressEdits.value[peer.device_id] ??= saved?.address || peer.address;
       connectionNames.value[peer.device_id] ??= saved?.name || peer.name;
     }
@@ -236,7 +247,9 @@ async function readNetwork() {
 }
 async function inviteDevice() {
   pairing.value=true;
-  try { ownInvite.value=(await networkAction({op:"invite"})).invitation;
+  try { const response = await networkAction({op:"invite"});
+    if (disposed) return;
+    ownInvite.value=response.invitation;
     if(inviteTimer) clearTimeout(inviteTimer); inviteTimer=setTimeout(()=>ownInvite.value="",300000);
   } catch { nativeWarning.value="邀请生成失败，请重试。"; } finally {pairing.value=false;}
 }
@@ -248,10 +261,14 @@ async function pairDevice() {
   finally {pairing.value=false;}
 }
 async function selectPeer(peer:NativePeer) {
-  if (busy.value || pairing.value || switchingConnection.value) return;
-  activePage.value="apps";
-  endpoint.value={peerId:peer.device_id};
-  await nextTick(); await load();
+  if (busy.value || pairing.value) return;
+  switchingConnection.value = peer.device_id;
+  try {
+    activePage.value = "apps";
+    endpoint.value = { peerId: peer.device_id };
+    await nextTick();
+    await loadWorkspace();
+  } finally { switchingConnection.value = ""; }
 }
 function savePeerConnection(peer: NativePeer) {
   savedConnectionError.value = ""; savedConnectionNotice.value = "";
@@ -272,14 +289,14 @@ function removeSavedConnection(row: SavedConnection) {
   } catch (error) { savedConnectionError.value = (error as Error).message; }
 }
 async function connectSaved(row: SavedConnection) {
-  if (busy.value || pairing.value || switchingConnection.value) return;
+  if (busy.value || pairing.value) return;
   savedConnectionError.value = ""; savedConnectionNotice.value = "";
-  const peer = nativePeers.value.find(peer => peer.device_id === row.peerId);
+  const peer = peersById.value.get(row.peerId);
   if (!peer) {
     savedConnectionError.value = "这台设备尚未配对或配对已撤销，请在设备管理中重新配对。";
     return;
   }
-  switchingConnection.value = row.peerId; busy.value = true; pairing.value = true;
+  switchingConnection.value = row.peerId; pairing.value = true;
   ++networkRevision;
   try {
     if (peer.address !== row.address) {
@@ -292,15 +309,14 @@ async function connectSaved(row: SavedConnection) {
     activePage.value = "apps";
     await nextTick();
     if (sameDevice) restoreCatalog();
-    busy.value = false;
-    await load();
+    await loadWorkspace();
   } catch { savedConnectionError.value = "连接切换失败，请检查保存的地址和设备共享状态后重试。"; }
-  finally { busy.value = false; pairing.value = false; switchingConnection.value = ""; }
+  finally { pairing.value = false; switchingConnection.value = ""; }
 }
 async function changePeer(event: Event) {
-  const peer = nativePeers.value.find(item => item.device_id === (event.target as HTMLSelectElement).value);
+  const peer = peersById.value.get((event.target as HTMLSelectElement).value);
   if (!peer) return;
-  const saved = savedConnections.value.find(row => row.peerId === peer.device_id);
+  const saved = savedByPeer.value.get(peer.device_id);
   if (saved) await connectSaved(saved); else await selectPeer(peer);
 }
 async function updatePeerAddress(peer:NativePeer) {
@@ -330,7 +346,7 @@ async function readLocal() {
         const imported = savedConnectionStore.importLegacy(info.legacy_saved_connections);
         savedConnections.value = savedConnectionStore.list();
         if (imported) for (const row of savedConnections.value) {
-          const peer = nativePeers.value.find(item => item.device_id === row.peerId);
+          const peer = peersById.value.get(row.peerId);
           if (!connectionNames.value[row.peerId] || connectionNames.value[row.peerId] === peer?.name)
             connectionNames.value[row.peerId] = row.name;
           if (!addressEdits.value[row.peerId] || addressEdits.value[row.peerId] === peer?.address)
@@ -374,14 +390,18 @@ const filtered = computed(() =>
     `${a.name} ${a.id}`.toLowerCase().includes(search.value.toLowerCase()),
   ),
 );
+const appsById = computed(() => new Map(apps.value.map(app => [app.id, app])));
+const desktopApps = computed(() => apps.value.filter(app => app.source === "desktop"));
+const desktopAppsById = computed(() => new Map(desktopApps.value.map(app => [app.id, app])));
 const installed = computed(() => filtered.value.filter(app => app.source === "desktop"));
 const custom = computed(() => filtered.value.filter(app => app.source === "custom"));
 const selectedShortcuts = computed(() => appShortcuts.value.find(row => row.peerId === endpoint.value.peerId));
 const favoriteIds = computed(() => new Set(selectedShortcuts.value?.favorites || []));
-const favoriteApps = computed(() => (selectedShortcuts.value?.favorites || []).flatMap(id =>
-  apps.value.filter(app => app.id === id && app.source === "desktop")));
-const recentApps = computed(() => (selectedShortcuts.value?.recent || []).flatMap(id =>
-  apps.value.filter(app => app.id === id && app.source === "desktop")));
+function shortcutApps(ids: string[] = []) {
+  return ids.flatMap(id => desktopAppsById.value.get(id) ?? []);
+}
+const favoriteApps = computed(() => shortcutApps(selectedShortcuts.value?.favorites));
+const recentApps = computed(() => shortcutApps(selectedShortcuts.value?.recent));
 const quickApps = computed(() => [...favoriteApps.value, ...recentApps.value.filter(app => !favoriteIds.value.has(app.id))]
   .filter(app => `${app.name} ${app.id}`.toLowerCase().includes(search.value.toLowerCase())).slice(0, 6));
 const catalogApps = computed(() => catalogView.value === "all" ? installed.value :
@@ -395,12 +415,21 @@ function toggleFavorite(app: AppInfo) {
   } catch (error) { shortcutWarning.value = (error as Error).message; }
 }
 const runningConnections = computed(() => connections(apps.value, desktopWindows.value, sessions.value));
+const controlledCount = computed(() => runningConnections.value.reduce((count, row) => count + Number(row.controlled), 0));
 const currentStarting = computed(() => startingApps.value.filter(item => item.endpoint === signature()));
 const filteredStarting = computed(() => currentStarting.value.filter(item =>
   item.name.toLowerCase().includes(search.value.toLowerCase())));
-const isStarting = (appId: string) => currentStarting.value.some(item => item.appId === appId);
-const desktopSession = (monitor: DesktopMonitor) => sessions.value.find(
-  session => session.mode === "desktop" && session.monitor_id === monitor.id);
+const startingIds = computed(() => new Set(currentStarting.value.map(item => item.appId)));
+const isStarting = (appId: string) => startingIds.value.has(appId);
+const sessionsByMonitor = computed(() => {
+  const result = new Map<string, SessionInfo>();
+  for (const session of sessions.value) {
+    if (session.mode === "desktop" && session.monitor_id && !result.has(session.monitor_id))
+      result.set(session.monitor_id, session);
+  }
+  return result;
+});
+const desktopSession = (monitor: DesktopMonitor) => sessionsByMonitor.value.get(monitor.id);
 const filteredConnections = computed(() => runningConnections.value.filter(row =>
   `${row.name} ${row.title}`.toLowerCase().includes(search.value.toLowerCase()))
   .sort((a, b) => Number(b.controlled) - Number(a.controlled)));
@@ -419,7 +448,7 @@ function stopRetry(reset = true) {
   if (reset) recoveryAttempt = 0;
 }
 function retryRuntime() {
-  if (disposed || recoveryTimer !== undefined) return;
+  if (disposed || document.hidden || recoveryTimer !== undefined) return;
   const delay = [1000, 2000, 4000, 8000, 15000][Math.min(recoveryAttempt++, 4)];
   recoveryTimer = setTimeout(() => { recoveryTimer = undefined; onFocus(); }, delay);
 }
@@ -428,7 +457,7 @@ function stopStartupPoll() {
   startupTimer = undefined;
 }
 function scheduleStartupPoll() {
-  if (disposed || startupTimer !== undefined || !valid.value || !currentStarting.value.length) return;
+  if (disposed || document.hidden || startupTimer !== undefined || !valid.value || !currentStarting.value.length) return;
   startupTimer = setTimeout(() => {
     startupTimer = undefined;
     if (busy.value || focusRead) scheduleStartupPoll();
@@ -513,8 +542,12 @@ function restoreCatalog() {
   notice.value = "";
 }
 async function load(refreshApps = false) {
-  if (!valid.value || busy.value) return;
-  busy.value = true;
+  if (refreshApps ? catalogBusy.value : busy.value) return;
+  await loadWorkspace(refreshApps);
+}
+async function loadWorkspace(refreshApps = false) {
+  if (disposed || !valid.value) return;
+  catalogLoading.value = true;
   error.value = "";
   notice.value = "";
   const sent = { ...endpoint.value };
@@ -523,9 +556,9 @@ async function load(refreshApps = false) {
     const [catalog] = await Promise.allSettled([
       readCatalog(catalogCache, endpointKey(sent), () => invoke<AppCatalog>("list_apps", { endpoint: sent }), refreshApps),
       // The explicit Refresh Apps action reads only the application directory.
-      ...(!refreshApps ? [readRuntime(sent)] : []),
+      ...(!refreshApps ? [loadRuntime(sent)] : []),
     ]);
-    if (signature() !== endpointKey(sent)) return;
+    if (disposed || signature() !== endpointKey(sent)) return;
     const failures: string[] = [];
     if (catalog.status === "fulfilled") {
       apps.value = catalog.value.catalog.apps;
@@ -538,10 +571,11 @@ async function load(refreshApps = false) {
     error.value = failures.join(" ");
     save();
   } finally {
-    busy.value = false;
+    catalogLoading.value = false;
   }
 }
 async function readRuntime(sent = { ...endpoint.value }) {
+  if (disposed) return;
   const revision = ++runtimeRevision;
   const [running, desktop, monitors] = await Promise.allSettled([
     invoke<SessionInfo[]>("list_sessions", { endpoint: sent }),
@@ -580,16 +614,19 @@ async function readRuntime(sent = { ...endpoint.value }) {
   }
   if (running.status === "fulfilled") reconcileStarting(sent, running.value, desktop.status === "fulfilled" ? desktop.value.windows : []);
   else scheduleStartupPoll();
-  void readAutomatic();
+  if (!document.hidden) void readAutomatic();
+}
+async function loadRuntime(sent = { ...endpoint.value }) {
+  runtimeLoading.value = true;
+  try {
+    await readRuntime(sent);
+  } finally {
+    runtimeLoading.value = false;
+  }
 }
 async function refresh() {
-  if (busy.value || !valid.value) return;
-  busy.value = true;
-  try {
-    await readRuntime();
-  } finally {
-    busy.value = false;
-  }
+  if (runtimeBusy.value || !valid.value) return;
+  await loadRuntime();
 }
 function record(name: string, result: Result, appId?: string, applicationKey?: string | null) {
   launches.value.unshift({ name, result, deviceName: selectedPeer.value?.name || endpoint.value.peerId, deviceAddress: selectedPeer.value?.address || "", peerId: endpoint.value.peerId, createdAt: Date.now() });
@@ -631,7 +668,7 @@ async function launch(app: LaunchTarget, launchMode?: LaunchMode) {
       return;
     }
   }
-  busy.value = true;
+  opening.value = true;
   launchingAppId.value = app.id;
   error.value = "";
   actionConnectionError.value = false;
@@ -684,7 +721,7 @@ async function launch(app: LaunchTarget, launchMode?: LaunchMode) {
   } finally {
     await readRuntime(sent);
     launchingAppId.value = null;
-    busy.value = false;
+    opening.value = false;
   }
 }
 async function openDesktop(monitor: DesktopMonitor) {
@@ -694,7 +731,7 @@ async function openDesktop(monitor: DesktopMonitor) {
     if (!previous.controlled) await resume(previous.session_id, `远端桌面 · ${monitor.name}`);
     return;
   }
-  busy.value = true;
+  opening.value = true;
   error.value = "";
   notice.value = "";
   const sent = { ...endpoint.value };
@@ -712,12 +749,12 @@ async function openDesktop(monitor: DesktopMonitor) {
     if (signature() === endpointKey(sent)) error.value = failure.message;
   } finally {
     await readRuntime(sent);
-    busy.value = false;
+    opening.value = false;
   }
 }
 async function resume(sessionId: string, name: string, iconPng?: string | null, applicationKey?: string, appId?: string) {
   if (busy.value || !valid.value) return;
-  busy.value = true;
+  opening.value = true;
   error.value = "";
   actionConnectionError.value = false;
   notice.value = "";
@@ -739,7 +776,7 @@ async function resume(sessionId: string, name: string, iconPng?: string | null, 
     }
   } finally {
     await readRuntime(sent);
-    busy.value = false;
+    opening.value = false;
   }
 }
 async function connect(row: Connection) {
@@ -752,7 +789,7 @@ async function connect(row: Connection) {
   else await launch({ id: row.appId, name: row.name, icon_png: row.icon_png, application_key: row.applicationKey }, launchMode);
 }
 function onFocus() {
-  if (disposed || !valid.value || attemptedEndpoint.value !== signature() || focusRead) return;
+  if (disposed || document.hidden || switchingConnection.value || !valid.value || attemptedEndpoint.value !== signature() || focusRead) return;
   stopRetry(false);
   // Returning to the launcher must not disable or swallow the user's first click.
   const pending = readRuntime();
@@ -760,6 +797,7 @@ function onFocus() {
   void pending.finally(() => { if (focusRead === pending) focusRead = undefined; });
 }
 function onOnline() {
+  if (disposed || document.hidden) return;
   // A request on the previous connection must not block recovery on a new one.
   runtimeRevision++;
   focusRead = undefined;
@@ -769,22 +807,53 @@ watch(signature, restoreCatalog);
 watch(signature, () => { catalogView.value = "all"; catalogExpanded.value = false; shortcutWarning.value = ""; });
 watch(catalogView, () => { catalogExpanded.value = false; });
 watch(activePage, () => window.scrollTo?.(0, 0), { flush: "post" });
+let initialized = false;
+function pollLocalStatus() {
+  if (disposed || document.hidden) return;
+  void readLocal();
+  void readNetwork();
+  void readAutomatic();
+}
+function syncVisibility() {
+  if (disposed) return;
+  if (document.hidden) {
+    clearInterval(localTimer);
+    localTimer = undefined;
+    stopRetry(false);
+    stopStartupPoll();
+    focusRead = undefined;
+    return;
+  }
+  if (localTimer !== undefined) return;
+  localTimer = setInterval(pollLocalStatus, 5000);
+  void readLocal();
+  void readNetwork();
+  if (!initialized) {
+    initialized = true;
+    if (valid.value) void load();
+  } else {
+    onFocus();
+  }
+}
+function onWindowFocus() {
+  if (localTimer === undefined) syncVisibility();
+  else if (!runtimeLoading.value) onFocus();
+}
 onMounted(() => {
   void readPictureMode();
   void readVideoColor();
-  window.addEventListener("focus", onFocus);
+  document.addEventListener("visibilitychange", syncVisibility);
+  window.addEventListener("focus", onWindowFocus);
   window.addEventListener("online", onOnline);
   restoreCatalog();
-  if (valid.value) void load();
-  void readLocal();
-  void readNetwork();
-  localTimer=setInterval(()=> {void readLocal(); void readNetwork(); void readAutomatic();},5000);
+  syncVisibility();
 });
 onUnmounted(() => {
   disposed = true; runtimeRevision++; stopRetry(); stopStartupPoll();
-  if(localTimer) clearInterval(localTimer);
-  if(inviteTimer) clearTimeout(inviteTimer);
-  window.removeEventListener("focus", onFocus);
+  clearInterval(localTimer);
+  clearTimeout(inviteTimer);
+  document.removeEventListener("visibilitychange", syncVisibility);
+  window.removeEventListener("focus", onWindowFocus);
   window.removeEventListener("online", onOnline);
 });
 </script>
@@ -824,9 +893,9 @@ onUnmounted(() => {
         <div class="saved-connection-list">
           <article v-for="row in savedConnections" :key="row.peerId" class="saved-connection-row">
             <div class="window-label"><strong>{{ row.name }}</strong><p>{{ row.address }}</p></div>
-            <span v-if="!nativePeers.some(peer => peer.device_id === row.peerId)" class="window-state">{{ networkReady ? "需重新配对" : "正在读取设备" }}</span>
+            <span v-if="!peersById.has(row.peerId)" class="window-state">{{ networkReady ? "需重新配对" : "正在读取设备" }}</span>
             <span v-else-if="endpoint.peerId === row.peerId && selectedPeer?.address === row.address" class="window-state">当前设备</span>
-            <button class="primary-action" :disabled="busy || pairing || !!switchingConnection || !nativePeers.some(peer => peer.device_id === row.peerId)" @click="connectSaved(row)">{{ switchingConnection === row.peerId ? "切换中…" : "切换连接" }}</button>
+            <button class="primary-action" :disabled="busy || pairing || !peersById.has(row.peerId)" @click="connectSaved(row)">{{ switchingConnection === row.peerId ? "切换中…" : "切换连接" }}</button>
             <button :disabled="!!switchingConnection" :aria-label="'移除保存的连接：' + row.name" @click="removeSavedConnection(row)">移除</button>
           </article>
         </div>
@@ -839,7 +908,7 @@ onUnmounted(() => {
           <div class="device-picker">
             <span class="device-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="13" rx="2" /><path d="M8 21h8m-4-4v4" /></svg></span>
             <div class="device-selection"><label for="workspace-device">当前设备</label>
-            <select id="workspace-device" :value="endpoint.peerId" :disabled="busy || pairing || !!switchingConnection || !nativePeers.length" @change="changePeer">
+            <select id="workspace-device" :value="endpoint.peerId" :disabled="busy || pairing || !nativePeers.length" @change="changePeer">
               <option value="" disabled>选择已配对设备</option>
               <option v-if="endpoint.peerId && !selectedPeer" :value="endpoint.peerId">上次使用的设备</option>
               <option v-for="peer in nativePeers" :key="peer.device_id" :value="peer.device_id">{{ peerLabel(peer) }}</option>
@@ -861,9 +930,9 @@ onUnmounted(() => {
       <div v-if="activePage === 'apps'" class="page-content">
         <div v-if="valid" class="workspace-actions">
         <section class="quick-action desktop-action" aria-labelledby="desktop-title">
-          <div class="quick-action-heading"><span class="action-symbol" aria-hidden="true">▣</span><div><h2 id="desktop-title">整桌面</h2><p class="hint">查看完整桌面和系统弹窗</p></div><button class="icon-action" :disabled="busy" aria-label="刷新显示器" title="刷新显示器" @click="refresh">↻</button></div>
+          <div class="quick-action-heading"><span class="action-symbol" aria-hidden="true">▣</span><div><h2 id="desktop-title">整桌面</h2><p class="hint">查看完整桌面和系统弹窗</p></div><button class="icon-action" :disabled="runtimeBusy" aria-label="刷新显示器" title="刷新显示器" @click="refresh">↻</button></div>
           <p v-if="monitorWarning" class="hint" role="status">{{ monitorWarning }}</p>
-          <p v-if="!desktopMonitors.length && !monitorWarning" class="hint">{{ busy ? "正在读取显示器…" : "当前没有可连接的显示器。" }}</p>
+          <p v-if="!desktopMonitors.length && !monitorWarning" class="hint">{{ runtimeLoading ? "正在读取显示器…" : "当前没有可连接的显示器。" }}</p>
           <div v-for="monitor in desktopMonitors" :key="monitor.id" class="monitor-row">
             <div class="window-label"><strong :title="monitor.name">{{ monitor.name }}</strong><p>{{ monitor.width }} × {{ monitor.height }}{{ monitor.primary ? " · 主显示器" : "" }}</p></div>
             <button :disabled="busy || desktopSession(monitor)?.controlled" @click="openDesktop(monitor)">{{ desktopSession(monitor)?.controlled ? "已连接" : "连接桌面" }}</button>
@@ -881,10 +950,10 @@ onUnmounted(() => {
         </div>
 
         <section v-if="catalogCurrent || runtimeCurrent" class="workspace-windows" aria-labelledby="running-title">
-          <div class="section-title"><h2 id="running-title">运行中的窗口 <span class="count">{{ runningConnections.length }}</span><span v-if="runningConnections.some(row => row.controlled)" class="section-note">{{ runningConnections.filter(row => row.controlled).length }} 个已连接</span></h2><button class="text-action" :disabled="busy" @click="refresh">刷新运行状态 ↻</button></div>
+          <div class="section-title"><h2 id="running-title">运行中的窗口 <span class="count">{{ runningConnections.length }}</span><span v-if="controlledCount" class="section-note">{{ controlledCount }} 个已连接</span></h2><button class="text-action" :disabled="runtimeBusy" @click="refresh">刷新运行状态 ↻</button></div>
           <p v-if="windowWarning" class="alert error" role="status">{{ windowWarning }}</p>
           <p v-if="sessionWarning" class="alert error" role="status">{{ sessionWarning }}</p>
-          <p v-if="!runningConnections.length && !windowWarning && !sessionWarning" class="inline-empty">{{ busy ? "正在读取运行状态…" : "暂无运行窗口，从下方打开一个应用即可开始。" }}</p>
+          <p v-if="!runningConnections.length && !windowWarning && !sessionWarning" class="inline-empty">{{ runtimeLoading ? "正在读取运行状态…" : "暂无运行窗口，从下方打开一个应用即可开始。" }}</p>
           <p v-else-if="runningConnections.length && !filteredConnections.length" class="inline-empty">没有匹配的窗口。</p>
           <div class="running-list">
           <div v-for="row in filteredConnections" :key="row.key" class="desktop-window-row" :class="{ 'window-connected': row.controlled }">
@@ -898,10 +967,10 @@ onUnmounted(() => {
         </section>
 
         <section v-if="currentStarting.length" class="workspace-windows" aria-live="polite">
-          <div class="section-title"><h2>启动中的应用 <span class="count">{{ currentStarting.length }}</span></h2><button class="text-action" :disabled="busy" @click="refresh">检查状态</button></div>
+          <div class="section-title"><h2>启动中的应用 <span class="count">{{ currentStarting.length }}</span></h2><button class="text-action" :disabled="runtimeBusy" @click="refresh">检查状态</button></div>
           <p v-if="!filteredStarting.length" class="hint">没有匹配的应用。</p>
           <div v-for="item in filteredStarting" :key="item.endpoint + item.appId" class="desktop-window-row">
-            <AppIcon :icon="apps.find(app => app.id === item.appId)?.icon_png" :name="item.name" />
+            <AppIcon :icon="appsById.get(item.appId)?.icon_png" :name="item.name" />
             <div class="window-label"><strong>{{ item.name }}</strong><p>正在等待应用创建窗口，无需重复打开</p></div><span class="window-state">启动中…</span>
           </div>
         </section>
@@ -913,19 +982,19 @@ onUnmounted(() => {
 
         <section class="catalog application-catalog" aria-labelledby="catalog-title">
           <div class="section-title">
-            <h2 id="catalog-title">应用 <span class="count">{{ apps.filter(app => app.source === "desktop").length }}</span></h2>
+            <h2 id="catalog-title">应用 <span class="count">{{ desktopApps.length }}</span></h2>
             <div class="catalog-actions">
               <span v-if="catalogSavedAt" class="catalog-timestamp" :title="new Date(catalogSavedAt).toLocaleString()">已缓存列表</span>
-              <button class="text-action" :disabled="!valid || busy" @click="load(true)">{{ busy ? "读取中…" : "刷新应用 ↻" }}</button>
+              <button class="text-action" :disabled="!valid || catalogBusy" @click="load(true)">{{ catalogLoading ? "读取中…" : "刷新应用 ↻" }}</button>
             </div>
           </div>
           <div class="catalog-filters" role="group" aria-label="应用列表筛选"><button :class="{ selected: catalogView === 'all' }" :aria-pressed="catalogView === 'all'" @click="catalogView = 'all'">全部应用</button><button :class="{ selected: catalogView === 'favorites' }" :aria-pressed="catalogView === 'favorites'" @click="catalogView = 'favorites'">收藏 <span>{{ favoriteApps.length }}</span></button><button :class="{ selected: catalogView === 'recent' }" :aria-pressed="catalogView === 'recent'" @click="catalogView = 'recent'">最近使用</button><span class="catalog-tip">点星号收藏，常用应用会出现在上方</span></div>
           <p v-if="catalogSavedAt && !catalogPersisted" class="hint">本机缓存无法保存；当前列表仍可使用，退出启动器后需要重新读取。</p>
           <p v-if="discoveryWarning" class="alert error" role="status">{{ discoveryWarning }}</p>
           <p v-if="shortcutWarning" class="alert error" role="status">{{ shortcutWarning }}</p>
-          <div v-if="!apps.some(app => app.source === 'desktop')" class="empty">
+          <div v-if="!desktopApps.length" class="empty">
             <div class="empty-icon" aria-hidden="true">▦</div>
-            <h3>{{ busy ? "正在读取设备应用" : valid ? "这台设备暂无可显示的应用" : "从另一台设备开始" }}</h3>
+            <h3>{{ catalogLoading ? "正在读取设备应用" : valid ? "这台设备暂无可显示的应用" : "从另一台设备开始" }}</h3>
             <p>{{ valid ? "可刷新应用列表，或检查对方设备是否已开启共享。" : "选择一台已配对设备，即可在这里打开它的应用。" }}</p>
             <button v-if="!valid" class="primary-action" @click="activePage = 'devices'">{{ nativePeers.length ? "选择设备" : "配对第一台设备" }}</button>
           </div>
@@ -965,13 +1034,13 @@ onUnmounted(() => {
             <legend>允许自动接入的应用</legend>
             <p class="hint">按窗口实际所属应用匹配。系统文件选择器等独立来源也需要加入名单。</p>
             <label v-for="app in automaticOptions" :key="app.id">
-              <input type="checkbox" :checked="automaticRule.applications.includes(app.id)" @change="changeAutomaticApplication(app.id, $event)" />{{ app.name }}
+              <input type="checkbox" :checked="allowedApplications.has(app.id)" @change="changeAutomaticApplication(app.id, $event)" />{{ app.name }}
             </label>
           </fieldset>
-          <p v-if="!automaticUnavailable" class="hint" role="status">{{ automaticSaving ? "正在保存…" : automaticRule.mode === "off" ? "此应用未开启自动接入。" : automaticStatus.connectedApplications.includes(automaticKey) ? "此应用已连接，规则在后台生效。" : "设置已保存，连接此应用后生效。" }}</p>
-          <ul v-if="automaticStatus.rules.some(item => item.rule.mode !== 'off')" class="automatic-enabled">
-            <li v-for="item in automaticStatus.rules.filter(item => item.rule.mode !== 'off')" :key="item.applicationKey">
-              {{ item.name }} · {{ item.rule.mode === "all" ? "全部新窗口" : `指定 ${item.rule.applications.length} 个应用` }} · {{ automaticStatus.connectedApplications.includes(item.applicationKey) ? "已连接" : automaticOptions.find(app => app.id === item.applicationKey)?.unavailableReason ? "入口不可用" : "待连接" }}
+          <p v-if="!automaticUnavailable" class="hint" role="status">{{ automaticSaving ? "正在保存…" : automaticRule.mode === "off" ? "此应用未开启自动接入。" : automaticById.get(automaticKey)?.connected ? "此应用已连接，规则在后台生效。" : "设置已保存，连接此应用后生效。" }}</p>
+          <ul v-if="enabledRules.length" class="automatic-enabled">
+            <li v-for="item in enabledRules" :key="item.applicationKey">
+              {{ item.name }} · {{ item.rule.mode === "all" ? "全部新窗口" : `指定 ${item.rule.applications.length} 个应用` }} · {{ automaticById.get(item.applicationKey)?.connected ? "已连接" : automaticById.get(item.applicationKey)?.unavailableReason ? "入口不可用" : "待连接" }}
             </li>
           </ul>
           </fieldset>
@@ -1064,15 +1133,15 @@ onUnmounted(() => {
       <div v-else-if="activePage === 'display'" class="page-content">
         <section class="panel">
           <div class="section-title"><h2>窗口显示</h2><span class="subtle-label">更改自动保存</span></div>
-          <div class="setting-row"><div><label for="video-fps">默认帧率</label><p class="hint">60 帧更流畅，30 帧减少传输和处理负担。实际帧率随画面内容变化。</p><span class="setting-effect">新开或重新连接后生效</span></div><select id="video-fps" v-model.number="videoFPS" :disabled="busy" @change="save"><option :value="30">30 帧/秒</option><option :value="60">60 帧/秒</option></select></div>
+          <div class="setting-row"><div><label for="video-fps">默认帧率</label><p class="hint">60 帧更流畅，30 帧减少传输和处理负担。实际帧率随画面内容变化。</p><span class="setting-effect">新开或重新连接后生效</span></div><select id="video-fps" v-model.number="videoFPS" :disabled="opening" @change="save"><option :value="30">30 帧/秒</option><option :value="60">60 帧/秒</option></select></div>
           <p class="hint">已打开窗口可在它的“显示 → 帧率”菜单中即时切换。</p>
-          <div class="setting-row"><div><label for="picture-mode">画面尺寸</label><p class="hint">适配本机：远端窗口跟随本机内容区调整。保持源尺寸：只缩放本机显示，远端窗口大小保持不变。</p><span class="setting-effect">关闭接收窗口并重新接管后生效</span></div><select id="picture-mode" :value="pictureMode" :disabled="!pictureModeReady || pictureModeSaving || busy" @change="savePictureMode"><option value="adapt">适配本机窗口</option><option value="source">保持源窗口尺寸</option></select></div>
+          <div class="setting-row"><div><label for="picture-mode">画面尺寸</label><p class="hint">适配本机：远端窗口跟随本机内容区调整。保持源尺寸：只缩放本机显示，远端窗口大小保持不变。</p><span class="setting-effect">关闭接收窗口并重新接管后生效</span></div><select id="picture-mode" :value="pictureMode" :disabled="!pictureModeReady || pictureModeSaving || opening" @change="savePictureMode"><option value="adapt">适配本机窗口</option><option value="source">保持源窗口尺寸</option></select></div>
           <p v-if="pictureModeError" role="alert">{{ pictureModeError }}</p>
         </section>
         <details class="panel advanced-settings"><summary class="settings-summary"><span>高级显示设置</span><span class="subtle-label">{{ videoColor === "444-atlas-v1" ? "清晰色彩" : "兼容色彩" }} · 会话画面{{ applicationScene && pictureMode !== "source" ? "开启" : "关闭" }}</span></summary>
-          <div v-if="localNode?.platform === 'macos' || localNode?.platform === 'linux'" class="setting-row"><div><label for="video-color">接收色彩</label><p class="hint">清晰色彩保留彩色文字和细线的细节，需要支持此功能的发布端，带宽及编解码负担更高。不支持时使用兼容模式；两种模式均为有损视频。</p><span class="setting-effect">关闭接收窗口并重新接管后生效</span></div><select id="video-color" :value="videoColor" :disabled="!videoColorReady || videoColorSaving || busy" @change="saveVideoColor"><option value="420">兼容 · 4:2:0</option><option value="444-atlas-v1">清晰色彩 · 4:4:4（试用）</option></select></div>
+          <div v-if="localNode?.platform === 'macos' || localNode?.platform === 'linux'" class="setting-row"><div><label for="video-color">接收色彩</label><p class="hint">清晰色彩保留彩色文字和细线的细节，需要支持此功能的发布端，带宽及编解码负担更高。不支持时使用兼容模式；两种模式均为有损视频。</p><span class="setting-effect">关闭接收窗口并重新接管后生效</span></div><select id="video-color" :value="videoColor" :disabled="!videoColorReady || videoColorSaving || opening" @change="saveVideoColor"><option value="420">兼容 · 4:2:0</option><option value="444-atlas-v1">清晰色彩 · 4:4:4（试用）</option></select></div>
           <p v-if="videoColorError" role="alert">{{ videoColorError }}</p>
-          <div class="setting-row"><div><label for="application-scene">应用会话画面 · 试用</label><p class="hint">将受支持应用的主窗口、菜单和对话框合并显示。画布按连接时的屏幕大小确定，本机调整窗口时等比显示；其他来源使用兼容显示。</p><p v-if="pictureMode === 'source'" class="hint">使用“适配本机窗口”后可开启此模式。</p><span class="setting-effect">下次连接应用时生效</span></div><input id="application-scene" type="checkbox" v-model="applicationScene" :disabled="busy || pictureMode === 'source'" @change="save" /></div>
+          <div class="setting-row"><div><label for="application-scene">应用会话画面 · 试用</label><p class="hint">将受支持应用的主窗口、菜单和对话框合并显示。画布按连接时的屏幕大小确定，本机调整窗口时等比显示；其他来源使用兼容显示。</p><p v-if="pictureMode === 'source'" class="hint">使用“适配本机窗口”后可开启此模式。</p><span class="setting-effect">下次连接应用时生效</span></div><input id="application-scene" type="checkbox" v-model="applicationScene" :disabled="opening || pictureMode === 'source'" @change="save" /></div>
         </details>
         <section class="panel">
           <div class="section-title"><h2>输入与剪贴板</h2></div>

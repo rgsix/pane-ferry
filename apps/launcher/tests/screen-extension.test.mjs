@@ -416,3 +416,93 @@ test("a cached invitation stays hidden after a short session until a new query c
     assert.equal(attention, previous);
   } finally { view.close(); }
 });
+
+function visibility(t) {
+  const listeners = new Set();
+  globalThis.document = {
+    hidden: false,
+    addEventListener: (type, fn) => { if (type === "visibilitychange") listeners.add(fn); },
+    removeEventListener: (type, fn) => { if (type === "visibilitychange") listeners.delete(fn); },
+  };
+  t.after(() => {
+    delete globalThis.document;
+    assert.equal(listeners.size, 0);
+  });
+  return hidden => {
+    document.hidden = hidden;
+    for (const fn of listeners) fn();
+  };
+}
+
+test("hidden idle display cancels timers and ignores pre-hide replies, then probes immediately", async t => {
+  const advance = fakeClock(t), hide = visibility(t);
+  const slow = Promise.withResolvers();
+  let reads = 0;
+  globalThis.extensionTestInvoke = async () => ++reads === 2 ? slow.promise : remoteStatus(null);
+  const view = mount({ endpoint: { peerId: peerA.id }, peers: [peerA], canProvide: false, canReceive: true });
+  try {
+    await settle();
+    await advance(4000);
+    assert.equal(reads, 2);
+    hide(true);
+    slow.resolve(remoteStatus("old", 30000));
+    await settle();
+    assert.equal(view.button("接受并用本机显示"), undefined);
+    await advance(60000);
+    assert.equal(reads, 2);
+    hide(false);
+    await settle();
+    assert.equal(reads, 3);
+    hide(false);
+    await advance(4000);
+    assert.equal(reads, 4);
+  } finally { view.close(); }
+  await advance(30000);
+  assert.equal(reads, 4);
+});
+
+test("a hidden display follows an active receiver and stops when it exits", async t => {
+  const advance = fakeClock(t), hide = visibility(t);
+  let attached = true, reads = 0;
+  globalThis.extensionTestInvoke = async () => {
+    reads++;
+    return attached ? { local: null, remote: null, receiving: "active", receiver_state: "active" } : remoteStatus(null);
+  };
+  const view = mount({ endpoint: { peerId: peerA.id }, peers: [peerA], canProvide: false, canReceive: true });
+  try {
+    await settle();
+    hide(true);
+    await advance(500);
+    assert.equal(reads, 2);
+    assert.ok(view.button("退出副屏"));
+    attached = false;
+    await advance(500);
+    assert.equal(view.button("退出副屏"), undefined);
+    await advance(30000);
+    assert.equal(reads, 3);
+  } finally { view.close(); }
+});
+
+test("a hidden source follows its pending offer through active sharing, then pauses", async t => {
+  const advance = fakeClock(t), hide = visibility(t);
+  let state = "pending", reads = 0;
+  globalThis.extensionTestInvoke = async () => {
+    reads++;
+    return { local: { state, offer: state === "idle" ? null : "one" }, remote: { receive: true }, receiving: null };
+  };
+  const view = mount({ endpoint: { peerId: peerA.id }, peers: [peerA], canProvide: true, canReceive: false });
+  try {
+    await settle();
+    hide(true);
+    state = "active";
+    await advance(1500);
+    assert.match(view.hint(), /已扩展/);
+    state = "idle";
+    await advance(4000);
+    await advance(30000);
+    assert.equal(reads, 3);
+    hide(false);
+    await settle();
+    assert.equal(reads, 4);
+  } finally { view.close(); }
+});

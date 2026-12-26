@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref, shallowRef, watch } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { Endpoint } from "./launcher-types";
 
@@ -18,14 +18,16 @@ type Status = {
 type Action = "offer" | "stop" | "accept" | "detach";
 type Entry = {
   id: string; status?: Status; revision: number; timer?: ReturnType<typeof setTimeout>;
-  localUntil?: number; remoteUntil?: number; expired?: boolean;
+  sending?: boolean; localUntil?: number; remoteUntil?: number; expired?: boolean;
   noticed?: string; collapsed?: string; actionError?: string; statusError?: string;
 };
 
 const entries = reactive(new Map<string, Entry>());
 const selected = computed(() => entries.get(props.endpoint.peerId));
 const peer = computed(() => props.peers.find(p => p.id === props.endpoint.peerId));
-const working = ref(false);
+const acting = shallowRef<Entry>();
+const working = computed(() => !!acting.value);
+const hidden = ref(globalThis.document?.hidden ?? false);
 // The local receiver can keep reconnecting after its peer goes offline.
 const receiver = shallowRef<{ entry: Entry; name: string; offer: string }>();
 // The invitation and the selected device card may both disappear before
@@ -45,7 +47,7 @@ function remaining(until?: number) {
   const s = Math.max(0, Math.ceil((until - now.value) / 1000));
   return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
 }
-watch(() => [...entries.values()].some(e => e.localUntil != null || e.remoteUntil != null), ticking => {
+watch(() => !hidden.value && [...entries.values()].some(e => e.localUntil != null || e.remoteUntil != null), ticking => {
   clearInterval(clock);
   if (ticking) clock = setInterval(() => { now.value = performance.now(); }, 250);
 });
@@ -130,8 +132,13 @@ function releaseReceiver(entry: Entry) {
   receiver.value = undefined;
   for (const other of entries.values()) if (other !== entry) enqueue(other);
 }
+function canPoll(entry: Entry) {
+  if (acting.value === entry || entries.get(entry.id) !== entry) return false;
+  if (receiver.value) return receiver.value.entry === entry;
+  return !hidden.value || entry.sending;
+}
 function enqueue(entry: Entry) {
-  if (receiver.value && receiver.value.entry !== entry) return;
+  if (!canPoll(entry)) return;
   clearTimeout(entry.timer);
   queue.add(entry);
   pump();
@@ -140,6 +147,7 @@ function pump() {
   while (running < 3 && queue.size) {
     const entry = queue.values().next().value!;
     queue.delete(entry);
+    if (!canPoll(entry)) continue;
     running++;
     void refresh(entry).finally(() => { running--; pump(); });
   }
@@ -156,6 +164,9 @@ async function refresh(entry: Entry) {
     if (entry.status?.remote?.offer !== value.remote?.offer) entry.actionError = "";
     if (value.local?.state === "idle" && entry.localUntil != null) entry.expired = entry.localUntil <= now.value;
     if (value.local?.offer) entry.expired = false;
+    // Preserve ownership across a transient status failure until the source
+    // explicitly reports that the invitation or active display has ended.
+    if (value.local) entry.sending = value.local.state !== "idle" && value.local.state !== "busy";
     entry.status = value;
     entry.statusError = "";
     entry.localUntil = deadline(value.local, started);
@@ -169,7 +180,7 @@ async function refresh(entry: Entry) {
     entry.localUntil = undefined;
     entry.remoteUntil = undefined;
   } finally {
-    if (entry.revision === current) {
+    if (entry.revision === current && canPoll(entry)) {
       let delay = entry.status?.local?.state === "pending" ? 1500 : 4000;
       if (entry.status?.receiver_state) delay = 500;
       if (entry.localUntil != null) delay = Math.max(250, Math.min(delay, entry.localUntil - performance.now() + 50));
@@ -195,7 +206,20 @@ watch(() => {
     enqueue(entries.get(id)!);
   }
 }, { immediate: true });
+function syncVisibility() {
+  if (hidden.value === document.hidden) return;
+  hidden.value = document.hidden;
+  now.value = performance.now();
+  for (const entry of entries.values()) {
+    if (!hidden.value) enqueue(entry);
+    else if (!canPoll(entry)) cancelPoll(entry);
+  }
+}
+onMounted(() => {
+  globalThis.document?.addEventListener("visibilitychange", syncVisibility);
+});
 onUnmounted(() => {
+  globalThis.document?.removeEventListener("visibilitychange", syncVisibility);
   for (const e of entries.values()) remove(e);
   clearInterval(clock);
 });
@@ -211,11 +235,12 @@ async function act(entry: Entry, action: Action, offer?: string | null) {
     entry.status = undefined;
     entry.remoteUntil = undefined;
   }
-  working.value = true;
+  acting.value = entry;
   cancelPoll(entry);
   entry.actionError = "";
   try {
     await invoke("display_extension_action", { endpoint: { peerId: entry.id }, action, offer: offer ?? null });
+    if (action === "offer") entry.sending = true;
     if (action === "stop") entry.localUntil = undefined;
   } catch (e) {
     if (action === "accept" || action === "detach") {
@@ -223,7 +248,7 @@ async function act(entry: Entry, action: Action, offer?: string | null) {
       if (action === "accept") releaseReceiver(entry);
     } else entry.actionError = String(e);
   } finally {
-    working.value = false;
+    acting.value = undefined;
     if (entries.get(entry.id) === entry) enqueue(entry);
   }
 }

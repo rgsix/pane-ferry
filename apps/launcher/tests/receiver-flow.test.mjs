@@ -1,0 +1,113 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
+import * as core from "../src/receiver-core.ts";
+
+// Exercise the actual receiver loop with deferred WebCodecs probes. Keep the
+// packet validation and the real Annex B fixture used by the receiver tests.
+const source = await readFile(new URL("../src/receiver.ts", import.meta.url), "utf8");
+const js = ts.transpileModule(source, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+}).outputText;
+const fixture = JSON.parse(await readFile(new URL("../../../tests/fixtures/native-video.json", import.meta.url), "utf8"));
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+async function receiver() {
+  const calls = [], frames = [], probes = [], decoders = [], timers = [];
+  const element = () => ({ addEventListener() {}, focus() {}, replaceChildren() {} });
+  const nodes = new Map();
+  const get = id => {
+    if (!nodes.has(id)) nodes.set(id, element());
+    return nodes.get(id);
+  };
+  const canvas = { getContext: () => ({ clearRect() {} }) };
+  Object.assign(get("view"), { querySelector: () => canvas, clientWidth: 640, clientHeight: 480 });
+  const windows = [1, 2].map(window_id => ({ window_id, width: 640, height: 480, geometry_revision: 1 }));
+  const invoke = async name => {
+    calls.push(name);
+    if (name === "receiver_open") return {
+      epoch: 1, capabilities: [], snapshot: { windows }, max_fps: 60, selected_fps: 60, picture_mode: "adapt",
+    };
+    if (name === "receiver_next") return new Promise(resolve => frames.push(resolve));
+  };
+  class Decoder {
+    static isConfigSupported() {
+      const probe = Promise.withResolvers();
+      probes.push(probe);
+      return probe.promise;
+    }
+    constructor(callbacks) {
+      this.callbacks = callbacks;
+      this.decodeQueueSize = 0;
+      this.decoded = 0;
+      decoders.push(this);
+    }
+    configure() { this.state = "configured"; }
+    decode() { assert.equal(this.state, "configured"); this.decoded++; }
+    close() { this.state = "closed"; }
+  }
+  const imports = {
+    "@tauri-apps/api/core": { invoke },
+    "@tauri-apps/api/window": { getCurrentWindow: () => ({ setTitle() {} }) },
+    "@tauri-apps/api/dpi": {}, "./receiver-core": core, "./receiver.css": {},
+  };
+  runInNewContext(js, {
+    exports: {}, require: id => imports[id], performance, clearTimeout, setTimeout: fn => timers.push(fn),
+    window: element(), document: { ...element(), getElementById: get, createElement: element, querySelector: element },
+    ResizeObserver: class { observe() {} }, VideoDecoder: Decoder, EncodedVideoChunk: class {},
+  });
+  await settle();
+  return {
+    calls, probes, decoders, timers,
+    select(id) { get("members").value = String(id); get("members").onchange(); },
+    async push(id, index = 0) {
+      assert.ok(frames.length, "receiver should be waiting for the next frame");
+      frames.shift()({
+        ...windows[id - 1], type: "frame", codec: "h264", stream_id: 1, key_frame: index === 0,
+        encoded_width: 640, encoded_height: 480, data: fixture.frames[index],
+      });
+      await settle();
+    },
+  };
+}
+
+test("a decoder probe for a previous selection cannot initialize or disconnect the current window", async () => {
+  for (const outcome of ["supported", "unsupported", "rejected", "reselected"]) {
+    const view = await receiver();
+    await view.push(1);
+    view.select(2);
+    if (outcome === "reselected") view.select(1);
+    const stale = view.probes.shift();
+    if (outcome === "rejected") stale.reject(new Error("obsolete probe"));
+    else stale.resolve({ supported: outcome !== "unsupported" });
+    await settle();
+    assert.equal(view.decoders.length, 0, outcome);
+    assert.ok(!view.calls.includes("receiver_disconnect"), outcome);
+    await view.push(outcome === "reselected" ? 1 : 2);
+    view.probes.shift().resolve({ supported: true });
+    await settle();
+    assert.equal(view.decoders.length, 1);
+    assert.equal(view.decoders[0].decoded, 1);
+  }
+});
+
+test("switching while a decoder is backpressured discards delayed frames and old errors", async () => {
+  const view = await receiver();
+  await view.push(1);
+  view.probes.shift().resolve({ supported: true });
+  await settle();
+  const old = view.decoders[0];
+  old.decodeQueueSize = 4;
+  await view.push(1, 1);
+  view.select(2);
+  old.callbacks.error();
+  view.timers.shift()();
+  await settle();
+  assert.equal(old.decoded, 1);
+  assert.equal(old.state, "closed");
+  assert.ok(!view.calls.includes("receiver_disconnect"));
+  await view.push(2);
+  assert.equal(view.probes.length, 1);
+});

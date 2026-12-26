@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse, compileScript } from "@vue/compiler-sfc";
 import ts from "typescript";
-import { createRenderer, nextTick } from "vue";
+import { createRenderer, nextTick, watch } from "vue";
 
 // Run the actual App.vue setup and mount/unmount hooks with Vue's non-DOM
 // renderer. Only Tauri IPC and browser storage/focus are replaced by fixtures.
@@ -43,6 +43,9 @@ function mount(saved, fixtures = {}) {
   const calls = [];
   const listeners = new Map();
   globalThis.localStorage = saved;
+  globalThis.document = { hidden: fixtures.hidden ?? false,
+    addEventListener: (type, callback) => listeners.set(type, callback),
+    removeEventListener: (type, callback) => { if (listeners.get(type) === callback) listeners.delete(type); } };
   globalThis.window = { screen: {availWidth: 1470, availHeight: 837}, devicePixelRatio: fixtures.devicePixelRatio ?? 1,
     addEventListener: (type, callback) => listeners.set(type, callback), removeEventListener: type => listeners.delete(type) };
   globalThis.launcherTestInvoke = async (command, args) => {
@@ -150,6 +153,141 @@ test("saved connection switching rejects overlapping selections and stale networ
     assert.equal(mounted.state.endpoint.peerId, peer.device_id);
     assert.equal(mounted.state.nativePeers[0].address, "10.0.0.20:42424");
     assert.equal(mounted.state.switchingConnection, "");
+  } finally { mounted.unmount(); }
+});
+
+test("a saved switch owns the whole address and inventory sequence without an idle gap", async () => {
+  const peer = { device_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", name: "Office", address: "10.0.0.1:42424" };
+  const address = Promise.withResolvers(), catalog = Promise.withResolvers();
+  const mounted = mount(storage(), {
+    network_action: ({ body }) => body.op === "address" ? address.promise : { peers: [peer] },
+    list_apps: args => args.endpoint.peerId === peer.device_id ? catalog.promise : { apps: [app], discovery_error: null },
+  });
+  const { state, calls } = mounted;
+  const changes = [];
+  try {
+    await settled(state);
+    const stop = watch(() => state.busy, value => changes.push(value), { flush: "sync" });
+    const switching = state.connectSaved({ peerId: peer.device_id, name: peer.name, address: "10.0.0.2:42424" });
+    assert.equal(state.busy, true);
+    assert.equal(state.catalogLoading, false);
+    await state.refresh();
+    address.resolve({ ok: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(state.switchingConnection, peer.device_id);
+    assert.equal(state.catalogLoading, true);
+    assert.equal(state.opening, false);
+    assert.deepEqual(changes, [true], "even synchronous observers must not see an idle handoff");
+    const before = calls.length;
+    await state.load(true);
+    await state.launch(app);
+    await state.selectPeer({ ...peer, device_id: endpoint.peerId });
+    assert.equal(calls.length, before);
+    catalog.resolve({ apps: [app], discovery_error: null });
+    await switching;
+    stop();
+    assert.deepEqual(changes, [true, false]);
+    assert.equal(state.peersById.get(peer.device_id).address, "10.0.0.2:42424");
+    assert.equal(state.appsById.get(app.id).name, app.name);
+    assert.equal(state.endpoint.peerId, peer.device_id);
+  } finally { mounted.unmount(); }
+});
+
+test("catalog and live refreshes keep display preferences available independently of an open action", async () => {
+  let paused = false;
+  const catalog = Promise.withResolvers(), runtime = Promise.withResolvers();
+  const mounted = mount(storage(), {
+    list_apps: () => paused ? catalog.promise : { apps: [app] },
+    list_sessions: () => paused ? runtime.promise : [],
+    set_picture_mode: () => undefined,
+    set_video_color: () => undefined,
+  });
+  const { state } = mounted;
+  try {
+    await settled(state);
+    paused = true;
+    const reading = state.load(true);
+    assert.equal(state.catalogLoading, true);
+    assert.equal(state.runtimeLoading, false);
+    assert.equal(state.opening, false);
+    await state.savePictureMode({ target: { value: "source" } });
+    assert.equal(state.pictureMode, "source");
+    const live = state.refresh();
+    assert.equal(state.runtimeLoading, true);
+    catalog.resolve({ apps: [app] });
+    await reading;
+    assert.equal(state.busy, true, "catalog completion cannot release the live refresh");
+    assert.equal(state.catalogBusy, false);
+    assert.equal(state.catalogLoading, false);
+    assert.equal(state.runtimeLoading, true);
+    assert.equal(state.opening, false);
+    await state.saveVideoColor({ target: { value: "444-atlas-v1" } });
+    assert.equal(state.videoColor, "444-atlas-v1");
+    runtime.resolve([session("connected", app.id, 228, true)]);
+    await live;
+    assert.equal(state.controlledCount, 1);
+    assert.equal(state.busy, false);
+  } finally { mounted.unmount(); }
+});
+
+test("hidden workbench suspends periodic probes and reconnects, then refreshes only live state once", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let offline = false;
+  const mounted = mount(storage(), {
+    list_sessions: () => {
+      if (offline) throw { kind: "connection", message: "offline" };
+      return [];
+    },
+  });
+  const { calls, listeners, state } = mounted;
+  const count = name => calls.filter(call => call.command === name).length;
+  const visibility = hidden => { document.hidden = hidden; listeners.get("visibilitychange")(); };
+  try {
+    await settled(state);
+    t.mock.timers.tick(5000);
+    await settled(state);
+    assert.equal(count("local_node_info"), 2);
+    offline = true;
+    await state.refresh();
+    visibility(true);
+    const before = calls.length;
+    listeners.get("focus")();
+    listeners.get("online")();
+    t.mock.timers.tick(60000);
+    await settled(state);
+    assert.equal(calls.length, before);
+    offline = false;
+    visibility(false);
+    listeners.get("focus")();
+    visibility(false);
+    await settled(state);
+    for (const name of ["local_node_info", "network_action", "device_audio_status", "automatic_window_status", "list_sessions", "list_desktop_windows", "list_desktop_monitors"]) {
+      assert.equal(calls.slice(before).filter(call => call.command === name).length, 1, name);
+    }
+    assert.equal(count("list_apps"), 1);
+    t.mock.timers.tick(5000);
+    await settled(state);
+    assert.equal(count("local_node_info"), 4);
+  } finally { mounted.unmount(); }
+  assert.equal(listeners.size, 0);
+  const after = calls.length;
+  t.mock.timers.tick(60000);
+  assert.equal(calls.length, after);
+});
+
+test("a workbench mounted hidden delays discovery until it is first shown", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const mounted = mount(storage(), { hidden: true });
+  try {
+    t.mock.timers.tick(30000);
+    await settled(mounted.state);
+    assert.ok(mounted.calls.every(call => ["picture_mode", "video_color"].includes(call.command)));
+    document.hidden = false;
+    mounted.listeners.get("visibilitychange")();
+    mounted.listeners.get("focus")();
+    await settled(mounted.state);
+    assert.equal(mounted.state.apps[0].id, app.id);
+    assert.equal(mounted.calls.filter(call => call.command === "list_sessions").length, 1);
   } finally { mounted.unmount(); }
 });
 

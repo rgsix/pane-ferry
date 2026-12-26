@@ -62,7 +62,7 @@ function release() {
   for(const button of buttons)transmit({type:'input.pointer',...lastPoint,button,pressed:false});buttons.clear();
 }
 function focusRemote(){if(ready){transmit({type:'window.focus'});ime.focus({preventScroll:true});}}
-members.onchange=()=>{release();selected=Number(members.value);displayed=undefined;waitingKey.add(selected);sentResize='';clearVideo();context.clearRect(0,0,canvas.width,canvas.height);empty.hidden=false;empty.textContent='等待画面…';refreshMembers();transmit({type:'video.keyframe'});focusRemote();};
+members.onchange=()=>{release();stamp++;selected=Number(members.value);displayed=undefined;waitingKey.add(selected);sentResize='';clearVideo();context.clearRect(0,0,canvas.width,canvas.height);empty.hidden=false;empty.textContent='等待画面…';refreshMembers();transmit({type:'video.keyframe'});focusRemote();};
 async function followSourceSize() {
   const remote=catalog.get(selected);if(!remote||size.value!=='source')return;
   const key=`${selected}:${remote.width}:${remote.height}:${remote.scale_factor}`;
@@ -138,8 +138,10 @@ async function frame(event:Record<string,unknown>,token:number) {
   if(changed){
     clearVideo(wid);const generation=++stamp;
     const config:VideoDecoderConfig={codec:packet.codec!,optimizeForLatency:true};
-    if(!(await VideoDecoder.isConfigSupported(config)).supported)throw Error('decoder_unavailable');
-    if(token!==run)return;
+    const support=await VideoDecoder.isConfigSupported(config).catch(()=>undefined);
+    // A probe may outlive the selection, even across an A → B → A switch.
+    if(token!==run||wid!==selected||generation!==stamp)return;
+    if(!support?.supported)throw Error('decoder_unavailable');
     const pending=new Map<number,number|undefined>();
     const decoder=new VideoDecoder({
       output:decoded=>{
@@ -154,14 +156,14 @@ async function frame(event:Record<string,unknown>,token:number) {
             if(feedback!==undefined&&capabilities.includes('video.qos'))transmit({type:'video.feedback',frame_id:feedback});
           }
         }finally{decoded.close();}
-      },error:()=>{if(token===run)void fail('视频解码失败，正在重新连接。');}
+      },error:()=>{if(token===run&&wid===selected&&videos.get(wid)?.stamp===generation)void fail('视频解码失败，正在重新连接。');}
     });
     decoder.configure(config);video={decoder,stream:Number(event.stream_id),revision:w.geometry_revision,pending,stamp:generation};videos.set(wid,video);
   }
   if(!video)return;
   // Backpressure preserves every dependency frame. Never discard a P frame and
   // then decode its dependants; only decoded surfaces may be superseded.
-  while(video.decoder.decodeQueueSize>=4){await new Promise(r=>setTimeout(r,8));if(token!==run)return;}
+  while(video.decoder.decodeQueueSize>=4){await new Promise(r=>setTimeout(r,8));if(token!==run||wid!==selected||videos.get(wid)!==video)return;}
   const timestamp=++clock;
   video.pending.set(timestamp,typeof event.frame_id==='number'?event.frame_id:undefined);
   if(video.pending.size>64)throw Error('decoder_backlog');
