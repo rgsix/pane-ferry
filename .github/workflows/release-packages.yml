@@ -15,9 +15,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+          workspaces: |
+            . -> target
+            apps/launcher/src-tauri -> target
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: apps/launcher/package-lock.json
       - name: Test and build Windows installer
         shell: pwsh
         run: ./scripts/build-windows.ps1
@@ -53,9 +61,17 @@ jobs:
         with:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+          workspaces: |
+            . -> target
+            apps/launcher/src-tauri -> target
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: apps/launcher/package-lock.json
       - name: Test audio and launcher
         run: |
           test "$(uname -m)" = arm64
@@ -96,7 +112,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: apps/launcher/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+          workspaces: |
+            . -> target
+            apps/launcher/src-tauri -> target
       - name: Install build dependencies
         run: |
           sudo apt-get update

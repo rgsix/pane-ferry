@@ -13,3 +13,6 @@ serde_json = "1"
 base64 = "0.22"
 x11rb = { version = "0.13", features = ["xtest", "composite", "res", "shm", "damage", "render", "dri3", "sync"] }
 png = "0.17"
+
+[profile.release]
+lto = "thin"

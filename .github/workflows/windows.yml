@@ -13,6 +13,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/launcher/src-tauri -> target
       - name: Build and test publisher without controlling the runner desktop
         shell: pwsh
         run: ./scripts/check-windows.ps1

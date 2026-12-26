@@ -3,6 +3,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 command -v cargo >/dev/null || { echo '缺少 Cargo，请先安装 Rust 工具链；脚本不会自动安装。' >&2; exit 1; }
 cargo fmt --all -- --check
+has_clippy=0
+if cargo clippy --version >/dev/null 2>&1; then
+  has_clippy=1
+  cargo clippy --workspace --all-targets -- -D warnings
+fi
 cargo test --workspace
 python3 tests/e2e/desktop_authorization_unit.py
 python3 tests/e2e/desktop_monitor_unit.py
@@ -32,9 +37,12 @@ fi
 # This is a separate workspace excluded from the root Cargo.toml. Frontend
 # checks alone do not compile the launcher commands, storage or process code.
 cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml -- --check
-# Unit tests do not package the generated Mac helpers. A clean checkout must
-# compile these tests without manufacturing placeholder release resources.
+# Lint and unit tests do not package the generated Mac helpers. A clean checkout
+# must compile these targets without manufacturing placeholder release resources.
 # Packaging keeps the real resource configuration and verifies every helper.
+if [[ $has_clippy == 1 ]]; then
+  TAURI_CONFIG='{"bundle":{"resources":[]}}' cargo clippy --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
+fi
 TAURI_CONFIG='{"bundle":{"resources":[]}}' cargo test --locked --manifest-path apps/launcher/src-tauri/Cargo.toml
 if [[ $(uname -s) == Darwin ]]; then
   (cd apps/mac-node && swift build)
