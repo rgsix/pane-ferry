@@ -2,7 +2,13 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::io::BufRead;
 pub mod clipboard;
+pub mod local_frame;
 pub mod video_color;
+pub use local_frame::{
+    LOCAL_BINARY_FRAME_CAPABILITY, LOCAL_BINARY_FRAME_ENABLE, LOCAL_BINARY_FRAME_HEADER_LEN,
+    LOCAL_BINARY_FRAME_MAGIC, LOCAL_BINARY_FRAME_MAX_META, LOCAL_BINARY_FRAME_MAX_PAYLOAD,
+    LOCAL_BINARY_FRAME_READY,
+};
 pub use video_color::ColorMode;
 pub const MAX_LINE: usize = 16 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 8_000_000;
