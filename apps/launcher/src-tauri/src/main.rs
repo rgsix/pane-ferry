@@ -49,6 +49,13 @@ async fn request_local_permissions(app: tauri::AppHandle) -> Result<serde_json::
     blocking(move || local_node::permissions(&app)).await
 }
 #[tauri::command]
+async fn refresh_local_permissions(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "macos")]
+    return blocking(move || local_node::refresh_permissions(&app)).await;
+    #[cfg(not(target_os = "macos"))]
+    blocking(move || local_node::info(&app)).await
+}
+#[tauri::command]
 async fn reveal_local_component(app: tauri::AppHandle) -> Result<(), String> {
     blocking(move || local_node::reveal_component(&app)).await
 }
@@ -821,6 +828,7 @@ fn main() {
                 lan::local_lan_addresses,
                 set_local_sharing,
                 request_local_permissions,
+                refresh_local_permissions,
                 reveal_local_component,
                 network_action,
                 receiver_open,
@@ -838,7 +846,7 @@ fn main() {
                 #[cfg(any(target_os = "linux", windows))]
                 app.state::<screen_extension::Service>().shutdown();
                 #[cfg(target_os = "macos")]
-                local_node::stop_screen_extension(app);
+                local_node::on_launcher_exit(app);
             }
             #[cfg(not(target_os = "macos"))]
             let _ = (app, event);
