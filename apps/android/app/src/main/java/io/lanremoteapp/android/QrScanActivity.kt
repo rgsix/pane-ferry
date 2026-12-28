@@ -97,7 +97,7 @@ class QrScanActivity : ComponentActivity() {
                         }
                         Row(Modifier.fillMaxWidth().background(shade).padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically) {
-                            Text(if (invalidCode) "未识别到有效邀请，请换用窗渡配对二维码。" else "请将完整二维码对准框内，扫描后核对地址。",
+                            Text(if (invalidCode) "未识别到有效邀请，请换用窗渡配对二维码。" else "请将完整二维码对准框内，扫描后再确认配对。",
                                 Modifier.weight(1f), color = Color.White)
                             TextButton({ complete(MANUAL) }) { Text("手动输入") }
                         }

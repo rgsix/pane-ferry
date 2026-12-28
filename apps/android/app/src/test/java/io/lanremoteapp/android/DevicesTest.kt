@@ -56,6 +56,75 @@ class DevicesTest {
         val onlyCode = pastedFields("paneferry://pair?invite=$code")!!
         assertEquals("", onlyCode.address)
         assertTrue(onlyCode.invitation == code)
+        assertTrue(onlyCode.canPair)
+        assertTrue(onlyCode.addresses.isEmpty())
+    }
+
+    @Test fun pairingNeedsAnInvitationButOnlyValidatesTheAddressWhenProvided() {
+        val code = fixtureCode()
+        assertTrue(pastedFields(code)!!.canPair)
+        assertTrue(PairFields("office.local:5000", code).canPair)
+        assertFalse(PairFields("office.local:0", code).canPair)
+        assertFalse(PairFields("", "invalid").canPair)
+        assertFalse(validAddress("")) // Editing an existing peer still requires an address.
+        for (address in listOf(null, "", "  ")) {
+            val request = pairRequest(code, address)
+            assertEquals(2, request.length())
+            assertEquals("pair", request.getString("op"))
+            assertTrue(code == request.getString("invitation"))
+            assertFalse(request.has("address"))
+            assertFalse(request.has("addresses"))
+        }
+        val explicit = pairRequest(code, " office.local ")
+        assertEquals("office.local", explicit.getString("address"))
+        assertFalse(explicit.has("addresses"))
+        assertThrows(IllegalArgumentException::class.java) { pairRequest(code, "office:0") }
+        assertThrows(IllegalArgumentException::class.java) { pairRequest(code, addresses = listOf("host.local")) }
+    }
+
+    @Test fun extraRoutesAreOrderedDeduplicatedAgainstThePrimaryAndCappedAtEight() {
+        val code = fixtureCode()
+        val raw = "192.168.1.20%3A42424,10.1.1.1,10.1.1.1%3A42424,10.1.1.1%3A5000," +
+            (2..12).joinToString(",") { "10.1.1.$it" }
+        val fields = pastedFields("paneferry://pair?addrs=$raw&invite=$code&addr=192.168.1.20")!!
+        assertEquals("192.168.1.20", fields.address)
+        val expected = listOf("10.1.1.1", "10.1.1.1:5000") + (2..7).map { "10.1.1.$it" }
+        assertEquals(expected, fields.addresses)
+        val edited = pairRequest(code, "10.1.1.1:42424", fields.addresses).getJSONArray("addresses")
+        assertEquals(expected.drop(1), List(edited.length()) { edited.getString(it) })
+        val noPrimary = pastedFields("paneferry://pair?invite=$code&addrs=10.1.1.1%2C10.1.1.2")!!
+        assertTrue(noPrimary.canPair)
+        val request = pairRequest(code, noPrimary.address, noPrimary.addresses)
+        assertFalse(request.has("address"))
+        assertEquals(2, request.getJSONArray("addresses").length())
+    }
+
+    @Test fun malformedAndNonLiteralQrCandidatesAreRejectedBeforePairing() {
+        val prefix = "paneferry://pair?addr=office.local&invite=${fixtureCode()}&addrs="
+        listOf(
+            "", "10.0.0.2,", ",10.0.0.2", "10.0.0.2%2C%2C10.0.0.3", "10.0.0.2&addrs=10.0.0.3",
+            "office.local", "10.0.0.2,host%3A42424", "256.0.0.1", "0.0.0.0", "224.1.2.3", "255.255.255.255",
+            "10.0.0.2%3A0", "10.0.0.2:65536", "10.0.0.2%253A5000", "10.0.0.2%26addr%3Dpc",
+            "10.0.0.2%00", "10.0.0.2%0A", "10.0.0.2%20", "10.0.0.2%ZZ", "10.0.0.2/path",
+        ).forEachIndexed { index, routes -> assertNull("case $index", pastedFields(prefix + routes)) }
+    }
+
+    @Test fun nearbyHintsHaveShortFingerprintsAndPairingFlagsWithoutConnectionState() {
+        val data = JSONObject("""{"devices":[
+            {"device_id":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","name":"办公电脑",
+             "address":"192.168.1.20:42424","fingerprint":"0123456789abcdef","paired":true},
+            {"device_id":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb","name":"Studio",
+             "address":"10.0.0.8:5000","fingerprint":"ffeeddccbbaa9988","paired":false}
+        ]}""")
+        val nearby = data.objects("devices", ::DiscoveredDevice)
+        assertEquals(2, nearby.size)
+        assertEquals("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", nearby.first().id)
+        assertEquals("办公电脑", nearby.first().name)
+        assertEquals("0123456789abcdef", nearby.first().fingerprint)
+        assertTrue(nearby.first().paired)
+        assertFalse(nearby.last().paired)
+        assertEquals("10.0.0.8:5000", nearby.last().address)
+        assertTrue(JSONObject("""{"devices":[]}""").objects("devices", ::DiscoveredDevice).isEmpty())
     }
 
     @Test fun rejectsMalformedAmbiguousAndUnsafePayloadsWithoutFallingBackToText() {
@@ -75,9 +144,10 @@ class DevicesTest {
         ).forEachIndexed { index, raw -> assertNull("case $index", pastedFields(raw)) }
     }
 
-    @Test fun zxingRoundTripFromRotatedPaddedCameraLuminance() {
+    @Test fun desktopMultiAddressPayloadFromRotatedPaddedCameraLuminanceReachesNativePairRequest() {
         val code = fixtureCode(640)
-        val payload = "paneferry://pair?addr=192.168.1.87%3A42424&invite=$code"
+        // Same encoded address fields as apps/launcher/tests/pairing-qr.test.mjs.
+        val payload = "paneferry://pair?addr=192.168.1.87%3A42424&addrs=10.0.0.2%3A42424%2C10.0.0.2%3A5000%2C172.16.0.3%2C172.16.0.4&invite=$code"
         val side = 640
         val matrix = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, side, side,
             mapOf(EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M))
@@ -98,6 +168,13 @@ class DevicesTest {
             val fields = pastedFields(decoded!!)!!
             assertEquals("192.168.1.87:42424", fields.address)
             assertTrue(code == fields.invitation)
+            assertTrue(fields.canPair)
+            assertEquals(listOf("10.0.0.2:42424", "10.0.0.2:5000", "172.16.0.3", "172.16.0.4"), fields.addresses)
+            val request = pairRequest(fields.invitation, fields.address, fields.addresses)
+            assertEquals(fields.address, request.getString("address"))
+            assertTrue(code == request.getString("invitation"))
+            val extras = request.getJSONArray("addresses")
+            assertEquals(fields.addresses, List(extras.length()) { extras.getString(it) })
             assertEquals(start, buffer.position())
             buffer.limit(origin + rowStride)
             assertNull(decoder.decode(buffer, width, height, rowStride, pixelStride))

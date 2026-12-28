@@ -1,10 +1,12 @@
 package io.lanremoteapp.android
 
 import android.content.Context
+import android.net.wifi.WifiManager
 import android.os.Build
 import io.lanremoteapp.android.nativebridge.NativeBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
@@ -22,17 +24,50 @@ internal object PaneFerryClient {
         return client
     }
 
-    private suspend fun <T> query(context: Context, request: JSONObject, parse: (JSONObject) -> T) =
-        withContext(Dispatchers.IO) {
-            parse(JSONObject(NativeBridge.nativeClient(handle(context), request.toString())))
+    private fun acquireMulticastLock(context: Context): WifiManager.MulticastLock? = try {
+        context.applicationContext.getSystemService(WifiManager::class.java)
+            ?.createMulticastLock("PaneFerry:discovery")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+    } catch (_: RuntimeException) {
+        // Some emulators and devices have no functioning Wi-Fi service. QUIC can still work.
+        null
+    }
+
+    private suspend fun <T> query(
+        context: Context,
+        request: JSONObject,
+        multicast: Boolean = false,
+        parse: (JSONObject) -> T,
+    ) = withContext(Dispatchers.IO) {
+        val id = handle(context)
+        val lock = if (multicast) acquireMulticastLock(context) else null
+        val response = try {
+            NativeBridge.nativeClient(id, request.toString())
+        } finally {
+            try {
+                if (lock?.isHeld == true) lock.release()
+            } catch (_: RuntimeException) {
+                // A disappearing Wi-Fi service must not mask the native call's result.
+            }
         }
+        parse(JSONObject(response))
+    }
 
-    suspend fun status(context: Context) = query(context, op("status"), ::Devices)
+    suspend fun status(context: Context) = query(context, op("status"), parse = ::Devices)
     suspend fun overview(context: Context, peer: String) =
-        query(context, op("list_remote_overview").put("peer_id", peer), ::Overview)
+        query(context, op("list_remote_overview").put("peer_id", peer), parse = ::Overview)
 
-    suspend fun pair(context: Context, address: String, invitation: String) =
-        query(context, op("pair").put("address", address).put("invitation", invitation), ::Peer)
+    suspend fun discoverLan(context: Context): List<DiscoveredDevice> =
+        query(context, op("discover_lan"), multicast = true) { it.objects("devices", ::DiscoveredDevice) }
+
+    suspend fun pair(
+        context: Context,
+        invitation: String,
+        address: String? = null,
+        addresses: List<String> = emptyList(),
+    ) = query(context, pairRequest(invitation, address, addresses), multicast = true, parse = ::Peer)
 
     suspend fun edit(context: Context, peer: String, address: String) =
         query(context, op("update_peer_address").put("peer_id", peer).put("address", address)) { Unit }
@@ -57,3 +92,16 @@ internal object PaneFerryClient {
 }
 
 internal fun op(name: String): JSONObject = JSONObject().put("op", name)
+
+internal fun pairRequest(
+    invitation: String,
+    address: String? = null,
+    addresses: List<String> = emptyList(),
+): JSONObject {
+    val primary = address.orEmpty().trim()
+    val routes = pairingCandidates(primary, addresses.asSequence()) ?: throw IllegalArgumentException("invalid_address")
+    return op("pair").put("invitation", invitation).apply {
+        if (primary.isNotEmpty()) put("address", primary)
+        if (routes.isNotEmpty()) put("addresses", JSONArray(routes))
+    }
+}

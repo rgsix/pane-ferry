@@ -13,6 +13,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -74,14 +75,14 @@ class MainActivity : ComponentActivity() {
                     model.edit = Edit.Add(fields)
                 }
             }
-            QrScanActivity.NO_CAMERA -> manualInput("未找到可用摄像头，请手动输入地址和邀请码。")
+            QrScanActivity.NO_CAMERA -> manualInput("未找到可用摄像头，请粘贴一次性邀请码。")
             QrScanActivity.CAMERA_FAILED -> manualInput("无法打开相机，请检查权限及相机占用情况，或手动输入。")
             QrScanActivity.MANUAL -> manualInput(null)
         }
     }
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) openScanner()
-        else manualInput("未获得相机权限。可手动输入地址和邀请码，或在系统设置中允许相机权限后重试。")
+        else manualInput("未获得相机权限。可粘贴一次性邀请码，或在系统设置中允许相机权限后重试。")
     }
 
     private fun manualInput(message: String?) {
@@ -93,7 +94,7 @@ class MainActivity : ComponentActivity() {
         if (model.saving) return
         when {
             !packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) ->
-                manualInput("此设备没有摄像头，请手动输入地址和邀请码。")
+                manualInput("此设备没有摄像头，请粘贴一次性邀请码。")
             checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED -> openScanner()
             else -> permission.launch(Manifest.permission.CAMERA)
         }
@@ -140,7 +141,7 @@ internal fun PaneTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composab
 }
 
 internal sealed interface Edit {
-    class Add(var scan: PairFields? = null) : Edit
+    class Add(var scan: PairFields? = null, val initialAddress: String = "") : Edit
     class Address(val peer: Peer) : Edit
     class Revoke(val peer: Peer) : Edit
 }
@@ -150,6 +151,8 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
     private var query: Job? = null
     private var initial = true
     var devices by mutableStateOf<Devices?>(null)
+    var nearby by mutableStateOf<List<DiscoveredDevice>>(emptyList())
+    var nearbyWarning by mutableStateOf<String?>(null)
     var selected by mutableStateOf<Peer?>(null)
     var overview by mutableStateOf<Overview?>(null)
     var workbench by mutableStateOf(false)
@@ -183,6 +186,16 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
                 if (workbench && peer != null) {
                     overview = PaneFerryClient.overview(getApplication(), peer.id)
                     devices = PaneFerryClient.status(getApplication())
+                } else if (!workbench && edit == null) {
+                    nearbyWarning = null
+                    try {
+                        nearby = PaneFerryClient.discoverLan(getApplication())
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        nearby = emptyList()
+                        nearbyWarning = "扫描附近设备失败，仍可粘贴邀请码或扫码配对。"
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -194,7 +207,7 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun save(change: Edit, address: String, code: String) {
+    fun save(change: Edit, fields: PairFields) {
         if (saving) return
         query?.cancel()
         error = null
@@ -205,12 +218,15 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
                 val app = getApplication<Application>()
                 var next = selected?.id
                 when (change) {
-                    is Edit.Add -> next = PaneFerryClient.pair(app, address, code).id
-                    is Edit.Address -> PaneFerryClient.edit(app, change.peer.id, address)
+                    is Edit.Add -> next = PaneFerryClient.pair(
+                        app, fields.invitation, fields.address, fields.addresses,
+                    ).id
+                    is Edit.Address -> PaneFerryClient.edit(app, change.peer.id, fields.address)
                     is Edit.Revoke -> PaneFerryClient.revoke(app, change.peer.id)
                 }
                 edit = null
                 saving = false
+                nearby = emptyList()
                 if (change is Edit.Add) workbench = true
                 reload(next)
             } catch (e: Exception) {
@@ -395,6 +411,34 @@ private fun LazyListScope.deviceList(model: HomeModel, scan: () -> Unit) {
                 }
             }
         }
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("局域网附近设备", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                TextButton({ model.reload() }, enabled = !model.loading && !model.saving) {
+                    Text(if (model.loading) "扫描中…" else "扫描附近")
+                }
+            }
+            when {
+                model.nearbyWarning != null -> Warning(model.nearbyWarning.orEmpty())
+                model.nearby.isNotEmpty() -> Muted("发现信息仅供参考。点选未配对设备可填入地址，仍需邀请码确认。")
+                !model.loading -> Muted("暂未发现电脑。请确认两端在同一局域网，也可直接粘贴邀请码配对。")
+            }
+        }
+        items(model.nearby, key = { "nearby:${it.id}" }) { device ->
+            val select = if (device.paired) Modifier else Modifier.clickable(onClickLabel = "填入地址") {
+                model.error = null
+                model.edit = Edit.Add(initialAddress = device.address)
+            }
+            Panel(modifier = select) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(device.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.titleMedium)
+                    if (device.paired) Muted("已配对")
+                    else Text("未配对 · 填入地址", color = MaterialTheme.colorScheme.primary)
+                }
+                Muted("${device.address} · 指纹 ${device.fingerprint.take(8)}")
+            }
+        }
     }
 }
 
@@ -406,29 +450,47 @@ private fun AddButton(model: HomeModel) {
 @Composable
 private fun EditDialog(model: HomeModel, edit: Edit, scan: () -> Unit) {
     // Never rememberSaveable. The one-time code must not enter a saved-state Bundle.
-    var address by remember(edit) { mutableStateOf((edit as? Edit.Address)?.peer?.address.orEmpty()) }
+    var manualAddress by remember(edit) {
+        mutableStateOf((edit as? Edit.Address)?.peer?.address ?: (edit as? Edit.Add)?.initialAddress?.ifEmpty { null })
+    }
     var code by remember(edit) { mutableStateOf("") }
+    var imported by remember(edit) { mutableStateOf<PairFields?>(null) }
+    var scanned by remember(edit) { mutableStateOf(false) }
     LaunchedEffect(edit) {
         if (edit is Edit.Add) edit.scan?.let {
-            address = it.address
+            imported = it
             code = it.invitation
+            scanned = true
             edit.scan = null
         }
     }
+    val address = manualAddress ?: imported?.address.orEmpty()
+    val fields = remember(address, code, imported) {
+        PairFields(address.trim(), code.trim(), imported?.addresses.orEmpty())
+    }
     val busy = model.saving
-    val validCode = remember(code) { validInvitation(code.trim()) }
-    val valid = edit is Edit.Revoke || (validAddress(address.trim()) && (edit !is Edit.Add || validCode))
+    val valid = when (edit) {
+        is Edit.Add -> fields.canPair
+        is Edit.Address -> validAddress(fields.address)
+        is Edit.Revoke -> true
+    }
     fun change(value: String, fromAddress: Boolean) {
         model.error = null
-        val fields = if (edit is Edit.Add) pastedFields(value) else null
-        if (fields != null) {
-            code = fields.invitation
-            if (fields.address.isNotEmpty()) address = fields.address
-        } else if (fromAddress) address = value.take(260) else code = value.take(32768)
+        val parsed = if (edit is Edit.Add) pastedFields(value) else null
+        if (fromAddress && parsed == null) {
+            manualAddress = value.take(260)
+        } else {
+            // Replacing an invitation must also discard the previous QR's candidate routes.
+            scanned = false
+            imported = parsed
+            code = parsed?.invitation ?: value.take(32768)
+            if (!parsed?.address.isNullOrEmpty()) manualAddress = null
+        }
     }
     fun dismiss() {
         if (!busy) {
             code = ""
+            imported = null
             model.edit = null
             model.error = null
         }
@@ -446,30 +508,35 @@ private fun EditDialog(model: HomeModel, edit: Edit, scan: () -> Unit) {
                     Text("将断开与「${edit.peer.name}」的连接。下次连接需要重新配对。")
                 } else {
                     if (edit is Edit.Add) {
-                        FilledTonalButton(scan, Modifier.fillMaxWidth(), enabled = !busy) { Text("扫码配对") }
-                    }
-                    OutlinedTextField(address, { change(it, true) }, enabled = !busy, singleLine = true,
-                        label = { Text("局域网地址") }, placeholder = { Text("192.168.1.20:42424") },
-                        isError = address.isNotBlank() && !validAddress(address.trim()),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii))
-                    if (edit is Edit.Add) {
-                        OutlinedTextField(code, { change(it, false) }, enabled = !busy, singleLine = true,
+                        if (scanned) Text("已扫描配对二维码", color = MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.titleMedium)
+                        FilledTonalButton(scan, Modifier.fillMaxWidth(), enabled = !busy) {
+                            Text(if (scanned) "重新扫码" else "扫码配对")
+                        }
+                        OutlinedTextField(code, { change(it, false) }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
                             label = { Text("一次性邀请码") }, visualTransformation = PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            isError = code.isNotBlank() && !validCode)
-                        if (address.isBlank() && validCode) {
-                            Text("已填入邀请码，请补填电脑的局域网地址。", color = MaterialTheme.colorScheme.primary)
+                            isError = code.isNotBlank() && !fields.validCode)
+                        if (fields.canPair) {
+                            val primary = if (fields.address.isEmpty()) "将自动查找对方设备。" else "优先尝试 ${fields.address}。"
+                            val extras = if (fields.addresses.isEmpty()) "" else "另有 ${fields.addresses.size} 个候选地址。"
+                            Muted(primary + extras)
                         } else {
-                            Muted("可粘贴包含地址和邀请码的整段文字。请核对地址后再配对。")
+                            Muted("请粘贴可信设备生成的一次性邀请码，也可扫码。邀请五分钟内有效。")
                         }
                     }
+                    OutlinedTextField(address, { change(it, true) }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
+                        label = { Text(if (edit is Edit.Add) "对方地址（可选，留空自动发现）" else "局域网地址") },
+                        placeholder = { Text("192.168.1.20:42424") },
+                        isError = address.isNotBlank() && !validAddress(fields.address),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii))
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 model.error?.let { Warning(it) }
             }
         },
         confirmButton = {
-            Button({ model.save(edit, address.trim(), code.trim()) }, enabled = valid && !busy) {
+            Button({ model.save(edit, fields) }, enabled = valid && !busy) {
                 Text(when (edit) { is Edit.Add -> "配对设备"; is Edit.Address -> "保存"; is Edit.Revoke -> "确认撤销" })
             }
         },
@@ -478,8 +545,8 @@ private fun EditDialog(model: HomeModel, edit: Edit, scan: () -> Unit) {
 }
 
 @Composable
-private fun Panel(highlight: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
-    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp),
+private fun Panel(modifier: Modifier = Modifier, highlight: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
+    Surface(modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp),
         color = with(MaterialTheme.colorScheme) { if (highlight) primaryContainer else surfaceContainer }) {
         Column(Modifier.padding(16.dp, 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp), content = content)
     }

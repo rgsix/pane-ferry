@@ -7,7 +7,7 @@ import java.util.Base64
 internal fun messageFor(code: String?): String = when (code) {
     "invalid_address" -> "请检查设备地址和端口"
     "invalid_invitation" -> "请粘贴完整的一次性邀请码"
-    "pair_failed" -> "配对失败，请检查地址并重新生成邀请"
+    "pair_failed" -> "配对未成功，请核对五分钟内生成的邀请，或填写对方局域网 IP:42424 后重试。"
     "unpaired_device", "invalid_peer" -> "设备未配对或已撤销"
     "app_not_approved", "existing_process_unavailable" -> "应用或窗口已不可用，请刷新列表"
     "window_unavailable", "desktop_monitor_unavailable" -> "窗口或显示器已不可用"
@@ -39,13 +39,13 @@ internal fun messageFor(code: String?): String = when (code) {
 private val hostLabel = Regex("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 private val portNumber = Regex("[0-9]{1,5}")
 
-internal fun validAddress(address: String): Boolean {
+internal fun validAddress(address: String, allowHostname: Boolean = true): Boolean {
     val host = address.substringBefore(':')
     val port = address.substringAfter(':', "42424")
     if (host.length !in 1..253 || !portNumber.matches(port) || port.toInt() !in 1..65535) return false
     val labels = host.split('.')
     if (!labels.all(hostLabel::matches)) return false
-    if (host.any { it.isLetter() || it == '-' }) return true
+    if (host.any { it.isLetter() || it == '-' }) return allowHostname
     if (labels.size != 4 || labels.any { it.length > 3 || it.toInt().toString() != it || it.toInt() > 255 }) return false
     return host != "0.0.0.0" && host != "255.255.255.255" && labels.first().toInt() !in 224..239
 }
@@ -62,16 +62,44 @@ internal fun validInvitation(code: String): Boolean {
     }
 }
 
-internal class PairFields(val address: String, val invitation: String)
+internal class PairFields(
+    val address: String,
+    val invitation: String,
+    val addresses: List<String> = emptyList(),
+) {
+    val validCode by lazy { validInvitation(invitation) }
+    val canPair get() = validCode && (address.isEmpty() || validAddress(address))
+}
+
+private const val MAX_EXTRA_ADDRESSES = 8
+
+private fun routeKey(address: String) =
+    address.substringBefore(':') to address.substringAfter(':', "42424").toInt()
+
+// Extra routes must be IP literals. Only the editable primary address can trigger DNS.
+internal fun pairingCandidates(primary: String, candidates: Sequence<String>): List<String>? {
+    val seen = mutableSetOf<Pair<String, Int>>()
+    if (primary.isNotEmpty()) {
+        if (!validAddress(primary)) return null
+        seen.add(routeKey(primary))
+    }
+    val routes = mutableListOf<String>()
+    for (route in candidates) {
+        if (!validAddress(route, allowHostname = false)) return null
+        if (routes.size < MAX_EXTRA_ADDRESSES && seen.add(routeKey(route))) routes.add(route)
+    }
+    return routes
+}
 
 private const val PAIR_PREFIX = "paneferry://pair?"
 
 // Parse only the exact local payload. Never open the URI or retry malformed links as prose.
 private fun uriFields(text: String): PairFields? {
     if (text.any { it !in '!'..'~' } || '#' in text) return null
-    val query = text.removePrefix(PAIR_PREFIX).split('&', limit = 3)
-    if (query.size > 2) return null
+    val query = text.removePrefix(PAIR_PREFIX).split('&', limit = 4)
+    if (query.size > 3) return null
     var address: String? = null
+    var extras: String? = null
     var invitation: String? = null
     for (entry in query) {
         val value = try {
@@ -80,12 +108,14 @@ private fun uriFields(text: String): PairFields? {
             return null
         }
         when (entry.substringBefore('=')) {
-            "addr" -> if (address == null && validAddress(value)) address = value else return null
+            "addr" -> if (address == null && value.isNotEmpty()) address = value else return null
+            "addrs" -> if (extras == null) extras = value else return null
             "invite" -> if (invitation == null && validInvitation(value)) invitation = value else return null
             else -> return null
         }
     }
-    return PairFields(address.orEmpty(), invitation ?: return null)
+    val routes = pairingCandidates(address.orEmpty(), extras?.splitToSequence(',') ?: emptySequence()) ?: return null
+    return PairFields(address.orEmpty(), invitation ?: return null, routes)
 }
 
 private val pairLabel = Regex(
@@ -117,6 +147,14 @@ internal fun JSONObject.text(key: String) = (opt(key) as? String)?.takeIf { it.i
 internal fun <T> JSONObject.objects(key: String, parse: (JSONObject) -> T): List<T> {
     val array = optJSONArray(key) ?: return emptyList()
     return List(array.length()) { parse(array.getJSONObject(it)) }
+}
+
+internal class DiscoveredDevice(data: JSONObject) {
+    val id = data.getString("device_id")
+    val name = data.getString("name")
+    val address = data.getString("address")
+    val fingerprint = data.getString("fingerprint")
+    val paired = data.getBoolean("paired")
 }
 
 internal class Peer(data: JSONObject) {
