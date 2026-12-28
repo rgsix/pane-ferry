@@ -2,7 +2,7 @@
 
 下文定义RWP/1 本机业务接口。原生 QUIC 通过 RWN/2 多可靠流承载相同业务语义、二进制视频及控制水位，见[统一传输指南](native-transport.md)。
 
-私有本机 Unix socket 与本机桥接的 stdin/stdout 承载 UTF-8 JSON Lines（Protobuf 留待兼容升级，当前不称 protobuf 实现）。客户端请求行最大 64 KiB，服务端事件行最大 16 MiB，H.264 base64 视频帧，宽高 1..4096，总像素 <= 8M；协议帧率上限 90 fps，旧控制端未指定时默认 60 fps，静止帧去重。所有请求与响应都必须包含 version:1，其他版本拒绝。每个消息 type 为以下字符串，version:1，服务端事件带 session_id、seq；窗口事件带 window_id（u32）与 geometry_revision（u64）。跨机传输只允许已配对的 QUIC 设备，不接受远端 shell 命令。
+私有本机 IPC 与本机桥接的 stdin/stdout 默认承载 UTF-8 JSON Lines（Protobuf 留待兼容升级，当前不称 protobuf 实现）。客户端请求行最大 64 KiB，服务端事件行最大 16 MiB，H.264 视频帧默认用 Base64，双方可协商[本机二进制帧](#本机二进制帧)。视频宽高 1..4096，总像素 <= 8M；协议帧率上限 90 fps，旧控制端未指定时默认 60 fps，静止帧去重。所有请求与响应都必须包含 version:1，其他版本拒绝。每个消息 type 为以下字符串，version:1，服务端事件带 session_id、seq；窗口事件带 window_id（u32）与 geometry_revision（u64）。跨机传输只允许已配对的 QUIC 设备，不接受远端 shell 命令。
 
 客户端第一条：{"type":"hello","version":1}；服务端 hello 包含 capabilities 字符串数组。
 支持 H.264 时 hello 声明 native.h264；客户端在 launch/resume 之前发送 video.enable {codec:"h264"}，服务端回 video.ready {codec:"h264"}。没有 H.264 能力时客户端拒绝附着；没有 PNG 窗口帧、静止 PNG 补帧或编码失败回退。支持自适应速率时还声明 video.qos，并可在 hello 中报告 video_max_fps:1..90。Mac 控制端按用户选择的 30 或 60 fps 上限（缺省 60）与发布端报告上限的较小值发送 video.enable {max_fps,feedback:true}；运行中从显示菜单选择后发送 video.configure {max_fps:1..90}，编码流随之重建。自动重连保留当前选择，显示器迁移不覆盖它；协议整体仍允许最高 90 fps，Ubuntu 接收端保留其原有显示器协商策略。远端未报告上限时按协议 90 fps 处理，显示器未报告刷新率时按 60 Hz 处理。控制端在 AppKit/GTK 绘制回调完成后确认带 frame_id 的帧，并发送 video.feedback {frame_id}；该终点不包含系统合成、屏幕扫描或光子延迟。发布端按反馈降低或恢复采集目标。静止画面不重复发送，实际帧率还受应用重绘、采集、编码、网络和解码限制；协商值只是上限。旧控制端不发送反馈时保持固定 60 fps 上限。Ubuntu 接收端用解码输出的时间戳匹配帧号，避免丢帧后误确认未显示的画面。这些设置仅影响该控制连接，不能指定客户端编码程序或采集进程。
@@ -31,7 +31,7 @@ display 为本地 X11 显示号，允许 0；原生 Wayland 使用 0 占位，�
 `parent_id` 表示发布端核验后接纳的会话内关联关系，可跨进程；不能由控制端提交任意 PID 或窗口扩大范围。快照包含该会话全部窗口。接收端按设备 UUID、会话与窗口分发画面和输入；Mac 本机窗口的红色关闭按钮执行 `session.detach` 并退出宿主，保留远端应用与会话。窗口级错误可附带 `window_id`，剪贴板失败只取消对应窗口的等待；旧端没有窗口编号时取消本连接尚未完成的复制，避免无限等待。
 
 窗口元数据另带 scale_factor:1|2，旧端缺失时按 1；所有 width/height 都是实际渲染像素，Mac 逻辑窗口点数与它们分开管理。
-视频帧使用 frame 类型，包含 codec:"h264",data:base64,stream_id:u64,key_frame:bool,encoded_width,encoded_height；启用反馈时还包含 frame_id:u64。data 是 Annex B 对齐的单个 access unit；包最多 12 MiB，seq 仍按实际发送递增。encoded_width/height 仅允许在原尺寸为奇数时各补 1，解码前检查 SPS 编码尺寸、crop 后尺寸、参考帧内存预算；流首包必须含 SPS/PPS/IDR，后续参数集也要校验，显示前裁掉补边。stream_id 在连接内标识每窗口的新编码流，流首包是含 SPS/PPS 的 IDR；重连、resize、切换帧率上限和隐藏恢复都重新发关键帧。P 帧必须按发送顺序解码；丢包后不能把后续依赖 P 帧当成可解码画面；可在编码前合并原始画面、解码后合并待显示图像。
+视频帧使用 frame 类型，包含 codec:"h264",stream_id:u64,key_frame:bool,encoded_width,encoded_height。JSON 行模式另含 data:base64。启用反馈时还包含 frame_id:u64。视频负载是 Annex B 对齐的单个 access unit，最多 12 MiB，seq 仍按实际发送递增。encoded_width/height 仅允许在原尺寸为奇数时各补 1，解码前检查 SPS 编码尺寸、crop 后尺寸、参考帧内存预算；流首包必须含 SPS/PPS/IDR，后续参数集也要校验，显示前裁掉补边。stream_id 在连接内标识每窗口的新编码流，流首包是含 SPS/PPS 的 IDR；重连、resize、切换帧率上限和隐藏恢复都重新发关键帧。P 帧必须按发送顺序解码；丢包后不能把后续依赖 P 帧当成可解码画面；可在编码前合并原始画面、解码后合并待显示图像。
 发布端声明 `video.keyframe` 时接受 `video.keyframe {window_id}`。网络桥接按窗口请求新的独立编码流，静止画面也必须重新采集或提交保留的原始图像。队列/发送流恢复前丢弃依赖 P 帧；只在新的 IDR 成功排入队列后恢复。旧发布端缺少该能力且遇到丢帧时明确结束连接，避免无期限保留无法恢复的画面。窗口销毁取消其发送任务并回收缓冲；显式 created/snapshot 与有序控制水位界定新窗口生命周期，迟到 metadata/frame 不能复活旧身份。
 
 window.configure {window_id,width,height}；window.focus {window_id}；window.close.request {window_id}。
@@ -77,6 +77,25 @@ Catalog 来自该 Linux 用户安装的桌面入口，以及可选的 ~/.config/
 GNOME 50 原生 Wayland 使用合成器窗口身份、同 UID/进程启动时间及独占租约；接入仍使用服务端生成的 app_id。只采集选定主窗口和明确 transient 关联窗口，PipeWire 原图按 crop 元数据去除 padding/阴影后进入同一 H.264 输出。输入仍经共享 RemoteDesktop Portal 授权。原生路径当前只支持主动文本复制/粘贴；二进制剪贴板和剪切分别返回 `wayland_binary_clipboard_unavailable`、`wayland_cut_unavailable`，拒绝发生在删除内容前。
 
 `resolution_limited` 带 window_id 时只拒绝该窗口的尺寸请求，连接和当前画面继续保留；未带窗口号时表示现有原窗口超出采集范围，需要先缩小。`wayland_bridge_unavailable` / `wayland_bridge_failed` / `wayland_capture_unavailable` / `desktop_locked` 中止本次控制连接并明确提示，保留原进程与会话，不自动创建替代浏览器配置。限制与实测记录见[像素、缩放与 Wayland](window-resolution.md)。
+
+## 本机二进制帧
+
+`local.binary_frame.v1` 只对当前本机连接有效。发布器与源端网络组件、接收端网络组件与接收器各自协商，重连后重新协商。源端网络组件从发布器的 `hello.capabilities` 中移除该能力，接收端网络组件在发给本机接收器的 `hello.capabilities` 中添加一次。能力和以下两条握手消息都不进入 QUIC，不占 RWN/2 控制水位或 RWP/1 的 `seq`。
+
+1. 收帧方收到声明该能力的 `hello` 后，可发送一行 `{"version":1,"type":"local.binary_frame.enable"}`。
+2. 发帧方写完当前消息后，在同一输出流写一行 `{"version":1,"type":"local.binary_frame.ready"}`。重复开启时接收端网络组件再次确认。
+3. 双方以 `ready` 行末的换行符作为切换边界。此前或未协商时沿用 JSON/Base64，此后仅 `frame` 改用下表的 12 字节固定帧头、元数据和负载。其他消息始终使用 UTF-8 JSON Lines，窗口代次、几何版本、关键帧和实际交付顺序规则不变。
+
+| 字节范围（右端不含） | 内容 |
+| --- | --- |
+| `0..4` | 固定魔数 `00 50 46 42`（`\0PFB`） |
+| `4..8` | 大端 `u32 meta_len`，1 至 65,536 字节 |
+| `8..12` | 大端 `u32 payload_len`，1 至 12,582,912 字节（12 MiB） |
+| `12..12+meta_len` | UTF-8 JSON 对象，保留 `version:1`、`type:"frame"`、`codec`、`window_id`、`geometry_revision`、`stream_id`、`key_frame`、`width`、`height`、`encoded_width`、`encoded_height` 和适用的 `color`、`frame_id`、`session_id`、`seq` 等字段，禁止 `data` 和 `png` |
+| 紧接元数据的 `payload_len` 字节 | 原始视频负载，末尾无换行符 |
+
+首字节为 `0x00` 时必须按二进制帧处理。未激活、魔数错误、长度越界、元数据非法或顶层字段重复均拒绝并结束该连接。先校验两个长度再分配缓冲区，先校验元数据再读负载。空闲连接无读超时，从收到首字节起须在 15 秒内读完整条消息。
+
 ## Windows 单窗口发布扩展（开发预览）
 
 Windows 发布器继续使用 RWP/1 与 RWN/2，hello 声明 `platform.windows`、`native.h264`、`input.key.logical`、`input.text.commit`、`clipboard.remote-only`、`window.list`、`session.list`、`session.resume`，报告 `video_max_fps:30`。首版不声明 `video.qos` 或跨设备剪贴板能力。

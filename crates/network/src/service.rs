@@ -1,12 +1,15 @@
 use crate::{
     diagnostics::Diagnostics,
-    framing::{self, Packet},
+    framing::{self, LocalMessage, Packet},
     identity::{self, Identity, Peer},
     media_queue::MediaQueue,
 };
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use paneferry_platform::ipc::{bind, same_user, LocalStream as UnixStream};
+use paneferry_protocol::{
+    LOCAL_BINARY_FRAME_CAPABILITY, LOCAL_BINARY_FRAME_ENABLE, LOCAL_BINARY_FRAME_READY,
+};
 use quinn::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,12 +18,15 @@ use std::{
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
-    sync::{mpsc, Notify, Semaphore},
+    sync::{mpsc, oneshot, Notify, Semaphore},
     task::JoinSet,
     time::Instant,
 };
@@ -854,6 +860,43 @@ impl Service {
         .await
     }
 }
+fn local_handshake(kind: &str) -> Value {
+    json!({"version":1,"type":kind})
+}
+
+fn strip_local_capability(value: &mut Value) -> bool {
+    let Some(caps) = value.get_mut("capabilities").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let before = caps.len();
+    caps.retain(|cap| cap != LOCAL_BINARY_FRAME_CAPABILITY);
+    caps.len() != before
+}
+
+fn advertise_local_frames(hello: &mut Value) -> Result<()> {
+    strip_local_capability(hello);
+    if hello.get("capabilities").is_none() {
+        hello["capabilities"] = json!([]);
+    }
+    hello["capabilities"]
+        .as_array_mut()
+        .context("invalid hello capabilities")?
+        .push(json!(LOCAL_BINARY_FRAME_CAPABILITY));
+    Ok(())
+}
+
+#[derive(PartialEq)]
+enum PublisherFraming {
+    Json,
+    AwaitingReady,
+    Binary,
+}
+
+enum PublisherRequest {
+    Keyframe(u64),
+    EnableBinary(oneshot::Sender<()>),
+}
+
 struct PublishChannel<'a> {
     connection: Connection,
     channel: String,
@@ -880,7 +923,7 @@ impl PublishChannel<'_> {
         let mut serial = 0u64;
         let mut workers = JoinSet::new();
         let mut barrier = 0u64;
-        let (key_tx, mut key_rx) = mpsc::channel::<u64>(64);
+        let (local_tx, mut local_rx) = mpsc::channel(64);
         let input = async {
             loop {
                 // Keep the partially read packet alive while servicing refreshes.
@@ -895,8 +938,15 @@ impl PublishChannel<'_> {
                             tokio::time::timeout(TIMEOUT, framing::json(&mut write, packet.value())).await??;
                             break;
                         }
-                        Some(id) = key_rx.recv() => {
-                            tokio::time::timeout(TIMEOUT, framing::json(&mut write, &json!({"version":1,"type":"video.keyframe","window_id":id}))).await??;
+                        Some(request) = local_rx.recv() => {
+                            let (value, sent) = match request {
+                                PublisherRequest::Keyframe(id) => (json!({"version":1,"type":"video.keyframe","window_id":id}), None),
+                                PublisherRequest::EnableBinary(sent) => (local_handshake(LOCAL_BINARY_FRAME_ENABLE), Some(sent)),
+                            };
+                            tokio::time::timeout(TIMEOUT, framing::json(&mut write, &value)).await??;
+                            if let Some(sent) = sent {
+                                let _ = sent.send(());
+                            }
                         }
                     }
                 }
@@ -907,59 +957,18 @@ impl PublishChannel<'_> {
         let mut refresh = tokio::time::interval(Duration::from_millis(500));
         let mut supports_refresh = false;
         let output = async {
+            let mut mode = PublisherFraming::Json;
             loop {
-                // Timer/worker completion must not cancel a partial JSON line.
-                let next = framing::line(&mut read);
+                // Keep the same partial message and its deadline across ticks.
+                let next = framing::read_local(&mut read, mode == PublisherFraming::Binary);
                 tokio::pin!(next);
-                loop {
+                let message = loop {
                     tokio::select! {
-                        value = &mut next => {
-                            let value = value?;
-                            if value["type"] == "hello" {
-                                supports_refresh = value["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|c| c == "video.keyframe"));
-                            }
-                            if value["type"] == "frame" {
-                                let window = value["window_id"].as_u64().context("missing window")?;
-                                ensure!(media.contains_key(&window) || media.len() < 64, "too many active windows");
-                                let slot = media.entry(window).or_default();
-                                let Some(packet) = slot.prepare(value, barrier)? else { break; };
-                                if slot.sender.is_none() {
-                                    serial = serial.checked_add(1).context("media generation overflow")?;
-                                    slot.serial = serial;
-                                    let generation = serial;
-                                    let (tx,mut rx) = mpsc::channel::<Packet>(2); slot.sender = Some(tx);
-                                    let connection = connection.clone(); let channel = channel.clone();
-                                    slot.worker = Some(workers.spawn(async move {
-                                        let result = async {
-                                            let (mut send,_recv) = within(Instant::now()+TIMEOUT, "open media", connection.open_bi()).await?;
-                                            send.set_priority(MEDIA_PRIORITY)?;
-                                            within(Instant::now()+TIMEOUT, "media header", Packet::new(json!({"op":"media","channel":channel,"window_id":window}),0)?.write(&mut send)).await?;
-                                            while let Some(packet) = rx.recv().await { tokio::time::timeout(TIMEOUT,packet.write(&mut send)).await??; }
-                                            send.finish()?; Ok::<_,anyhow::Error>(())
-                                        }.await;
-                                        (window, generation, result)
-                                    }));
-                                }
-                                // Never wait on an individual window here. Lost P
-                                // frames trigger keyframe gating, not broken GOPs.
-                                slot.enqueue(packet, &quota.media);
-                                ensure!(supports_refresh || !slot.needs_keyframe(), "publisher upgrade required for media recovery");
-                            } else {
-                                match value["type"].as_str() {
-                                    Some("window.destroyed") => { if let Some(id) = value["window_id"].as_u64() { media.remove(&id); } },
-                                    Some("session.exited") => media.clear(),
-                                    Some("session.snapshot") => media.clear(),
-                                    _ => {}
-                                }
-                                barrier = barrier.checked_add(1).context("sequence overflow")?;
-                                tokio::time::timeout(TIMEOUT,Packet::new(value,barrier)?.write(&mut send)).await??;
-                            }
-                            break;
-                        }
+                        message = &mut next => break message?,
                         _ = refresh.tick() => {
                             if supports_refresh {
                                 for (&id, slot) in &media {
-                                    if slot.needs_keyframe() { let _ = key_tx.try_send(id); }
+                                    if slot.needs_keyframe() { let _ = local_tx.try_send(PublisherRequest::Keyframe(id)); }
                                 }
                             }
                         }
@@ -973,7 +982,106 @@ impl PublishChannel<'_> {
                             }
                         }
                     }
+                };
+                let (mut value, payload) = match message {
+                    LocalMessage::Json(value) => (value, None),
+                    LocalMessage::BinaryFrame { meta, payload } => (meta, Some(payload)),
+                };
+                if value["type"] == "frame" {
+                    let window = value["window_id"].as_u64().context("missing window")?;
+                    ensure!(
+                        media.contains_key(&window) || media.len() < 64,
+                        "too many active windows"
+                    );
+                    let slot = media.entry(window).or_default();
+                    let packet = match payload {
+                        Some(bytes) => slot.prepare_binary(value, bytes, barrier)?,
+                        None => slot.prepare(value, barrier)?,
+                    };
+                    let Some(packet) = packet else { continue };
+                    if slot.sender.is_none() {
+                        serial = serial.checked_add(1).context("media generation overflow")?;
+                        slot.serial = serial;
+                        let generation = serial;
+                        let (tx, mut rx) = mpsc::channel::<Packet>(2);
+                        slot.sender = Some(tx);
+                        let connection = connection.clone();
+                        let channel = channel.clone();
+                        slot.worker = Some(workers.spawn(async move {
+                            let result = async {
+                                let (mut send, _recv) = within(
+                                    Instant::now() + TIMEOUT,
+                                    "open media",
+                                    connection.open_bi(),
+                                )
+                                .await?;
+                                send.set_priority(MEDIA_PRIORITY)?;
+                                let header = Packet::new(
+                                    json!({"op":"media","channel":channel,"window_id":window}),
+                                    0,
+                                )?;
+                                within(
+                                    Instant::now() + TIMEOUT,
+                                    "media header",
+                                    header.write(&mut send),
+                                )
+                                .await?;
+                                while let Some(packet) = rx.recv().await {
+                                    tokio::time::timeout(TIMEOUT, packet.write(&mut send))
+                                        .await??;
+                                }
+                                send.finish()?;
+                                Ok::<_, anyhow::Error>(())
+                            }
+                            .await;
+                            (window, generation, result)
+                        }));
+                    }
+                    // Never wait on an individual window here. Lost P frames
+                    // trigger keyframe gating, not broken GOPs.
+                    slot.enqueue(packet, &quota.media);
+                    ensure!(
+                        supports_refresh || !slot.needs_keyframe(),
+                        "publisher upgrade required for media recovery"
+                    );
+                    continue;
                 }
+                let supports_binary = strip_local_capability(&mut value);
+                match value["type"].as_str() {
+                    Some("hello") => {
+                        supports_refresh = value["capabilities"]
+                            .as_array()
+                            .is_some_and(|caps| caps.iter().any(|c| c == "video.keyframe"));
+                        if supports_binary && mode == PublisherFraming::Json {
+                            // The input loop owns the only writer. Wait for its
+                            // flush before accepting a ready or forwarding hello.
+                            let (sent, flushed) = oneshot::channel();
+                            local_tx.send(PublisherRequest::EnableBinary(sent)).await?;
+                            flushed.await?;
+                            mode = PublisherFraming::AwaitingReady;
+                        }
+                    }
+                    Some(LOCAL_BINARY_FRAME_READY) => {
+                        ensure!(
+                            mode == PublisherFraming::AwaitingReady
+                                && value == local_handshake(LOCAL_BINARY_FRAME_READY),
+                            "unexpected local binary ready"
+                        );
+                        mode = PublisherFraming::Binary;
+                        continue;
+                    }
+                    Some(LOCAL_BINARY_FRAME_ENABLE) => bail!("unexpected local binary enable"),
+                    Some("window.destroyed") => {
+                        if let Some(id) = value["window_id"].as_u64() {
+                            media.remove(&id);
+                        }
+                    }
+                    Some("session.exited" | "session.snapshot") => media.clear(),
+                    _ => {}
+                }
+                barrier = barrier.checked_add(1).context("sequence overflow")?;
+                tokio::time::timeout(TIMEOUT, Packet::new(value, barrier)?.write(&mut send))
+                    .await??;
             }
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())
@@ -983,6 +1091,12 @@ impl PublishChannel<'_> {
         result
     }
 }
+
+enum RouteOutput {
+    Control(Result<Packet>),
+    EnableBinary,
+}
+
 impl Service {
     pub async fn receive(self: &Arc<Self>, peer: &str, socket: UnixStream) -> Result<()> {
         let result = self.receive_route(peer, socket).await;
@@ -996,12 +1110,33 @@ impl Service {
         let (read, mut write) = socket.into_split();
         let mut read = BufReader::new(read);
         let (requests_tx, mut requests) = mpsc::channel(1);
+        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let advertised = AtomicBool::new(false);
         // Watch the local caller while dialing as well as while streaming.
         // A closed window/expired RPC cancels its queued attempt immediately.
         // Buffer a bounded number of requests without replaying any of them.
         let local_input = async {
             loop {
-                let value = framing::line(&mut read).await?;
+                let LocalMessage::Json(mut value) = framing::read_local(&mut read, false).await?
+                else {
+                    bail!("unexpected local frame request");
+                };
+                match value["type"].as_str() {
+                    Some(LOCAL_BINARY_FRAME_ENABLE) => {
+                        ensure!(
+                            advertised.load(Ordering::Acquire)
+                                && value == local_handshake(LOCAL_BINARY_FRAME_ENABLE),
+                            "unexpected local binary enable"
+                        );
+                        // Queue the switch at the same ordered output point as
+                        // controls. Only that task can write to this socket.
+                        control_tx.send(RouteOutput::EnableBinary).await?;
+                        continue;
+                    }
+                    Some(LOCAL_BINARY_FRAME_READY) => bail!("unexpected local binary ready"),
+                    _ => {}
+                }
+                strip_local_capability(&mut value);
                 requests_tx.send(value).await?;
             }
             #[allow(unreachable_code)]
@@ -1036,7 +1171,6 @@ impl Service {
             .or_default()
             .clone();
         let (tx, mut rx) = mpsc::channel::<Packet>(8);
-        let (control_tx, mut control_rx) = mpsc::channel::<Result<Packet>>(8);
         let key = (connection.stable_id(), channel.clone());
         self.state.lock().unwrap().media.insert(key.clone(), tx);
         let result = async {
@@ -1051,7 +1185,7 @@ impl Service {
                 loop {
                     let packet = Packet::read_control(&mut recv, &quota.control).await;
                     let ended = packet.is_err();
-                    control_tx.send(packet).await?;
+                    control_tx.send(RouteOutput::Control(packet)).await?;
                     // Deliver EOF after the final control event. Returning here
                     // races the output branch and can discard session.exited.
                     if ended { std::future::pending::<()>().await; }
@@ -1059,15 +1193,31 @@ impl Service {
                 #[allow(unreachable_code)] Ok::<(),anyhow::Error>(())
             };
             let output = async {
-                let mut merge = Merge::default(); let mut pending: Vec<Packet> = Vec::new();
+                let mut merge = Merge::default();
+                let mut pending: Vec<Packet> = Vec::new();
+                let mut local_binary = false;
                 loop {
                     tokio::select! {
                         biased;
-                        packet = control_rx.recv() => {
-                            let packet = packet.context("control ended")??; ensure!(packet.value()["type"] != "frame" && packet.barrier() == merge.barrier+1, "control ordering");
-                            merge.barrier = packet.barrier(); merge.observe(packet.value())?;
-                            merge.deliver(&mut write, packet).await?;
-                        }
+                        event = control_rx.recv() => match event.context("control ended")? {
+                            RouteOutput::EnableBinary => {
+                                let ready = local_handshake(LOCAL_BINARY_FRAME_READY);
+                                tokio::time::timeout(TIMEOUT, framing::json(&mut write, &ready)).await??;
+                                local_binary = true;
+                            }
+                            RouteOutput::Control(packet) => {
+                                let mut packet = packet?;
+                                merge.accept_control(&packet)?;
+                                let hello = packet.value()["type"] == "hello";
+                                if hello {
+                                    advertise_local_frames(packet.value_mut())?;
+                                }
+                                merge.deliver(&mut write, packet, local_binary).await?;
+                                if hello {
+                                    advertised.store(true, Ordering::Release);
+                                }
+                            }
+                        },
                         packet = rx.recv(), if pending.len() < 8 => {
                             let packet = packet.context("media ended")?;
                             if packet.value()["type"] == "media.failed" {
@@ -1075,7 +1225,8 @@ impl Service {
                                 // Its publisher restarts at an IDR; control and
                                 // other windows must remain usable meanwhile.
                             } else {
-                                ensure!(packet.value()["type"] == "frame", "invalid media"); pending.push(packet);
+                                ensure!(packet.value()["type"] == "frame", "invalid media");
+                                pending.push(packet);
                             }
                         }
                     }
@@ -1083,8 +1234,12 @@ impl Service {
                     while i < pending.len() {
                         if pending[i].barrier() <= merge.barrier {
                             let packet = pending.remove(i);
-                            if merge.current(&packet) { merge.deliver(&mut write, packet).await?; }
-                        } else { i += 1; }
+                            if merge.current(&packet) {
+                                merge.deliver(&mut write, packet, local_binary).await?;
+                            }
+                        } else {
+                            i += 1;
+                        }
                     }
                 }
                 #[allow(unreachable_code)] Ok::<(),anyhow::Error>(())
@@ -1235,6 +1390,23 @@ struct Merge {
     media_streams: HashMap<u64, u64>,
 }
 impl Merge {
+    fn accept_control(&mut self, packet: &Packet) -> Result<()> {
+        ensure!(
+            !matches!(
+                packet.value()["type"].as_str(),
+                Some(LOCAL_BINARY_FRAME_ENABLE | LOCAL_BINARY_FRAME_READY)
+            ),
+            "local handshake on QUIC"
+        );
+        ensure!(
+            packet.value()["type"] != "frame"
+                && self.barrier.checked_add(1) == Some(packet.barrier()),
+            "control ordering"
+        );
+        self.barrier = packet.barrier();
+        self.observe(packet.value())
+    }
+
     fn observe(&mut self, value: &Value) -> Result<()> {
         match value["type"].as_str() {
             Some("session.snapshot" | "session.exited") => {
@@ -1315,14 +1487,22 @@ impl Merge {
     async fn deliver<W: tokio::io::AsyncWrite + Unpin>(
         &mut self,
         write: &mut W,
-        packet: Packet,
+        mut packet: Packet,
+        local_binary: bool,
     ) -> Result<()> {
-        let mut value = packet.restore();
-        if value.get("seq").is_some() {
+        if packet.value().get("seq").is_some() {
             self.sequence += 1;
-            value["seq"] = json!(self.sequence);
+            packet.value_mut()["seq"] = json!(self.sequence);
         }
-        tokio::time::timeout(TIMEOUT, framing::json(write, &value)).await?
+        if local_binary && packet.value()["type"] == "frame" {
+            tokio::time::timeout(
+                TIMEOUT,
+                framing::write_local_binary_frame(write, packet.value(), packet.payload()),
+            )
+            .await?
+        } else {
+            tokio::time::timeout(TIMEOUT, framing::json(write, &packet.restore())).await?
+        }
     }
 }
 // The publisher socket is shared by paired devices. Only the network service
@@ -1340,6 +1520,9 @@ fn bind_display_peer(request: &mut Value, peer: &str) -> Result<()> {
 
 fn allowed_request(value: &Value) -> bool {
     value["version"] == 1
+        && !value["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|cap| cap == LOCAL_BINARY_FRAME_CAPABILITY))
         && matches!(
             value["type"].as_str(),
             Some(
@@ -1454,6 +1637,34 @@ mod tests {
     }
 
     #[test]
+    fn binary_negotiation_is_local_and_hello_advertises_it_once() {
+        let mut merge = Merge::default();
+        for kind in [LOCAL_BINARY_FRAME_ENABLE, LOCAL_BINARY_FRAME_READY] {
+            assert!(!allowed_request(&local_handshake(kind)));
+            let forged = Packet::new(local_handshake(kind), 1).unwrap();
+            assert!(merge.accept_control(&forged).is_err());
+            assert_eq!(merge.barrier, 0);
+        }
+        let mut hello = json!({"type":"hello","version":1,
+            "capabilities":[LOCAL_BINARY_FRAME_CAPABILITY, "native.h264", LOCAL_BINARY_FRAME_CAPABILITY]});
+        assert!(!allowed_request(&hello));
+        advertise_local_frames(&mut hello).unwrap();
+        assert_eq!(
+            hello["capabilities"],
+            json!(["native.h264", LOCAL_BINARY_FRAME_CAPABILITY])
+        );
+        assert!(strip_local_capability(&mut hello));
+        assert_eq!(hello["capabilities"], json!(["native.h264"]));
+        assert!(allowed_request(&hello));
+        let mut legacy = json!({"type":"hello","version":1});
+        advertise_local_frames(&mut legacy).unwrap();
+        assert_eq!(
+            legacy["capabilities"],
+            json!([LOCAL_BINARY_FRAME_CAPABILITY])
+        );
+    }
+
+    #[test]
     fn retired_page_scale_is_not_forwarded() {
         assert!(!allowed_request(&json!({
             "version": 1, "type": "window.page-scale", "window_id": 7, "scale": 2
@@ -1480,14 +1691,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stalled_local_output_times_out_for_control_and_media() {
-        for value in [
-            json!({"type":"hello"}),
-            json!({"type":"frame","codec":"h264","data":"YQ=="}),
+        for (value, binary) in [
+            (json!({"type":"hello"}), false),
+            (json!({"type":"frame","codec":"h264","data":"YQ=="}), false),
+            (
+                json!({"version":1,"type":"frame","codec":"h264","data":"YQ=="}),
+                true,
+            ),
         ] {
             let (mut write, _reader) = tokio::io::duplex(1);
             let packet = Packet::new(value, 1).unwrap();
             let error = Merge::default()
-                .deliver(&mut write, packet)
+                .deliver(&mut write, packet, binary)
                 .await
                 .unwrap_err();
             assert!(error.is::<tokio::time::error::Elapsed>());
@@ -1628,10 +1843,16 @@ mod tests {
             .contains_key(remote.id()));
     }
 
-    #[tokio::test]
-    async fn audio_subscription_uses_an_independent_ordered_quic_stream() {
-        let (root, source) = test_service();
-        let (_remote_root, remote) = test_service();
+    // Keep the receiving end of QUIC raw so tests can inspect RWN/2 without
+    // the route injecting its own local capabilities or rewriting sequences.
+    struct PublisherFixture {
+        client: Connection,
+        requests: SendStream,
+        responses: RecvStream,
+        fixture: UnixStream,
+        publishing: tokio::task::JoinHandle<Result<()>>,
+    }
+    async fn publisher_fixture(source: &Service, remote: &Service) -> PublisherFixture {
         let dialing = remote
             .endpoint
             .connect_with(
@@ -1647,25 +1868,90 @@ mod tests {
             source.endpoint.accept().await.unwrap().await.unwrap()
         });
         let client = client.unwrap();
-        let (mut requests, mut responses) = client.open_bi().await.unwrap();
+        let (mut requests, responses) = client.open_bi().await.unwrap();
         Packet::new(json!({"version":1,"type":"hello"}), 0)
             .unwrap()
             .write(&mut requests)
             .await
             .unwrap();
         let (send, recv) = server.accept_bi().await.unwrap();
-        let path = root.path().join("a.sock");
-        let listener = bind(&path).unwrap();
-        let (fixture, publisher) = tokio::join!(UnixStream::connect(&path), listener.accept());
+        let path = &source.config.publisher;
+        let listener = bind(path).unwrap();
+        let (fixture, publisher) = tokio::join!(UnixStream::connect(path), listener.accept());
         let fixture = fixture.unwrap();
         let (publisher, _) = publisher.unwrap();
         let channel = PublishChannel {
             connection: server,
-            channel: "audio-test".into(),
+            channel: "test".into(),
             quota: Arc::new(DeviceQuota::default()),
             peer: "test-peer",
         };
         let publishing = tokio::spawn(channel.publish(send, recv, publisher));
+        PublisherFixture {
+            client,
+            requests,
+            responses,
+            fixture,
+            publishing,
+        }
+    }
+
+    #[tokio::test]
+    async fn local_handshake_stays_off_quic_and_keeps_exact_control_watermarks() -> Result<()> {
+        let (_root, source) = test_service();
+        let (_remote_root, remote) = test_service();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let PublisherFixture { client, mut requests, mut responses, fixture, publishing } =
+                publisher_fixture(&source, &remote).await;
+            let mut local = BufReader::new(fixture);
+            assert_eq!(framing::line(&mut local).await?["type"], "hello");
+            let hello = json!({"type":"hello","version":1,"capabilities":[
+                "native.h264",LOCAL_BINARY_FRAME_CAPABILITY,"video.keyframe",LOCAL_BINARY_FRAME_CAPABILITY]});
+            framing::json(local.get_mut(), &hello).await?;
+            assert_eq!(framing::line(&mut local).await?, local_handshake(LOCAL_BINARY_FRAME_ENABLE));
+            let hello = Packet::read(&mut responses).await?;
+            assert_eq!(hello.barrier(), 1);
+            assert_eq!(hello.value(), &json!({"type":"hello","version":1,
+                "capabilities":["native.h264","video.keyframe"]}));
+            framing::json(local.get_mut(), &local_handshake(LOCAL_BINARY_FRAME_READY)).await?;
+            let created = json!({"version":1,"type":"window.created","window_id":4,"geometry_revision":1});
+            framing::json(local.get_mut(), &created).await?;
+            let meta = json!({"version":1,"type":"frame","window_id":4,"geometry_revision":1,
+                "key_frame":true,"codec":"h264","stream_id":7,"seq":42,"width":32,"height":24,
+                "encoded_width":32,"encoded_height":24});
+            let bytes = b"\0\xff\n\0PFB";
+            framing::write_local_binary_frame(local.get_mut(), &meta, bytes).await?;
+            let control = Packet::read(&mut responses).await?;
+            assert_eq!(control.value(), &created);
+            assert_eq!(control.barrier(), 2);
+            let (_send, mut media) = client.accept_bi().await?;
+            let header = Packet::read_header(&mut media).await?;
+            assert_eq!(header.value()["op"], "media");
+            assert_eq!(header.value()["window_id"], 4);
+            let frame = Packet::read(&mut media).await?;
+            assert_eq!(frame.value(), &meta);
+            assert_eq!(frame.payload(), bytes);
+            assert_eq!(frame.barrier(), 2);
+
+            // A peer bypassing receive_route still cannot negotiate with the publisher.
+            Packet::new(local_handshake(LOCAL_BINARY_FRAME_ENABLE), 0)?.write(&mut requests).await?;
+            assert_eq!(publishing.await?.unwrap_err().to_string(), "request not allowed");
+            assert!(framing::line(&mut local).await.is_err());
+            Ok(())
+        }).await?
+    }
+
+    #[tokio::test]
+    async fn audio_subscription_uses_an_independent_ordered_quic_stream() {
+        let (_root, source) = test_service();
+        let (_remote_root, remote) = test_service();
+        let PublisherFixture {
+            client: _client,
+            mut requests,
+            mut responses,
+            fixture,
+            publishing,
+        } = publisher_fixture(&source, &remote).await;
         let fixture = tokio::spawn(async move {
             let (read, mut write) = fixture.into_split();
             let mut read = BufReader::new(read);

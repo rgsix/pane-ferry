@@ -1,11 +1,64 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use paneferry_protocol::{
+    local_frame, LOCAL_BINARY_FRAME_HEADER_LEN, LOCAL_BINARY_FRAME_MAGIC,
+    LOCAL_BINARY_FRAME_MAX_META, LOCAL_BINARY_FRAME_MAX_PAYLOAD,
+};
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::{sync::OnceLock, time::Duration};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
 pub const MAX: usize = 16 * 1024 * 1024;
+const MESSAGE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug)]
+pub enum LocalMessage {
+    Json(Value),
+    BinaryFrame { meta: Value, payload: Vec<u8> },
+}
+
+/// The first byte may arrive after an arbitrary idle period. Keep one deadline
+/// across the entire line or header, metadata and payload, including slow reads.
+pub async fn read_local<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    binary_active: bool,
+) -> Result<LocalMessage> {
+    let first = *reader
+        .fill_buf()
+        .await?
+        .first()
+        .context("connection closed")?;
+    tokio::time::timeout(MESSAGE_TIMEOUT, async {
+        if first != LOCAL_BINARY_FRAME_MAGIC[0] {
+            return Ok(LocalMessage::Json(line_limit(reader, MAX).await?));
+        }
+        ensure!(binary_active, "local binary frame not negotiated");
+        let mut header = [0; LOCAL_BINARY_FRAME_HEADER_LEN];
+        reader.read_exact(&mut header).await?;
+        let (meta_len, payload_len) = local_frame::decode_header(&header)?;
+        let mut bytes = vec![0; meta_len];
+        reader.read_exact(&mut bytes).await?;
+        let meta = local_frame::parse_metadata(&bytes)?;
+        let mut payload = vec![0; payload_len];
+        reader.read_exact(&mut payload).await?;
+        Ok(LocalMessage::BinaryFrame { meta, payload })
+    })
+    .await?
+}
+
+pub async fn write_local_binary_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    meta: &Value,
+    payload: &[u8],
+) -> Result<()> {
+    let prefix = local_frame::encode_prefix(meta, payload.len())?;
+    writer.write_all(&prefix).await?;
+    writer.write_all(payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
 pub async fn line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Value> {
     line_limit(reader, MAX).await
 }
@@ -101,7 +154,25 @@ impl Packet {
             )?;
             ensure!(payload.len() <= MAX_FRAME, "frame too large");
         }
-        Ok(Self {
+        Ok(Self::from_parts(value, payload, barrier))
+    }
+
+    pub fn from_binary(meta: Value, payload: Vec<u8>, barrier: u64) -> Result<Self> {
+        local_frame::validate_metadata(&meta)?;
+        ensure!(
+            (1..=LOCAL_BINARY_FRAME_MAX_PAYLOAD).contains(&payload.len()),
+            "invalid local frame payload length"
+        );
+        let packet = Self::from_parts(meta, payload, barrier);
+        ensure!(
+            packet.prefix().len() - HEADER <= LOCAL_BINARY_FRAME_MAX_META,
+            "local frame metadata too large"
+        );
+        Ok(packet)
+    }
+
+    fn from_parts(value: Value, payload: Vec<u8>, barrier: u64) -> Self {
+        Self {
             value,
             payload,
             barrier,
@@ -109,7 +180,7 @@ impl Packet {
             media_stream: None,
             reservation: None,
             peer_reservation: None,
-        })
+        }
     }
     pub async fn reserve(&mut self) -> Result<()> {
         if self.reservation.is_none() {
@@ -215,7 +286,7 @@ impl Packet {
         }
         // Idle streams are valid. Once a packet begins, partial progress cannot
         // extend its absolute completion deadline indefinitely.
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::time::timeout(MESSAGE_TIMEOUT, async {
             reader.read_exact(&mut header[1..]).await?;
             let meta = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
             let binary = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
@@ -297,6 +368,123 @@ async fn budget(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn fragmented_local_stream_keeps_json_boundaries_and_moves_payload_into_rwn2() {
+        let meta = json!({"version":1,"type":"frame","codec":"h264","seq":17,"key_frame":true});
+        let data = b"\0PFB\n\xff{}\n";
+        let control = json!({"version":1,"type":"video.ready"});
+        let mut wire = Vec::new();
+        json(&mut wire, &control).await.unwrap();
+        local_frame::write_local_binary_frame(&mut wire, &meta, data).unwrap();
+        write_local_binary_frame(&mut wire, &meta, data)
+            .await
+            .unwrap();
+        json(&mut wire, &control).await.unwrap();
+
+        let mut reader = BufReader::with_capacity(1, wire.as_slice());
+        assert!(matches!(read_local(&mut reader, false).await.unwrap(),
+            LocalMessage::Json(v) if v == control));
+        for _ in 0..2 {
+            let LocalMessage::BinaryFrame {
+                meta: received,
+                payload,
+            } = read_local(&mut reader, true).await.unwrap()
+            else {
+                panic!("expected binary frame")
+            };
+            assert_eq!(received, meta);
+            assert_eq!(payload, data);
+            let original = payload.as_ptr();
+            let packet = Packet::from_binary(received, payload, 9).unwrap();
+            assert_eq!(packet.payload().as_ptr(), original);
+            let mut rwn = Vec::new();
+            packet.write(&mut rwn).await.unwrap();
+            let packet = Packet::read(&mut rwn.as_slice()).await.unwrap();
+            assert_eq!(packet.value(), &meta);
+            assert_eq!(packet.payload(), data);
+            assert_eq!(packet.barrier(), 9);
+        }
+        assert!(matches!(read_local(&mut reader, true).await.unwrap(),
+            LocalMessage::Json(v) if v == control));
+    }
+
+    #[tokio::test]
+    async fn local_reader_rejects_unnegotiated_or_invalid_frames_before_reading_body() {
+        assert!(read_local(&mut &b"\0"[..], false)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not negotiated"));
+        for (magic, m, p) in [
+            (b"\0BAD", 1u32, 1u32),
+            (b"\0PFB", 0, 1),
+            (b"\0PFB", 1, 0),
+            (b"\0PFB", 65_537, 1),
+            (b"\0PFB", 1, 12 * 1024 * 1024 + 1),
+            (b"\0PFB", u32::MAX, u32::MAX),
+        ] {
+            let mut header = magic.to_vec();
+            header.extend(m.to_be_bytes());
+            header.extend(p.to_be_bytes());
+            let err = read_local(&mut header.as_slice(), true).await.unwrap_err();
+            assert!(err.to_string().contains("invalid local frame"), "{err}");
+        }
+        for meta in [
+            b"{".as_slice(),
+            b"[]",
+            b"\xff",
+            br#"{"version":1,"type":"hello"}"#,
+            br#"{"version":1,"type":"frame","png":null}"#,
+            br#"{"version":1,"type":"frame","data":"AA=="}"#,
+        ] {
+            let mut wire = local_frame::encode_header(meta.len(), LOCAL_BINARY_FRAME_MAX_PAYLOAD)
+                .unwrap()
+                .to_vec();
+            wire.extend(meta);
+            let err = read_local(&mut wire.as_slice(), true).await.unwrap_err();
+            assert!(
+                !err.is::<std::io::Error>(),
+                "reader waited for a payload: {err}"
+            );
+        }
+        let meta = json!({"version":1,"type":"frame","codec":"h264"});
+        assert!(Packet::from_binary(meta.clone(), Vec::new(), 0).is_err());
+        let mut wire = Vec::new();
+        write_local_binary_frame(&mut wire, &meta, b"\x01")
+            .await
+            .unwrap();
+        wire.pop();
+        assert!(read_local(&mut wire.as_slice(), true).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_deadline_spans_header_metadata_and_payload_but_excludes_idle_time() {
+        let meta = json!({"version":1,"type":"frame","codec":"h264"});
+        let prefix = local_frame::encode_prefix(&meta, 10).unwrap();
+        for partial in [b"{\"version\":1".as_slice(), &prefix[..12], &prefix[..]] {
+            let (mut write, read) = tokio::io::duplex(256);
+            let task =
+                tokio::spawn(async move { read_local(&mut BufReader::new(read), true).await });
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(60)).await;
+            assert!(!task.is_finished());
+            write.write_all(&partial[..1]).await.unwrap();
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(10)).await;
+            assert!(!task.is_finished());
+            write.write_all(&partial[1..]).await.unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(6), task)
+                .await
+                .expect("progress must not extend the deadline")
+                .unwrap()
+                .unwrap_err();
+            assert!(error.is::<tokio::time::error::Elapsed>());
+        }
+    }
+
     #[tokio::test]
     async fn control_and_media_have_independent_budgets() {
         assert!(!std::sync::Arc::ptr_eq(

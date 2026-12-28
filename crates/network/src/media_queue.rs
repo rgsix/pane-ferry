@@ -35,6 +35,18 @@ impl MediaQueue {
         }
         Ok(Some(Packet::new(value, barrier)?))
     }
+    pub fn prepare_binary(
+        &self,
+        meta: Value,
+        payload: Vec<u8>,
+        barrier: u64,
+    ) -> anyhow::Result<Option<Packet>> {
+        // read_local has already checked the header, metadata and payload length.
+        if self.waiting_keyframe && meta["key_frame"] != true {
+            return Ok(None);
+        }
+        Ok(Some(Packet::from_binary(meta, payload, barrier)?))
+    }
     pub fn failed(&mut self) {
         self.sender = None;
         if let Some(worker) = self.worker.take() {
@@ -113,6 +125,41 @@ mod tests {
         assert_eq!(key.barrier(), 10);
         assert_eq!(key.payload(), b"a");
         assert!(slot.needs_keyframe());
+    }
+
+    #[tokio::test]
+    async fn binary_frames_skip_dependencies_after_loss_and_keep_the_new_keyframe_watermark() {
+        let meta = |key| json!({"version":1,"type":"frame","codec":"h264","key_frame":key});
+        let budget = Arc::new(Semaphore::new(1024));
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut slot = MediaQueue::default();
+        slot.sender = Some(tx);
+        let key = slot
+            .prepare_binary(meta(true), vec![1], 5)
+            .unwrap()
+            .unwrap();
+        slot.enqueue(key, &budget);
+        let lost = slot
+            .prepare_binary(meta(false), vec![2], 6)
+            .unwrap()
+            .unwrap();
+        slot.enqueue(lost, &budget);
+        assert!(slot.needs_keyframe());
+        assert_eq!(rx.recv().await.unwrap().barrier(), 5);
+        assert!(slot
+            .prepare_binary(meta(false), vec![3], 7)
+            .unwrap()
+            .is_none());
+        assert_eq!(budget.available_permits(), 1024);
+        let key = slot
+            .prepare_binary(meta(true), vec![4], 8)
+            .unwrap()
+            .unwrap();
+        slot.enqueue(key, &budget);
+        assert!(!slot.needs_keyframe());
+        let key = rx.recv().await.unwrap();
+        assert_eq!(key.barrier(), 8);
+        assert_eq!(key.payload(), &[4]);
     }
 
     #[tokio::test]

@@ -921,6 +921,7 @@ dependencies = [
  "libc",
  "paneferry-core",
  "paneferry-platform",
+ "paneferry-protocol",
  "quinn",
  "rcgen",
  "rustls",

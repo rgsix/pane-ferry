@@ -6,6 +6,7 @@ edition.workspace = true
 
 [dependencies]
 paneferry-platform = { path = "../platform" }
+paneferry-protocol = { path = "../protocol" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
