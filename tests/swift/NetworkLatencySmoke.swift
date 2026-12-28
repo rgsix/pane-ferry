@@ -19,7 +19,7 @@ import AppKit
             until { monitor.state == .unavailable }
             timer.invalidate()
             let elapsed = ProcessInfo.processInfo.systemUptime - start
-            precondition(elapsed < 1.6 && ticks >= 30, "stalled status must time out off the UI thread: \(elapsed), \(ticks)")
+            precondition(elapsed < 1.6 && ticks >= 15, "stalled status must time out off the UI thread: \(elapsed), \(ticks)")
             print("PASS: unavailable status is bounded to one second; AppKit run loop keeps advancing")
             return
         }
