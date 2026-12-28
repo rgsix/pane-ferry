@@ -200,6 +200,22 @@ impl Packet {
         self.peer_reservation = Some(local);
         true
     }
+    /// Keep both inbound reservations until delivery, then move the access
+    /// unit straight to the in-process decoder without a compatibility copy.
+    pub(crate) fn into_local(self) -> Result<LocalMessage> {
+        if self.value["type"] != "frame" {
+            return Ok(LocalMessage::Json(self.value));
+        }
+        local_frame::validate_metadata(&self.value)?;
+        ensure!(
+            !self.payload.is_empty() && self.prefix().len() - HEADER <= LOCAL_BINARY_FRAME_MAX_META,
+            "invalid binary frame"
+        );
+        Ok(LocalMessage::BinaryFrame {
+            meta: self.value,
+            payload: self.payload,
+        })
+    }
     pub fn restore(mut self) -> Value {
         if self.value["type"] == "frame" {
             let key = frame_key(&self.value);

@@ -113,6 +113,7 @@ struct State {
 }
 pub struct Service {
     config: Config,
+    client_only: bool,
     identity: Identity,
     endpoint: quinn::Endpoint,
     state: Mutex<State>,
@@ -136,6 +137,31 @@ fn route_path(state: &Path, id: &str) -> PathBuf {
 }
 impl Service {
     pub fn new(config: Config) -> Result<Arc<Self>> {
+        Self::create(config, false)
+    }
+
+    /// An outbound-only endpoint. Pair and authenticated redials both start
+    /// connected() to accept the publisher's reverse RWN/2 media streams.
+    /// No run(), local IPC, publisher or incoming TLS listener is needed.
+    pub fn new_client_only(
+        state: PathBuf,
+        name: String,
+        device_id: Option<String>,
+    ) -> Result<Arc<Self>> {
+        Self::create(
+            Config {
+                state,
+                name,
+                device_id,
+                listen: "0.0.0.0:0".parse()?,
+                publisher: PathBuf::new(),
+                bulk_agent: None,
+            },
+            true,
+        )
+    }
+
+    fn create(config: Config, client_only: bool) -> Result<Arc<Self>> {
         paneferry_core::node::private_directory(&config.state)?;
         let lock_path = config.state.join("service.lock");
         ensure!(!lock_path.is_symlink(), "invalid service lock");
@@ -163,10 +189,15 @@ impl Service {
         } else {
             None
         };
-        let endpoint = quinn::Endpoint::server(identity.server()?, config.listen)?;
+        let endpoint = if client_only {
+            quinn::Endpoint::client(config.listen)?
+        } else {
+            quinn::Endpoint::server(identity.server()?, config.listen)?
+        };
         let diagnostics = Diagnostics::new(&config.state);
         Ok(Arc::new(Self {
             config,
+            client_only,
             identity,
             endpoint,
             state: Mutex::new(State {
@@ -305,7 +336,7 @@ impl Service {
         peers.insert(peer.device_id.clone(), peer);
         self.save_peers(peers)
     }
-    async fn update_address(self: &Arc<Self>, id: &str, address: SocketAddr) -> Result<()> {
+    pub async fn update_address(self: &Arc<Self>, id: &str, address: SocketAddr) -> Result<()> {
         let id = id.to_owned();
         self.persist(move |service| {
             // A queued address change must never reinsert a revoked device.
@@ -412,6 +443,7 @@ impl Service {
         json!({"version":2,"device_id":self.id(),"name":self.config.name,"listen":self.address(),"fingerprint":identity::fingerprint(&self.identity.certificate).unwrap_or_default(),"peers":peers})
     }
     pub async fn run(self: Arc<Self>) -> Result<()> {
+        ensure!(!self.client_only, "client-only service");
         let listener = bind(&self.config.state.join("control.sock"))?;
         self.diagnostics.record("service_started", None, None);
         let mut listeners = JoinSet::new();
@@ -685,7 +717,7 @@ impl Service {
             .await??
             .into_value();
         match head["op"].as_str() {
-            Some("rwp") => {
+            Some("rwp") if !self.client_only => {
                 let channel = head["channel"].as_str().context("missing channel")?;
                 uuid::Uuid::parse_str(channel)?;
                 let socket = UnixStream::connect(&self.config.publisher).await?;
@@ -712,8 +744,12 @@ impl Service {
                 let media_stream = recv.id().index();
                 let result = async {
                     loop {
-                        let Some(mut packet) = Packet::read_media(&mut recv, &quota.media).await?
-                        else {
+                        // An idle window must not keep a dropped channel alive.
+                        let packet = tokio::select! {
+                            _ = sender.closed() => return Ok(()),
+                            packet = Packet::read_media(&mut recv, &quota.media) => packet?,
+                        };
+                        let Some(mut packet) = packet else {
                             return Ok(());
                         };
                         ensure!(
@@ -736,7 +772,7 @@ impl Service {
                 }
                 result
             }
-            Some("bulk-upload" | "bulk-download") => {
+            Some("bulk-upload" | "bulk-download") if !self.client_only => {
                 let _device = quota
                     .bulk
                     .clone()
@@ -1097,7 +1133,160 @@ enum RouteOutput {
     EnableBinary,
 }
 
+/// A full-duplex RWP channel. Reads are cancellation-safe: the separate
+/// control reader owns partially read packets, including their deadlines.
+pub struct InProcessChannel {
+    send: tokio::sync::Mutex<Option<SendStream>>,
+    reader: tokio::sync::Mutex<RouteReader>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl InProcessChannel {
+    pub async fn send(&self, request: &Value) -> Result<()> {
+        ensure!(allowed_request(request), "request not allowed");
+        let packet = Packet::new(request.clone(), 0)?;
+        ensure!(packet.bytes() < 64 * 1024, "request too large");
+        let mut slot = self.send.lock().await;
+        // Never reuse a partially written stream after cancellation or timeout.
+        let mut send = slot.take().context("control stream closed")?;
+        within(
+            Instant::now() + TIMEOUT,
+            "write control request",
+            packet.write(&mut send),
+        )
+        .await?;
+        *slot = Some(send);
+        Ok(())
+    }
+
+    pub async fn recv(&self) -> Result<LocalMessage> {
+        let mut reader = self.reader.lock().await;
+        let mut packet = reader.next().await?.context("unexpected local handshake")?;
+        reader.merge.assign_sequence(&mut packet);
+        packet.into_local()
+    }
+}
+
+struct RouteReader {
+    service: Arc<Service>,
+    key: (usize, String),
+    control: mpsc::Receiver<RouteOutput>,
+    task: tokio::task::JoinHandle<()>,
+    media: mpsc::Receiver<Packet>,
+    pending: Vec<Packet>,
+    merge: Merge,
+}
+
+impl Drop for RouteReader {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.service.state.lock().unwrap().media.remove(&self.key);
+    }
+}
+
+impl RouteReader {
+    /// None is the desktop-only local binary negotiation boundary.
+    async fn next(&mut self) -> Result<Option<Packet>> {
+        loop {
+            while let Some(i) = self
+                .pending
+                .iter()
+                .position(|p| p.barrier() <= self.merge.barrier)
+            {
+                let packet = self.pending.remove(i);
+                if self.merge.current(&packet) {
+                    return Ok(Some(packet));
+                }
+            }
+            tokio::select! {
+                biased;
+                event = self.control.recv() => match event.context("control ended")? {
+                    RouteOutput::EnableBinary => return Ok(None),
+                    RouteOutput::Control(packet) => {
+                        let packet = packet?;
+                        self.merge.accept_control(&packet)?;
+                        return Ok(Some(packet));
+                    }
+                },
+                Some(packet) = self.media.recv(), if self.pending.len() < 8 => {
+                    // An independent media reset restarts at an IDR. Never
+                    // terminate the control stream or other windows for it.
+                    if packet.value()["type"] != "media.failed" {
+                        ensure!(packet.value()["type"] == "frame", "invalid media");
+                        self.pending.push(packet);
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Service {
+    pub async fn open_in_process_channel(self: &Arc<Self>, peer: &str) -> Result<InProcessChannel> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .context("channel limit")?;
+        let (tx, rx) = mpsc::channel(8);
+        let (send, reader) = self.open_route(peer, tx, rx).await?;
+        Ok(InProcessChannel {
+            send: tokio::sync::Mutex::new(Some(send)),
+            reader: tokio::sync::Mutex::new(reader),
+            _slot: slot,
+        })
+    }
+
+    async fn open_route(
+        self: &Arc<Self>,
+        peer: &str,
+        control_tx: mpsc::Sender<RouteOutput>,
+        control: mpsc::Receiver<RouteOutput>,
+    ) -> Result<(SendStream, RouteReader)> {
+        let channel = uuid::Uuid::new_v4().to_string();
+        let deadline = Instant::now() + TIMEOUT;
+        let connection = self.connection(peer).await?;
+        let (mut send, mut recv) =
+            within(deadline, "open control stream", connection.open_bi()).await?;
+        send.set_priority(CONTROL_PRIORITY)?;
+        let key = (connection.stable_id(), channel.clone());
+        let (tx, media) = mpsc::channel(8);
+        let quota = {
+            let mut state = self.state.lock().unwrap();
+            ensure!(state.peers.contains_key(peer), "unpaired device");
+            state.media.insert(key.clone(), tx);
+            state.quotas.entry(peer.to_owned()).or_default().clone()
+        };
+        let task = tokio::spawn(async move {
+            loop {
+                let packet = Packet::read_control(&mut recv, &quota.control).await;
+                let ended = packet.is_err();
+                // Deliver EOF after the final control, especially session.exited.
+                if control_tx.send(RouteOutput::Control(packet)).await.is_err() || ended {
+                    break;
+                }
+            }
+        });
+        // Register before exposing the channel to the peer. The guard also
+        // covers failed header writes and cancellation during setup.
+        let reader = RouteReader {
+            service: self.clone(),
+            key,
+            task,
+            control,
+            media,
+            pending: Vec::new(),
+            merge: Merge::default(),
+        };
+        within(
+            deadline,
+            "write control header",
+            Packet::new(json!({"op":"rwp","channel":channel}), 0)?.write(&mut send),
+        )
+        .await?;
+        Ok((send, reader))
+    }
+
     pub async fn receive(self: &Arc<Self>, peer: &str, socket: UnixStream) -> Result<()> {
         let result = self.receive_route(peer, socket).await;
         if let Err(error) = &result {
@@ -1110,7 +1299,7 @@ impl Service {
         let (read, mut write) = socket.into_split();
         let mut read = BufReader::new(read);
         let (requests_tx, mut requests) = mpsc::channel(1);
-        let (control_tx, mut control_rx) = mpsc::channel(8);
+        let (control_tx, control_rx) = mpsc::channel(8);
         let advertised = AtomicBool::new(false);
         // Watch the local caller while dialing as well as while streaming.
         // A closed window/expired RPC cancels its queued attempt immediately.
@@ -1143,111 +1332,48 @@ impl Service {
             Ok::<(), anyhow::Error>(())
         };
         tokio::pin!(local_input);
-        let channel = uuid::Uuid::new_v4().to_string();
-        let deadline = Instant::now() + TIMEOUT;
-        let setup = async {
-            let connection = self.connection(peer).await?;
-            let (mut send, recv) =
-                within(deadline, "open control stream", connection.open_bi()).await?;
-            send.set_priority(CONTROL_PRIORITY)?;
-            within(
-                deadline,
-                "write control header",
-                Packet::new(json!({"op":"rwp","channel":channel}), 0)?.write(&mut send),
-            )
-            .await?;
-            Ok::<_, anyhow::Error>((connection, send, recv))
-        };
-        let (connection, mut send, mut recv) = tokio::select! {
+        let (mut send, mut reader) = tokio::select! {
             result = &mut local_input => return result,
-            result = setup => result?,
+            result = self.open_route(peer, control_tx.clone(), control_rx) => result?,
         };
-        let quota = self
-            .state
-            .lock()
-            .unwrap()
-            .quotas
-            .entry(peer.to_owned())
-            .or_default()
-            .clone();
-        let (tx, mut rx) = mpsc::channel::<Packet>(8);
-        let key = (connection.stable_id(), channel.clone());
-        self.state.lock().unwrap().media.insert(key.clone(), tx);
-        let result = async {
-            let input = async {
-                loop {
-                    let value = requests.recv().await.context("local input ended")?;
-                    within(Instant::now()+TIMEOUT, "write control request", Packet::new(value,0)?.write(&mut send)).await?;
+        let input = async {
+            loop {
+                let value = requests.recv().await.context("local input ended")?;
+                within(
+                    Instant::now() + TIMEOUT,
+                    "write control request",
+                    Packet::new(value, 0)?.write(&mut send),
+                )
+                .await?;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        };
+        let output = async {
+            let mut local_binary = false;
+            loop {
+                let Some(mut packet) = reader.next().await? else {
+                    let ready = local_handshake(LOCAL_BINARY_FRAME_READY);
+                    tokio::time::timeout(TIMEOUT, framing::json(&mut write, &ready)).await??;
+                    local_binary = true;
+                    continue;
+                };
+                let hello = packet.value()["type"] == "hello";
+                if hello {
+                    advertise_local_frames(packet.value_mut())?;
                 }
-                #[allow(unreachable_code)] Ok::<(),anyhow::Error>(())
-            };
-            let control = async {
-                loop {
-                    let packet = Packet::read_control(&mut recv, &quota.control).await;
-                    let ended = packet.is_err();
-                    control_tx.send(RouteOutput::Control(packet)).await?;
-                    // Deliver EOF after the final control event. Returning here
-                    // races the output branch and can discard session.exited.
-                    if ended { std::future::pending::<()>().await; }
+                reader
+                    .merge
+                    .deliver(&mut write, packet, local_binary)
+                    .await?;
+                if hello {
+                    advertised.store(true, Ordering::Release);
                 }
-                #[allow(unreachable_code)] Ok::<(),anyhow::Error>(())
-            };
-            let output = async {
-                let mut merge = Merge::default();
-                let mut pending: Vec<Packet> = Vec::new();
-                let mut local_binary = false;
-                loop {
-                    tokio::select! {
-                        biased;
-                        event = control_rx.recv() => match event.context("control ended")? {
-                            RouteOutput::EnableBinary => {
-                                let ready = local_handshake(LOCAL_BINARY_FRAME_READY);
-                                tokio::time::timeout(TIMEOUT, framing::json(&mut write, &ready)).await??;
-                                local_binary = true;
-                            }
-                            RouteOutput::Control(packet) => {
-                                let mut packet = packet?;
-                                merge.accept_control(&packet)?;
-                                let hello = packet.value()["type"] == "hello";
-                                if hello {
-                                    advertise_local_frames(packet.value_mut())?;
-                                }
-                                merge.deliver(&mut write, packet, local_binary).await?;
-                                if hello {
-                                    advertised.store(true, Ordering::Release);
-                                }
-                            }
-                        },
-                        packet = rx.recv(), if pending.len() < 8 => {
-                            let packet = packet.context("media ended")?;
-                            if packet.value()["type"] == "media.failed" {
-                                // A single media stream may reset independently.
-                                // Its publisher restarts at an IDR; control and
-                                // other windows must remain usable meanwhile.
-                            } else {
-                                ensure!(packet.value()["type"] == "frame", "invalid media");
-                                pending.push(packet);
-                            }
-                        }
-                    }
-                    let mut i = 0;
-                    while i < pending.len() {
-                        if pending[i].barrier() <= merge.barrier {
-                            let packet = pending.remove(i);
-                            if merge.current(&packet) {
-                                merge.deliver(&mut write, packet, local_binary).await?;
-                            }
-                        } else {
-                            i += 1;
-                        }
-                    }
-                }
-                #[allow(unreachable_code)] Ok::<(),anyhow::Error>(())
-            };
-            tokio::select! { r = &mut local_input => r, r = input => r, r = output => r, r = control => r }
-        }.await;
-        self.state.lock().unwrap().media.remove(&key);
-        result
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::select! { r = &mut local_input => r, r = input => r, r = output => r }
     }
     async fn bulk_server(
         &self,
@@ -1415,6 +1541,7 @@ impl Merge {
                 self.reset = self.barrier;
                 if let Some(windows) = value["windows"].as_array() {
                     for window in windows {
+                        ensure!(window.is_object(), "invalid snapshot window");
                         let mut window = window.clone();
                         window["type"] = json!("window.created");
                         self.observe(&window)?;
@@ -1484,16 +1611,19 @@ impl Merge {
         }
         true
     }
+    fn assign_sequence(&mut self, packet: &mut Packet) {
+        if packet.value().get("seq").is_some() {
+            self.sequence += 1;
+            packet.value_mut()["seq"] = json!(self.sequence);
+        }
+    }
     async fn deliver<W: tokio::io::AsyncWrite + Unpin>(
         &mut self,
         write: &mut W,
         mut packet: Packet,
         local_binary: bool,
     ) -> Result<()> {
-        if packet.value().get("seq").is_some() {
-            self.sequence += 1;
-            packet.value_mut()["seq"] = json!(self.sequence);
-        }
+        self.assign_sequence(&mut packet);
         if local_binary && packet.value()["type"] == "frame" {
             tokio::time::timeout(
                 TIMEOUT,
@@ -1687,6 +1817,40 @@ mod tests {
         })
         .unwrap();
         (root, service)
+    }
+
+    #[tokio::test]
+    async fn client_redial_registers_media_and_drop_removes_only_its_route() -> Result<()> {
+        let (root, source) = test_service();
+        let listener = bind(&source.config.publisher)?;
+        let mut tasks = JoinSet::new();
+        tasks.spawn(source.clone().run());
+        let client = Service::new_client_only(root.path().join("client"), "phone".into(), None)?;
+        client
+            .pair(&source.invite().await?, &source.address().to_string())
+            .await?;
+        let old = client.connection(source.id()).await?;
+        old.close(0u32.into(), b"test redial");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let first = client.open_in_process_channel(source.id()).await?;
+            let (mut publisher, _) = listener.accept().await?;
+            let second = client.open_in_process_channel(source.id()).await?;
+            assert_eq!(client.state.lock().unwrap().media.len(), 2);
+            drop(second);
+            assert_eq!(client.state.lock().unwrap().media.len(), 1);
+            framing::json(&mut publisher, &json!({"version":1,"type":"window.created",
+                "window_id":1,"geometry_revision":1})).await?;
+            framing::json(&mut publisher, &json!({"version":1,"type":"frame","window_id":1,
+                "geometry_revision":1,"key_frame":true,"codec":"h264","data":"YQ=="})).await?;
+            assert!(matches!(first.recv().await?, LocalMessage::Json(_)));
+            assert!(matches!(first.recv().await?, LocalMessage::BinaryFrame {payload,..} if payload==b"a"));
+            let task = first.reader.lock().await.task.abort_handle();
+            drop(first);
+            assert!(client.state.lock().unwrap().media.is_empty());
+            assert_eq!(client.slots.available_permits(), 64);
+            while !task.is_finished() { tokio::task::yield_now().await; }
+            Ok(())
+        }).await?
     }
 
     #[tokio::test(start_paused = true)]

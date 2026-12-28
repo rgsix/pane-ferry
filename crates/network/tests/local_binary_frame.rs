@@ -295,3 +295,81 @@ async fn rejects_early_enable_unsolicited_ready_and_binary_before_ready() -> Res
     })
     .await?
 }
+
+#[tokio::test]
+async fn in_process_client_uses_only_quic_and_receives_ordered_raw_frames() -> Result<()> {
+    timeout(LIMIT, async {
+        #[cfg(unix)]
+        let root = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(unix))]
+        let root = tempfile::tempdir()?;
+        let publisher = root.path().join("source.sock");
+        let listener = bind(&publisher)?;
+        let source = Service::new(Config {
+            state: root.path().join("source"),
+            publisher,
+            listen: "127.0.0.1:0".parse()?,
+            name: "source".into(),
+            device_id: None,
+            bulk_agent: None,
+        })?;
+        let mut tasks = JoinSet::new();
+        tasks.spawn(source.clone().run());
+        let state = root.path().join("client");
+        let client = Service::new_client_only(state.clone(), "phone".into(), None)?;
+        client
+            .pair(&source.invite().await?, &source.address().to_string())
+            .await?;
+        let channel = client.open_in_process_channel(source.id()).await?;
+        let (socket, _) = listener.accept().await?;
+        let mut publisher = BufReader::new(socket);
+        let hello = json!({"version":1,"type":"hello"});
+        channel.send(&hello).await?;
+        assert_eq!(framing::line(&mut publisher).await?, hello);
+        framing::json(
+            publisher.get_mut(),
+            &json!({"version":1,"type":"hello",
+            "capabilities":["native.h264",CAPABILITY]}),
+        )
+        .await?;
+        assert_eq!(framing::line(&mut publisher).await?["type"], ENABLE);
+        framing::json(publisher.get_mut(), &json!({"version":1,"type":READY})).await?;
+        assert!(matches!(channel.recv().await?, LocalMessage::Json(v)
+            if v["capabilities"] == json!(["native.h264"])));
+        assert!(channel
+            .send(&json!({"version":1,"type":ENABLE}))
+            .await
+            .is_err());
+        framing::json(publisher.get_mut(), &created()).await?;
+        framing::write_local_binary_frame(publisher.get_mut(), &frame(1), PAYLOAD).await?;
+        assert!(matches!(channel.recv().await?, LocalMessage::Json(v)
+            if v["type"]=="window.created" && v["seq"]==1));
+        assert!(
+            matches!(channel.recv().await?, LocalMessage::BinaryFrame {meta,payload}
+            if meta.get("data").is_none() && meta["seq"]==2 && payload==PAYLOAD)
+        );
+
+        let mut changed = created();
+        changed["type"] = json!("window.metadata");
+        changed["geometry_revision"] = json!(2);
+        framing::json(publisher.get_mut(), &changed).await?;
+        framing::write_local_binary_frame(publisher.get_mut(), &frame(2), b"stale").await?;
+        let mut current = frame(3);
+        current["geometry_revision"] = json!(2);
+        current["key_frame"] = json!(true);
+        framing::write_local_binary_frame(publisher.get_mut(), &current, PAYLOAD).await?;
+        assert!(matches!(channel.recv().await?, LocalMessage::Json(v)
+            if v["type"]=="window.metadata" && v["seq"]==3));
+        assert!(
+            matches!(channel.recv().await?, LocalMessage::BinaryFrame {meta,payload}
+            if meta["seq"]==4 && meta["frame_id"]==3 && payload==PAYLOAD)
+        );
+        drop(channel);
+        assert!(publisher.fill_buf().await?.is_empty());
+        assert!(client.status()["peers"][0]["connected"] == true);
+        assert!(!state.join("control.sock").exists());
+        assert!(!state.join(format!("r-{}.sock", source.id())).exists());
+        Ok(())
+    })
+    .await?
+}
