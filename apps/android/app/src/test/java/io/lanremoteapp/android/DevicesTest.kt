@@ -245,4 +245,64 @@ class DevicesTest {
         assertFalse(old.supports("isolated"))
         assertThrows(IllegalArgumentException::class.java) { old.launchApp(true) }
     }
+
+    @Test fun windowMetadataDoesNotReplaceTheListedConnectionTarget() {
+        val data = JSONObject("""{"id":"window-17","app_id":"editor","session_id":"session-1",
+            "name":"Editor","title":" Notes ","width":1440,"height":900,"minimized":true}""")
+        val entry = Entry(data)
+        assertEquals("editor", entry.appId)
+        assertEquals("Editor", entry.appName)
+        assertEquals("Notes", entry.name)
+        assertEquals(1440, entry.width)
+        assertEquals(900, entry.height)
+        assertEquals("Editor · 1440 × 900 · 已最小化", entry.detail)
+        assertEquals("session-1", entry.session)
+        val resume = entry.connect()
+        assertEquals("resume_session", resume.getString("type"))
+        assertEquals("session-1", resume.getString("session_id"))
+        assertEquals(2, resume.length())
+        val unclaimed = Entry(data.put("session_id", JSONObject.NULL).put("title", "  "))
+        assertNull(unclaimed.session)
+        assertEquals("Editor", unclaimed.name)
+        assertEquals("window-17", unclaimed.connect().getString("app_id"))
+    }
+
+    @Test fun onlyMatchingWindowSessionsAreRemovedFromTheResumeList() {
+        val overview = Overview(JSONObject("""{
+            "apps":[{"id":"editor","name":"Editor"}],
+            "windows":[
+                {"id":"window-1","app_id":"editor","session_id":"active","title":"First"},
+                {"id":"window-2","app_id":"editor","session_id":"active","title":"Dialog"},
+                {"id":"window-3","app_id":"editor","session_id":"busy","controlled":true},
+                {"id":"window-4","session_id":null}
+            ],
+            "sessions":[
+                {"session_id":"active","app_id":"editor"},
+                {"session_id":"saved","app_id":"editor"},
+                {"session_id":"busy","controlled":true},
+                {"session_id":"window-4","app_id":"other"}
+            ]
+        }"""))
+        assertEquals(4, overview.windows.size)
+        assertEquals("Editor", overview.windows.first().detail)
+        assertEquals(messageFor("session_busy"), overview.windows[2].reason)
+        assertEquals(listOf("saved", "window-4"), overview.sessions.map { it.session })
+        assertEquals("Editor", overview.sessions.first().name)
+        assertEquals("saved", overview.sessions.first().connect().getString("session_id"))
+    }
+
+    @Test fun oldAndMalformedEntriesOmitIncompleteDimensions() {
+        val old = Entry(JSONObject("""{"id":"legacy","name":"Browser"}"""))
+        assertNull(old.width)
+        assertNull(old.height)
+        assertNull(old.appId)
+        assertNull(old.detail)
+        val incomplete = Entry(JSONObject("""{"id":"window","width":1440,"height":-1,"session_id":" "}"""))
+        assertNull(incomplete.detail)
+        assertNull(incomplete.session)
+        val invalid = Entry(JSONObject("""{"id":"window","width":4294967297,"height":"100"}"""))
+        assertNull(invalid.width)
+        assertNull(invalid.height)
+        assertNull(invalid.detail)
+    }
 }

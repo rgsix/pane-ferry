@@ -13,13 +13,17 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -31,6 +35,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -248,11 +255,6 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
 private fun Home(model: HomeModel, scan: () -> Unit, launch: (Launch) -> Unit) {
     val peer = model.selected
     val work = model.workbench
-    val overview = model.overview
-    var search by remember(peer?.id) { mutableStateOf("") }
-    val open: (JSONObject) -> Unit = { target ->
-        if (peer != null) launch(Launch.Window(peer.id, model.fps, model.direct, target))
-    }
     Scaffold { padding ->
         Column(Modifier.padding(padding).fillMaxSize().imePadding(), horizontalAlignment = Alignment.CenterHorizontally) {
             Row(Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(18.dp, 10.dp),
@@ -271,50 +273,24 @@ private fun Home(model: HomeModel, scan: () -> Unit, launch: (Launch) -> Unit) {
                 }
             }
             if (model.loading) LinearProgressIndicator(Modifier.widthIn(max = 760.dp).fillMaxWidth())
-            LazyColumn(
-                Modifier.widthIn(max = 760.dp).fillMaxSize(),
-                contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (work && peer != null) {
-                    item { WorkbenchControls(model, peer) }
-                }
-                if (model.edit == null) model.error?.let { item { Warning(it) } }
-                if (!work) {
-                    deviceList(model, scan)
-                } else if (peer == null && !model.loading) {
-                    item {
-                        Panel {
-                            Text("连接第一台设备", style = MaterialTheme.typography.titleMedium)
-                            Text("在同一局域网内，从对方的「设备」页生成一次性邀请。")
-                            AddButton(model)
-                        }
-                    }
-                } else if (peer != null && overview != null) {
-                    overview.offer?.let { offer ->
+            if (work && peer != null) {
+                key(peer.id) { Workbench(model, peer, launch) }
+            } else {
+                LazyColumn(
+                    Modifier.widthIn(max = 760.dp).fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (model.edit == null) model.error?.let { item { Warning(it) } }
+                    if (!work) {
+                        deviceList(model, scan)
+                    } else if (!model.loading) {
                         item {
-                            Panel(highlight = true) {
-                                Text("收到屏幕扩展邀请", style = MaterialTheme.typography.titleLarge)
-                                Text("将本机作为 ${peer.name} 的只读显示器。")
-                                Button({ launch(Launch.Display(peer.id, offer)) }) { Text("接受并全屏作为副屏") }
+                            Panel {
+                                Text("连接第一台设备", style = MaterialTheme.typography.titleMedium)
+                                Text("在同一局域网内，从对方的「设备」页生成一次性邀请。")
+                                AddButton(model)
                             }
                         }
-                    }
-                    catalog("运行中的窗口", overview.windows, "连接") { open(it.connect()) }
-                    catalog("可恢复会话", overview.sessions, "恢复") { open(it.connect()) }
-                    if (overview.desktops.isNotEmpty()) {
-                        catalog("整桌面", overview.desktops, "查看") { open(it.monitor()) }
-                    }
-                    item {
-                        Section("已安装应用", overview.apps.size)
-                        OutlinedTextField(search, { search = it.take(128) }, Modifier.fillMaxWidth(),
-                            label = { Text("按名称搜索") }, singleLine = true,
-                            trailingIcon = if (search.isEmpty()) null else {{ TextButton({ search = "" }) { Text("清空") } }})
-                    }
-                    val filtered = overview.apps.filter { it.name.contains(search.trim(), ignoreCase = true) }
-                    if (filtered.isEmpty()) item { Muted(if (search.isEmpty()) "暂无可用应用" else "未找到匹配的应用") }
-                    items(filtered) { app ->
-                        CatalogRow(app, "在原桌面打开", app.desktop, { open(app.launchApp()) },
-                            if (app.supports("isolated")) ({ open(app.launchApp(true)) }) else null)
                     }
                 }
             }
@@ -324,61 +300,179 @@ private fun Home(model: HomeModel, scan: () -> Unit, launch: (Launch) -> Unit) {
 }
 
 @Composable
-private fun WorkbenchControls(model: HomeModel, selected: Peer) {
-    var choose by remember { mutableStateOf(false) }
-    Panel {
-        Box {
-            OutlinedButton({ choose = true }, Modifier.fillMaxWidth()) {
-                Text(selected.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("切换设备 ▾")
-            }
-            DropdownMenu(choose, { choose = false }) {
-                model.devices?.peers?.forEach { peer ->
-                    DropdownMenuItem(text = { Text("${peer.name} · ${peer.address}") }, onClick = {
-                        choose = false
-                        model.reload(peer.id)
-                    })
+private fun Workbench(model: HomeModel, peer: Peer, launch: (Launch) -> Unit) {
+    val overview = model.overview
+    var applications by remember { mutableStateOf(false) }
+    var search by remember { mutableStateOf("") }
+    val windowsState = rememberLazyListState()
+    val appsState = rememberLazyListState()
+    val open: (JSONObject) -> Unit = { target ->
+        launch(Launch.Window(peer.id, model.fps, model.direct, target))
+    }
+    Column(Modifier.widthIn(max = 760.dp).fillMaxSize().padding(horizontal = 16.dp)) {
+        overview?.offer?.let { offer ->
+            Surface(Modifier.fillMaxWidth().padding(top = 8.dp), shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.primaryContainer) {
+                Row(Modifier.padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("无线副屏邀请", style = MaterialTheme.typography.titleSmall)
+                        Text("${peer.name} · 只读显示", style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Button({ launch(Launch.Display(peer.id, offer)) }) { Text("接受并全屏") }
                 }
             }
         }
-        Preference("帧率上限", "30 fps", "60 fps", model.fps == 60) { model.preferences(rate = if (it) 60 else 30) }
-        Preference("默认操控", "触控板", "直触", model.direct) { model.preferences(touch = it) }
+        WorkbenchControls(model, peer)
+        if (model.edit == null) model.error?.let { Warning(it) }
+        if (overview == null) return@Column
+
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            SegmentedButton(selected = !applications, onClick = { applications = false },
+                shape = SegmentedButtonDefaults.itemShape(0, 2)) { Text("窗口 · ${overview.windows.size}") }
+            SegmentedButton(selected = applications, onClick = { applications = true },
+                shape = SegmentedButtonDefaults.itemShape(1, 2)) { Text("应用 · ${overview.apps.size}") }
+        }
+        LaunchedEffect(search) {
+            if (applications) appsState.scrollToItem(0)
+        }
+        if (applications) {
+            OutlinedTextField(search, { search = it.take(128) }, Modifier.fillMaxWidth(),
+                label = { Text("按名称搜索") }, singleLine = true, shape = RoundedCornerShape(16.dp),
+                trailingIcon = if (search.isEmpty()) null else {{ TextButton({ search = "" }) { Text("清空") } }})
+            val filtered = remember(overview, search) {
+                val query = search.trim()
+                overview.apps.filter { it.name.contains(query, ignoreCase = true) }
+            }
+            LazyColumn(Modifier.fillMaxWidth().weight(1f), state = appsState,
+                contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (filtered.isEmpty()) item { Muted(if (search.isBlank()) "暂无可用应用" else "未找到匹配的应用") }
+                items(filtered) { app ->
+                    CatalogRow(app, "在原桌面打开", enabled = app.desktop, detail = null, open = { open(app.launchApp()) },
+                        isolated = if (app.supports("isolated")) ({ open(app.launchApp(true)) }) else null)
+                }
+            }
+        } else {
+            LazyColumn(Modifier.fillMaxWidth().weight(1f), state = windowsState,
+                contentPadding = PaddingValues(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                catalog("运行中的窗口", overview.windows, "连接") { open(it.connect()) }
+                catalog("可恢复会话", overview.sessions, "恢复") { open(it.connect()) }
+                if (overview.desktops.isNotEmpty()) {
+                    catalog("整桌面", overview.desktops, "查看") { open(it.monitor()) }
+                }
+                if (overview.offer == null) item {
+                    Text("在电脑端「屏幕扩展」页发起无线副屏邀请", Modifier.padding(vertical = 10.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun Preference(label: String, first: String, second: String, enabled: Boolean, set: (Boolean) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(label, Modifier.weight(1f))
-        FilterChip(!enabled, { set(false) }, { Text(first) })
-        FilterChip(enabled, { set(true) }, { Text(second) })
+private fun WorkbenchControls(model: HomeModel, selected: Peer) {
+    var choose by remember { mutableStateOf(false) }
+    var preferences by remember { mutableStateOf(false) }
+    val online = model.devices?.peers?.firstOrNull { it.id == selected.id }?.connected ?: selected.connected
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(Modifier.weight(1f)) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
+                .clickable(onClickLabel = "切换设备", role = Role.Button) { choose = true },
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                val dot = if (online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                Box(Modifier.size(9.dp).background(dot, CircleShape)
+                    .semantics { contentDescription = if (online) "在线" else "未连接" })
+                Text(selected.name, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("▾", color = MaterialTheme.colorScheme.primary)
+            }
+            DropdownMenu(choose, { choose = false }) {
+                model.devices?.peers?.forEach { peer ->
+                    DropdownMenuItem(text = {
+                        Text("${peer.name} · ${peer.address}", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }, onClick = {
+                        choose = false
+                        if (selected.id != peer.id) model.reload(peer.id)
+                    })
+                }
+            }
+        }
+        FilterChip(preferences, { preferences = !preferences }, {
+            Text("偏好 · ${model.fps}fps · ${if (model.direct) "直触" else "触控板"}",
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        })
+    }
+    if (preferences) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (rate in listOf(30, 60)) {
+                FilterChip(model.fps == rate, { model.preferences(rate = rate) }, { Text("$rate fps") })
+            }
+            VerticalDivider(Modifier.height(20.dp))
+            FilterChip(!model.direct, { model.preferences(touch = false) }, { Text("触控板") })
+            FilterChip(model.direct, { model.preferences(touch = true) }, { Text("直触") })
+        }
     }
 }
 
 private fun LazyListScope.catalog(title: String, list: List<Entry>, action: String, onClick: (Entry) -> Unit) {
     item { Section(title, list.size) }
     if (list.isEmpty()) item { Muted("暂无$title") }
-    items(list) { entry -> CatalogRow(entry, action, true, { onClick(entry) }) }
+    items(list) { entry -> CatalogRow(entry, action, open = { onClick(entry) }) }
 }
 
 @Composable
-private fun CatalogRow(item: Entry, action: String, enabled: Boolean, open: () -> Unit, isolated: (() -> Unit)? = null) {
-    var menu by remember { mutableStateOf(false) }
-    Panel {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+private fun InitialBadge(name: String) {
+    val colors = MaterialTheme.colorScheme
+    val color = when (name.hashCode().ushr(1) % 3) {
+        0 -> colors.primaryContainer
+        1 -> colors.secondaryContainer
+        else -> colors.tertiaryContainer
+    }
+    Surface(Modifier.size(36.dp), shape = RoundedCornerShape(11.dp), color = color) {
+        Box(contentAlignment = Alignment.Center) {
+            val initial = name.take(Character.charCount(name.codePointAt(0))).uppercase()
+            Text(initial, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun CatalogRow(
+    item: Entry,
+    action: String,
+    enabled: Boolean = true,
+    detail: String? = item.detail,
+    open: () -> Unit,
+    isolated: (() -> Unit)? = null,
+) {
+    val clickable = if (enabled && item.reason == null)
+        Modifier.clickable(onClickLabel = action, role = Role.Button, onClick = open) else Modifier
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+        Row(clickable.heightIn(min = 56.dp).padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            InitialBadge(item.appName ?: item.name)
             Column(Modifier.weight(1f)) {
-                Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                item.detail?.let { Muted(it) }
+                Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                (item.reason ?: detail)?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, overflow = TextOverflow.Ellipsis,
+                        maxLines = if (item.reason == null) 1 else 2,
+                        color = if (item.reason == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
+                }
             }
-            if (enabled) TextButton(open, enabled = item.reason == null) { Text(action) }
             if (isolated != null) Box {
+                var menu by remember(item.id) { mutableStateOf(false) }
                 TextButton({ menu = true }, enabled = item.reason == null) { Text("更多") }
                 DropdownMenu(menu, { menu = false }) {
                     DropdownMenuItem(text = { Text("独立运行") }, onClick = { menu = false; isolated() })
                 }
+            } else if (enabled && item.reason == null) {
+                Text("›", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleLarge)
             }
         }
-        item.reason?.let { Muted(it) }
     }
 }
 

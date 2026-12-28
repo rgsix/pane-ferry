@@ -183,11 +183,23 @@ internal class Devices(data: JSONObject) {
     val peers = data.objects("peers", ::Peer)
 }
 
-internal class Entry(data: JSONObject) {
+private fun JSONObject.dimension(key: String) =
+    (opt(key) as? Number)?.toString()?.toIntOrNull()?.takeIf { it > 0 }
+
+internal class Entry(data: JSONObject, appNames: Map<String, String> = emptyMap()) {
     val session = data.text("session_id")
     val id = data.text("id") ?: requireNotNull(session)
-    val name = data.text("title") ?: data.text("name") ?: data.text("app_id") ?: id
-    val detail = data.text("name")?.takeIf { it != name } ?: data.text("description")
+    // Application metadata is for display only. Connections still use the listed window/session ID.
+    val appId = data.text("app_id")
+    val appName = data.text("name")?.trim() ?: appId?.let(appNames::get)
+    val name = data.text("title")?.trim() ?: appName ?: appId ?: id
+    val width = data.dimension("width")
+    val height = data.dimension("height")
+    val detail = listOfNotNull(
+        appName?.takeUnless { it == name } ?: data.text("description"),
+        if (width != null && height != null) "$width × $height" else null,
+        if (data.optBoolean("minimized")) "已最小化" else null,
+    ).joinToString(" · ").takeIf { it.isNotEmpty() }
     val reason = data.text("unavailable_reason")?.let(::messageFor)
         ?: if (data.optBoolean("controlled")) messageFor("session_busy") else null
     private val modes = data.optJSONArray("launch_modes")
@@ -196,10 +208,12 @@ internal class Entry(data: JSONObject) {
 }
 
 internal class Overview(data: JSONObject) {
-    val apps = data.objects("apps", ::Entry)
-    val windows = data.objects("windows", ::Entry)
-    val sessions = data.objects("sessions", ::Entry)
-    val desktops = data.objects("desktops", ::Entry)
+    val apps = data.objects("apps") { Entry(it) }
+    private val appNames = apps.associate { it.id to it.name }
+    val windows = data.objects("windows") { Entry(it, appNames) }
+    private val listedSessions = windows.mapNotNullTo(mutableSetOf()) { it.session }
+    val sessions = data.objects("sessions") { Entry(it, appNames) }.filterNot { it.session in listedSessions }
+    val desktops = data.objects("desktops") { Entry(it) }
     val offer = data.optJSONObject("extension")?.text("offer")
 }
 
