@@ -7,6 +7,9 @@ use paneferry_network::{
     service::{Config, Service},
 };
 use paneferry_platform::ipc::{self, LocalStream};
+use paneferry_protocol::{
+    LOCAL_BINARY_FRAME_CAPABILITY, LOCAL_BINARY_FRAME_ENABLE, LOCAL_BINARY_FRAME_READY,
+};
 use serde_json::{json, Value};
 use std::{
     sync::{Arc, Mutex, OnceLock},
@@ -29,11 +32,12 @@ struct Observed {
     frame_gate: Option<Arc<tokio::sync::Notify>>,
     frame_requested: bool,
 }
-static OBSERVED: OnceLock<Mutex<Observed>> = OnceLock::new();
-fn observed() -> &'static Mutex<Observed> {
+static OBSERVED: OnceLock<Arc<Mutex<Observed>>> = OnceLock::new();
+fn observed() -> &'static Arc<Mutex<Observed>> {
     OBSERVED.get_or_init(Default::default)
 }
 struct Fixture {
+    observed: Arc<Mutex<Observed>>,
     attached: bool,
     next: usize,
     frames: Vec<Vec<u8>>,
@@ -79,7 +83,7 @@ impl WindowSystem for Fixture {
     }
     fn launch_application(&mut self, id: &str, start: bool) -> Result<Target> {
         ensure!(id == "exe-fixture", "app_not_approved");
-        let mut observed = observed().lock().unwrap();
+        let mut observed = self.observed.lock().unwrap();
         observed.launches.push(start);
         if observed.pending_once {
             observed.pending_once = false;
@@ -95,7 +99,7 @@ impl WindowSystem for Fixture {
     }
     fn geometry(&mut self, t: &Target) -> Result<Geometry> {
         ensure!(
-            !observed().lock().unwrap().dead && t.started == 42,
+            !self.observed.lock().unwrap().dead && t.started == 42,
             "session_exited"
         );
         Ok(Geometry {
@@ -110,12 +114,13 @@ impl WindowSystem for Fixture {
         self.geometry(t)?;
         self.attached = true;
         self.next = 0;
-        observed().lock().unwrap().attached += 1;
-        observed().lock().unwrap().fps = fps;
+        let mut observed = self.observed.lock().unwrap();
+        observed.attached += 1;
+        observed.fps = fps;
         Ok(())
     }
     fn set_video_fps(&mut self, fps: u32) -> Result<()> {
-        observed().lock().unwrap().fps = fps;
+        self.observed.lock().unwrap().fps = fps;
         Ok(())
     }
     fn keyframe(&mut self, _target: &Target) -> Result<()> {
@@ -139,7 +144,7 @@ impl WindowSystem for Fixture {
     fn begin_frame(&mut self, target: &Target) -> Result<paneferry_backend_windows::FrameTask> {
         let result = self.frame(target);
         let gate = {
-            let mut o = observed().lock().unwrap();
+            let mut o = self.observed.lock().unwrap();
             o.frame_requested = true;
             o.frame_gate.clone()
         };
@@ -159,28 +164,32 @@ impl WindowSystem for Fixture {
                 "desktop_geometry_fixed"
             );
         }
-        observed().lock().unwrap().input.push(input);
+        self.observed.lock().unwrap().input.push(input);
         Ok(())
     }
     fn detach(&mut self) {
         if self.attached {
-            observed().lock().unwrap().detached += 1;
+            self.observed.lock().unwrap().detached += 1;
             self.attached = false;
         }
     }
 }
-fn fixture() -> Result<Box<dyn WindowSystem>> {
+fn video_frames() -> Vec<Vec<u8>> {
     let video: Value =
-        serde_json::from_str(include_str!("../../../tests/fixtures/native-video.json"))?;
+        serde_json::from_str(include_str!("../../../tests/fixtures/native-video.json")).unwrap();
+    video["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| STANDARD.decode(v.as_str().unwrap()).unwrap())
+        .collect()
+}
+fn fixture() -> Result<Box<dyn WindowSystem>> {
     Ok(Box::new(Fixture {
+        observed: observed().clone(),
         attached: false,
         next: 0,
-        frames: video["frames"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| STANDARD.decode(v.as_str().unwrap()).unwrap())
-            .collect(),
+        frames: video_frames(),
     }))
 }
 async fn send<W: AsyncWrite + Unpin>(write: &mut W, mut value: Value) {
@@ -218,11 +227,39 @@ async fn handshake(
     send(&mut write, json!({"type":"hello"})).await;
     let hello = read_value(&mut read).await;
     assert_eq!(hello["type"], "hello");
-    assert!(hello["capabilities"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("input.key.logical")));
+    assert_eq!(hello["version"], 1);
+    assert_eq!(hello["seq"], 1);
+    let caps = hello["capabilities"].as_array().unwrap();
+    assert!(caps.contains(&json!("input.key.logical")));
+    assert_eq!(
+        caps.iter()
+            .filter(|cap| **cap == LOCAL_BINARY_FRAME_CAPABILITY)
+            .count(),
+        1
+    );
     (read, write)
+}
+async fn enable_binary<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    read: &mut BufReader<R>,
+    write: &mut W,
+) {
+    send(write, json!({"type":LOCAL_BINARY_FRAME_ENABLE})).await;
+    assert_eq!(
+        read_value(read).await,
+        json!({"version":1,"type":LOCAL_BINARY_FRAME_READY})
+    );
+}
+async fn binary_frame<R: AsyncRead + Unpin>(read: &mut BufReader<R>, expected: &[u8]) -> Value {
+    let message = tokio::time::timeout(Duration::from_secs(5), framing::read_local(read, true))
+        .await
+        .unwrap()
+        .unwrap();
+    let framing::LocalMessage::BinaryFrame { meta, payload } = message else {
+        panic!("expected a local binary frame");
+    };
+    assert!(meta.get("data").is_none() && meta.get("png").is_none());
+    assert_eq!(payload, expected);
+    meta
 }
 async fn read_value<R: AsyncRead + Unpin>(read: &mut BufReader<R>) -> Value {
     tokio::time::timeout(Duration::from_secs(5), framing::line(read))
@@ -247,6 +284,87 @@ fn config(root: &std::path::Path, name: &str, publisher: std::path::PathBuf) -> 
         name: name.into(),
         device_id: None,
         bulk_agent: None,
+    }
+}
+
+#[tokio::test]
+async fn publisher_negotiates_per_connection_and_preserves_h264_and_rwp_sequence() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("publisher.sock");
+    let listener = ipc::bind(&path).unwrap();
+    let state = paneferry_windows::State::new("fixture".into(), true);
+    let frames = video_frames();
+    // Reopen the same session without enabling binary on the second pipe.
+    for binary in [true, false] {
+        let (viewer, publisher) = tokio::join!(LocalStream::connect(&path), listener.accept());
+        let system = Box::new(Fixture {
+            observed: Arc::default(),
+            attached: false,
+            next: 0,
+            frames: frames.clone(),
+        });
+        let publish = paneferry_windows::client(publisher.unwrap().0, state.clone(), false, system);
+        let receive = async {
+            let (mut rd, mut wr) = handshake(viewer.unwrap()).await;
+            if binary {
+                enable_binary(&mut rd, &mut wr).await;
+                enable_binary(&mut rd, &mut wr).await;
+            }
+            send(&mut wr, json!({"type":"window.list"})).await;
+            let list = read_value(&mut rd).await;
+            assert_eq!(list["type"], "window.list");
+            assert_eq!(list["seq"], 2);
+            send(
+                &mut wr,
+                json!({"type":"video.enable","codec":"h264","feedback":true}),
+            )
+            .await;
+            let ready = read_value(&mut rd).await;
+            assert_eq!(ready["type"], "video.ready");
+            assert_eq!(ready["seq"], 3);
+            send(
+                &mut wr,
+                json!({"type":"app.launch","app_id":list["windows"][0]["id"],
+                "request_id":"local-fixture","backend":"native"}),
+            )
+            .await;
+            let started = read_value(&mut rd).await;
+            assert_eq!(started["type"], "session.started");
+            assert_eq!(started["seq"], 4);
+            let created = read_value(&mut rd).await;
+            assert_eq!(created["type"], "window.created");
+            assert_eq!(created["seq"], 5);
+            for (index, data) in frames.iter().take(2).enumerate() {
+                let meta = if binary {
+                    binary_frame(&mut rd, data).await
+                } else {
+                    let mut legacy = read_value(&mut rd).await;
+                    assert_eq!(
+                        legacy.as_object_mut().unwrap().remove("data"),
+                        Some(json!(STANDARD.encode(data)))
+                    );
+                    legacy
+                };
+                assert_eq!(
+                    meta,
+                    json!({
+                        "version":1,"type":"frame","session_id":started["session_id"],"seq":index+6,
+                        "window_id":1,"geometry_revision":1,"codec":"h264","color":"420",
+                        "width":640,"height":480,"encoded_width":640,"encoded_height":480,
+                        "stream_id":1,"key_frame":index == 0,"frame_id":index+1
+                    })
+                );
+            }
+            send(&mut wr, json!({"type":"session.detach"})).await;
+            // Keep the pipe alive until the publisher has consumed detach.
+            (rd, wr)
+        };
+        let (result, _pipe) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(publish, receive)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
     }
 }
 
@@ -386,6 +504,7 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
     assert_eq!(observed().lock().unwrap().fps, 60);
     let frame = read(&mut rd, "frame").await;
     assert_eq!(frame["key_frame"], true);
+    assert_eq!(frame["data"], STANDARD.encode(&video_frames()[0]));
     assert!(frame["frame_id"].as_u64().unwrap() > 0);
     send(
         &mut wr,
@@ -444,6 +563,7 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
     send(&mut wr, json!({"type":"video.configure","max_fps":60})).await;
     wait_for(|| observed().lock().unwrap().fps == 60).await;
     let (mut second_read, mut second_write) = handshake(connect(&route).await).await;
+    enable_binary(&mut second_read, &mut second_write).await;
     send(
         &mut second_write,
         json!({"type":"video.enable","codec":"h264"}),
@@ -514,11 +634,19 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
         json!({"type":"session.resume","session_id":session}),
     )
     .await;
-    assert_eq!(
-        read(&mut second_read, "session.snapshot").await["session_id"],
-        session
-    );
-    assert_eq!(read(&mut second_read, "frame").await["key_frame"], true);
+    let resumed = read(&mut second_read, "session.snapshot").await;
+    assert_eq!(resumed["session_id"], session);
+    // The paired QUIC services independently upgrade both local hops. Check
+    // every IDR and dependent frame byte-for-byte before the final control.
+    for (index, data) in video_frames().iter().enumerate() {
+        let frame = binary_frame(&mut second_read, data).await;
+        assert_eq!(frame["session_id"], session);
+        assert_eq!(frame["key_frame"], index == 0);
+        assert_eq!(
+            frame["seq"],
+            resumed["seq"].as_u64().unwrap() + index as u64 + 1
+        );
+    }
     assert_eq!(observed().lock().unwrap().input.len(), 4); // No replay after reconnect.
     let endpoint = paneferry_transport::Target {
         socket: route.clone(),

@@ -1,11 +1,14 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use paneferry_backend_windows::{input, Input};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum Request {
+    #[serde(rename = "local.binary_frame.enable")]
+    LocalBinaryFrameEnable,
     #[serde(rename = "audio.subscribe")]
     Audio,
     #[serde(rename = "node.info")]
@@ -101,12 +104,33 @@ fn yes() -> bool {
 fn scale() -> u8 {
     1
 }
+
+// Video only flows out of the publisher. Even on an upgraded connection the
+// request side remains bounded JSON Lines, including the initial hello.
+pub async fn read(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
+    let first = *reader
+        .fill_buf()
+        .await?
+        .first()
+        .context("connection closed")?;
+    ensure!(first != 0, "unexpected binary request");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        paneferry_network::framing::line_limit(reader, 64 * 1024),
+    )
+    .await?
+}
+
 pub fn parse(mut value: Value) -> Result<Request> {
     ensure!(value["version"] == 1, "invalid_request");
-    value
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("invalid_request"))?
-        .remove("version");
+    let fields = value.as_object_mut().context("invalid_request")?;
+    fields.remove("version");
+    // Serde's internally tagged unit variants otherwise ignore extra fields.
+    if fields.get("type").and_then(Value::as_str)
+        == Some(paneferry_protocol::LOCAL_BINARY_FRAME_ENABLE)
+    {
+        ensure!(fields.len() == 1, "invalid_request");
+    }
     let request = serde_json::from_value(value).map_err(|_| anyhow::anyhow!("invalid_request"))?;
     // The native GPU atlas shader currently publishes v1/v2 only. Do not
     // accept a newly parsed protocol enum without the corresponding shader.
@@ -195,6 +219,42 @@ impl Request {
 mod tests {
     use super::*;
     use paneferry_backend_windows::color::ColorMode;
+    #[test]
+    fn binary_enable_requires_the_exact_local_handshake() {
+        let enable = serde_json::json!({"version":1,"type":"local.binary_frame.enable"});
+        assert!(matches!(
+            parse(enable.clone()).unwrap(),
+            Request::LocalBinaryFrameEnable
+        ));
+        for (key, value) in [
+            ("version", serde_json::json!(2)),
+            ("type", serde_json::json!("local.binary_frame.ready")),
+            ("seq", serde_json::json!(1)),
+            ("session_id", serde_json::json!("")),
+            ("data", Value::Null),
+        ] {
+            let mut bad = enable.clone();
+            bad[key] = value;
+            assert!(parse(bad).is_err(), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_requests_fail_on_the_first_byte_and_controls_keep_their_limit() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(8);
+        writer.write_all(&[0]).await.unwrap();
+        let mut input = tokio::io::BufReader::new(reader);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), read(&mut input))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let oversized = format!("{{}}{}\n", " ".repeat(64 * 1024 - 2));
+        assert!(read(&mut oversized.as_bytes()).await.is_err());
+    }
+
     #[test]
     fn feedback_timing_is_optional_bounded_and_strict() {
         let legacy = serde_json::json!({"version":1,"type":"video.feedback","frame_id":7});

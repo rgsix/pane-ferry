@@ -6,6 +6,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use paneferry_backend_windows::{Geometry, Target, WindowSystem};
 use paneferry_network::framing;
 use paneferry_platform::ipc::{self, LocalListener, LocalStream};
+use paneferry_protocol::{
+    LOCAL_BINARY_FRAME_CAPABILITY, LOCAL_BINARY_FRAME_MAX_PAYLOAD, LOCAL_BINARY_FRAME_READY,
+};
 use request::Request;
 use serde_json::{json, Value};
 use std::{
@@ -104,6 +107,7 @@ struct Client {
     system: Box<dyn WindowSystem>,
     session: Option<(String, Target)>,
     video: bool,
+    binary_frames: bool,
     color: paneferry_backend_windows::color::ColorMode,
     fps: u32,
     flow: video_flow::VideoFlow,
@@ -154,7 +158,23 @@ impl Client {
         let desktop = self.session.as_ref().is_some_and(|s| s.1.monitor.is_some());
         json!({"window_id":1,"parent_id":null,"title":g.title,"role":if desktop {"desktop"} else {"toplevel"},"surface_type":if desktop {"desktop"} else {"window"},"x":0,"y":0,"width":g.width,"height":g.height,"visible":g.visible,"scale_factor":1,"geometry_revision":self.revision})
     }
-    async fn send<W: AsyncWrite + Unpin>(&mut self, write: &mut W, mut value: Value) -> Result<()> {
+    async fn enable_binary_frames<W: AsyncWrite + Unpin>(&mut self, write: &mut W) -> Result<()> {
+        // This local handshake has no RWP sequence or session. The same writer
+        // completes and flushes the ready line before any new frame can start.
+        let ready = json!({"version":1,"type":LOCAL_BINARY_FRAME_READY});
+        tokio::time::timeout(Duration::from_secs(5), framing::json(write, &ready)).await??;
+        self.binary_frames = true;
+        Ok(())
+    }
+    async fn send<W: AsyncWrite + Unpin>(&mut self, write: &mut W, value: Value) -> Result<()> {
+        self.send_event(write, value, None).await
+    }
+    async fn send_event<W: AsyncWrite + Unpin>(
+        &mut self,
+        write: &mut W,
+        mut value: Value,
+        payload: Option<&[u8]>,
+    ) -> Result<()> {
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -165,8 +185,15 @@ impl Client {
             value["session_id"] = json!(self.session.as_ref().map(|s| s.0.as_str()).unwrap_or(""));
         }
         let _timing = paneferry_backend_windows::metrics::span("publisher.ipc_send");
-        tokio::time::timeout(Duration::from_secs(5), framing::json(write, &value)).await??;
-        Ok(())
+        tokio::time::timeout(Duration::from_secs(5), async {
+            match payload {
+                // The shared async writer uses local_frame::encode_prefix and
+                // writes the borrowed H.264 bytes directly after the metadata.
+                Some(data) => framing::write_local_binary_frame(write, &value, data).await,
+                None => framing::json(write, &value).await,
+            }
+        })
+        .await?
     }
     fn attach(&mut self, id: &str) -> Result<()> {
         self.shared()?;
@@ -656,9 +683,25 @@ impl Client {
                 return Ok(());
             }
             self.publish_geometry(write, geometry).await?;
-            ensure!(frame.data.len() <= 12 * 1024 * 1024, "capture_failed");
+            ensure!(
+                (1..=LOCAL_BINARY_FRAME_MAX_PAYLOAD).contains(&frame.data.len()),
+                "capture_failed"
+            );
+            let (encoded_width, encoded_height) =
+                self.color.dimensions(frame.width, frame.height)?;
             let frame_id = self.flow.sent(std::time::Instant::now());
-            self.send(write,json!({"type":"frame","window_id":1,"geometry_revision":self.revision,"codec":"h264","width":frame.width,"height":frame.height,"color":self.color,"encoded_width":self.color.dimensions(frame.width,frame.height)?.0,"encoded_height":self.color.dimensions(frame.width,frame.height)?.1,"stream_id":frame.stream_id,"key_frame":frame.key_frame,"frame_id":frame_id,"data":STANDARD.encode(frame.data)})).await?;
+            let mut meta = json!({
+                "type":"frame","window_id":1,"geometry_revision":self.revision,"codec":"h264",
+                "width":frame.width,"height":frame.height,"color":self.color,
+                "encoded_width":encoded_width,"encoded_height":encoded_height,
+                "stream_id":frame.stream_id,"key_frame":frame.key_frame,"frame_id":frame_id,
+            });
+            if self.binary_frames {
+                self.send_event(write, meta, Some(&frame.data)).await?;
+            } else {
+                meta["data"] = Value::String(STANDARD.encode(frame.data));
+                self.send(write, meta).await?;
+            }
         }
         Ok(())
     }
@@ -707,7 +750,7 @@ pub async fn client(
     let hello = tokio::select! {
         biased;
         _ = stopping.wait_for(|stop| *stop) => return Ok(()),
-        result = tokio::time::timeout(Duration::from_secs(10), framing::line_limit(&mut read, 64 * 1024)) => result??,
+        result = tokio::time::timeout(Duration::from_secs(10), request::read(&mut read)) => result??,
     };
     ensure!(
         hello == json!({"type":"hello","version":1}),
@@ -719,6 +762,7 @@ pub async fn client(
         system,
         session: None,
         video: false,
+        binary_frames: false,
         color: Default::default(),
         fps: 30,
         flow: video_flow::VideoFlow::default(),
@@ -727,12 +771,22 @@ pub async fn client(
         revision: 0,
         video_epoch: 0,
     };
-    client.send(&mut write,json!({"type":"hello","capabilities":["audio.system.opus.v1","native.h264","video.color.444-atlas-v1","video.color.444-atlas-v2","video.keyframe","video.qos","video.feedback.timing.v1","platform.windows","display.extension.receive.v1","desktop.list","desktop.start","node.info","input.key.logical","input.text.commit","clipboard.remote-only","window.list","session.list","session.resume"],"video_max_fps":paneferry_protocol::MAX_VIDEO_FPS})).await?;
+    client.send(&mut write, json!({
+        "type":"hello",
+        "capabilities":[
+            LOCAL_BINARY_FRAME_CAPABILITY,"audio.system.opus.v1","native.h264",
+            "video.color.444-atlas-v1","video.color.444-atlas-v2","video.keyframe",
+            "video.qos","video.feedback.timing.v1","platform.windows","display.extension.receive.v1",
+            "desktop.list","desktop.start","node.info","input.key.logical","input.text.commit",
+            "clipboard.remote-only","window.list","session.list","session.resume",
+        ],
+        "video_max_fps":paneferry_protocol::MAX_VIDEO_FPS
+    })).await?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
     // Dedicated reader preserves partially read JSON when a capture timer fires.
     let _reader = Reader(tokio::spawn(async move {
         loop {
-            let result = framing::line_limit(&mut read, 64 * 1024).await;
+            let result = request::read(&mut read).await;
             let failed = result.is_err();
             if tx
                 .send(result.map(|value| (value, std::time::Instant::now())))
@@ -762,6 +816,11 @@ pub async fn client(
                     paneferry_backend_windows::metrics::sample("input.dispatch_delay",received.elapsed());
                 }
                 let result=match request::parse(value){
+                    Ok(Request::LocalBinaryFrameEnable) => {
+                        // A failed partial write must terminate this stream.
+                        client.enable_binary_frames(&mut write).await?;
+                        continue;
+                    }
                     Ok(Request::Audio) if client.session.is_none() && !client.video => {
                         client.shared()?;
                         return audio::serve(&client.state, &mut rx, &mut write).await;
@@ -908,6 +967,7 @@ mod geometry_tests {
             system: Box::new(system),
             session: Some(("fixture".into(), target)),
             video: true,
+            binary_frames: false,
             color: ColorMode::Full,
             fps: 60,
             flow: video_flow::VideoFlow::default(),
@@ -1033,7 +1093,42 @@ mod geometry_tests {
         verify_geometry_race(false, true).await;
         verify_geometry_race(true, true).await;
     }
-    async fn verify_geometry_race(layout_only: bool, stale_frame: bool) {
+
+    #[tokio::test]
+    async fn ready_switches_a_pending_capture_without_reordering_geometry() {
+        let (mut client, _) = resizing_client(false, false);
+        let mut output = Vec::new();
+        let task = client.begin_tick(&mut output).await.unwrap().unwrap();
+        assert!(output.is_empty());
+        client.enable_binary_frames(&mut output).await.unwrap();
+        assert_eq!(output.last(), Some(&b'\n'));
+        assert_eq!(client.sequence, 0);
+        client
+            .finish_tick(&mut output, task.await.unwrap())
+            .await
+            .unwrap();
+
+        let mut input = output.as_slice();
+        assert_eq!(
+            framing::line(&mut input).await.unwrap(),
+            json!({"version":1,"type":LOCAL_BINARY_FRAME_READY})
+        );
+        let geometry = framing::line(&mut input).await.unwrap();
+        assert_eq!(geometry["type"], "window.metadata");
+        assert_eq!(geometry["seq"], 1);
+        assert_eq!(&input[..4], b"\0PFB");
+        let framing::LocalMessage::BinaryFrame { meta, payload } =
+            framing::read_local(&mut input, true).await.unwrap()
+        else {
+            panic!("expected a binary frame after ready");
+        };
+        assert_eq!(meta["seq"], 2);
+        assert_eq!(meta["geometry_revision"], geometry["geometry_revision"]);
+        assert_eq!(payload, [0, 0, 0, 1, 0x65]);
+        assert!(input.is_empty(), "no newline follows a binary frame");
+    }
+
+    fn resizing_client(layout_only: bool, stale_frame: bool) -> (Client, Arc<AtomicUsize>) {
         let keyframes = Arc::new(AtomicUsize::new(0));
         let target = Target {
             monitor: None,
@@ -1053,12 +1148,13 @@ mod geometry_tests {
             keyframes: keyframes.clone(),
         };
         let geometry = system.geometry(&target).unwrap();
-        let mut client = Client {
+        let client = Client {
             id: uuid::Uuid::new_v4(),
             state: State::new("test".into(), true),
             system: Box::new(system),
             session: Some(("session".into(), target)),
             video: true,
+            binary_frames: false,
             color: Default::default(),
             fps: 30,
             flow: video_flow::VideoFlow::default(),
@@ -1067,6 +1163,11 @@ mod geometry_tests {
             revision: 1,
             video_epoch: 0,
         };
+        (client, keyframes)
+    }
+
+    async fn verify_geometry_race(layout_only: bool, stale_frame: bool) {
+        let (mut client, keyframes) = resizing_client(layout_only, stale_frame);
         let mut output = Vec::new();
         client.tick(&mut output).await.unwrap();
         if stale_frame {
