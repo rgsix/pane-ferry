@@ -211,33 +211,50 @@ fn clean_stale_sockets(socket: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn request_shutdown(socket: &Path) -> Result<libc::pid_t, String> {
+// None means the peer became busy after our first observation. Keep serving
+// through the existing socket instead of retrying the shutdown on every poll.
+fn request_shutdown(socket: &Path) -> Result<Option<libc::pid_t>, String> {
     let mut connection = connect(socket)?;
     // Only the kernel's peer identity on this connection may identify a signal target.
     let pid = peer_pid(connection.get_ref())?;
     let reply = request(&mut connection, json!({"type":"node.shutdown"}))?;
+    if reply["type"] == "error" && reply["code"] == "session_controlled" {
+        return Ok(None);
+    }
     if reply["type"] == "error" && reply["code"] == "invalid_request" {
         // Old nodes don't implement shutdown. Recheck idleness on the very same
         // connection and never escalate a busy response or a transport failure.
         let info = request(&mut connection, json!({"type":"node.info"}))?;
-        if info["type"] != "node.info"
-            || !idle(&info)
-            || info.get("bundle_path").is_some()
-            || !is_node_executable(pid)
-        {
+        if info["type"] != "node.info" || info.get("bundle_path").is_some() {
             return Err("未能安全停止旧版本的本机共享组件。".into());
         }
-        if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+        if !idle(&info) {
+            return Ok(None);
+        }
+        // Legacy session_count excludes display extensions. A query for an
+        // unrelated peer reports "busy" while a display belongs to anyone else.
+        if info["display_extension_source"] == true {
+            let display = request(
+                &mut connection,
+                json!({"type":"display.extension.local", "peer_id":uuid::Uuid::nil().to_string()}),
+            )?;
+            if display["type"] != "display.extension.status" || display["state"] != "idle" {
+                return Ok(None);
+            }
+        }
+        if !is_node_executable(pid) || unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
             return Err("旧版本的本机共享组件未能退出。".into());
         }
     } else if reply["type"] != "node.stopping" {
         return Err("本机共享组件正在使用中。".into());
     }
-    Ok(pid)
+    Ok(Some(pid))
 }
 
-fn stop_running(socket: &Path) -> Result<(), String> {
-    let pid = request_shutdown(socket)?;
+fn stop_running(socket: &Path) -> Result<bool, String> {
+    let Some(pid) = request_shutdown(socket)? else {
+        return Ok(false);
+    };
     let deadline = Instant::now() + Duration::from_millis(2500);
     while Instant::now() < deadline {
         // A graceful node unlinks its listeners before closing the instance lock.
@@ -246,7 +263,7 @@ fn stop_running(socket: &Path) -> Result<(), String> {
             && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
             && clean_stale_sockets(socket).is_ok()
         {
-            return Ok(());
+            return Ok(true);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -314,10 +331,9 @@ impl Lifecycle {
         if !bundle.join("Contents/MacOS/PaneFerryNode").is_file() {
             return Err("缺少本机共享组件。".into());
         }
-        if running {
-            stop_running(&socket)?;
+        if !running || stop_running(&socket)? {
+            launch(&bundle, &socket)?;
         }
-        launch(&bundle, &socket)?;
         self.synced = true;
         Ok(socket)
     }
@@ -480,16 +496,26 @@ mod tests {
 
     #[test]
     fn shutdown_accepts_only_an_ack_or_a_verified_idle_legacy_peer() {
-        for (reply, legacy_sessions) in [
-            (json!({"type":"node.stopping"}), None),
-            (json!({"type":"error","code":"session_controlled"}), None),
-            (json!({"type":"error","code":"invalid_request"}), Some(1)),
-            (json!({"type":"error","code":"invalid_request"}), Some(0)),
+        let legacy = || json!({"type":"error","code":"invalid_request"});
+        for (reply, legacy_sessions, display) in [
+            (json!({"type":"node.stopping"}), None, None),
+            (
+                json!({"type":"error","code":"session_controlled"}),
+                None,
+                None,
+            ),
+            (legacy(), Some(1), None),
+            (legacy(), Some(0), None),
+            (legacy(), Some(0), Some("busy")),
+            (legacy(), Some(0), Some("idle")),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let socket = dir.path().join("management.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             let acknowledged = reply["type"] == "node.stopping";
+            let busy = reply["code"] == "session_controlled"
+                || legacy_sessions == Some(1)
+                || display == Some("busy");
             let server = std::thread::spawn(move || {
                 let mut stream = BufReader::new(listener.accept().unwrap().0);
                 let mut responses =
@@ -497,16 +523,23 @@ mod tests {
                 if let Some(count) = legacy_sessions {
                     responses.push((
                         "node.info",
-                        json!({"type":"node.info","session_count":count}),
+                        json!({"type":"node.info","session_count":count, "display_extension_source":display.is_some()}),
+                    ));
+                }
+                if let Some(state) = display {
+                    responses.push((
+                        "display.extension.local",
+                        json!({"type":"display.extension.status","state":state}),
                     ));
                 }
                 for (kind, response) in responses {
                     let mut line = String::new();
                     stream.read_line(&mut line).unwrap();
-                    assert_eq!(
-                        serde_json::from_str::<Value>(&line).unwrap(),
-                        json!({"type":kind,"version":1})
-                    );
+                    let mut expected = json!({"type":kind,"version":1});
+                    if kind == "display.extension.local" {
+                        expected["peer_id"] = json!(uuid::Uuid::nil().to_string());
+                    }
+                    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
                     writeln!(stream.get_mut(), "{response}").unwrap();
                 }
                 assert_eq!(stream.read(&mut [0]).unwrap(), 0);
@@ -515,7 +548,8 @@ mod tests {
             // an idle legacy node it must never be sent SIGTERM.
             let result = request_shutdown(&socket);
             server.join().unwrap();
-            assert_eq!(result.is_ok(), acknowledged);
+            assert_eq!(matches!(result, Ok(Some(_))), acknowledged);
+            assert_eq!(matches!(result, Ok(None)), busy);
         }
     }
 
