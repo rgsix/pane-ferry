@@ -83,12 +83,35 @@ export function spsInfo(nal:Uint8Array) {
   if(!dimensions(width,height)||w>4096||h>4096||references>16||w*h*1.5*(references+1)>128*1024*1024)throw Error('invalid_sps');
   return {width,height,codec:`avc1.${[profile,constraint,level].map(v=>v.toString(16).padStart(2,'0')).join('')}`};
 }
-export function inspectFrame(event:Record<string,unknown>,window:RemoteWindow,needsKey:boolean) {
+const ipcDecoder = new TextDecoder("utf-8", { fatal: true });
+export function decodeIpcEvent(raw: ArrayBuffer | Uint8Array | null | undefined):
+  { event: Record<string, unknown>; payload?: Uint8Array } | null {
+  if (raw == null || raw.byteLength === 0) return null;
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  if (bytes.byteLength < 4) throw Error("invalid_ipc");
+  const metaLen = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, false);
+  const end = 4 + metaLen;
+  if (metaLen < 1 || end > bytes.byteLength) throw Error("invalid_ipc");
+  const event = JSON.parse(ipcDecoder.decode(bytes.subarray(4, end)));
+  if (!event || typeof event !== "object" || Array.isArray(event)) throw Error("invalid_ipc");
+  return end < bytes.byteLength ? { event, payload: bytes.subarray(end) } : { event };
+}
+
+export function inspectFrame(event:Record<string,unknown>,window:RemoteWindow,needsKey:boolean,payload?:Uint8Array) {
   if(event.geometry_revision!==window.geometry_revision)return null;
-  if(event.codec!=='h264'||event.width!==window.width||event.height!==window.height||!Number.isSafeInteger(event.stream_id)||Number(event.stream_id)<=0||typeof event.key_frame!=='boolean'||typeof event.data!=='string'||event.data.length>16*1024*1024)throw Error('invalid_video');
+  if(event.codec!=='h264'||event.width!==window.width||event.height!==window.height||!Number.isSafeInteger(event.stream_id)||Number(event.stream_id)<=0||typeof event.key_frame!=='boolean')throw Error('invalid_video');
   const ew=window.width+window.width%2,eh=window.height+window.height%2;
   if(event.encoded_width!==ew||event.encoded_height!==eh)throw Error('invalid_video');
-  const data=Uint8Array.from(atob(event.data),c=>c.charCodeAt(0));
+  let data: Uint8Array;
+  if (payload !== undefined) {
+    if (event.data !== undefined || event.png !== undefined) throw Error('invalid_video');
+    data = payload;
+  } else {
+    if (typeof event.data !== 'string' || event.data.length > 16*1024*1024) throw Error('invalid_video');
+    const decoded = atob(event.data);
+    data = new Uint8Array(decoded.length);
+    for (let i = 0; i < decoded.length; i++) data[i] = decoded.charCodeAt(i);
+  }
   if(!data.length||data.length>12*1024*1024)throw Error('invalid_video');
   const units=annexB(data),sps=units.filter(n=>(n[0]&31)===7);
   let codec:string|undefined;

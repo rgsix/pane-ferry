@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import * as core from "../src/receiver-core.ts";
+import { ipcEvent } from "./ipc-fixture.ts";
 
 // Exercise the actual receiver loop with deferred WebCodecs probes. Keep the
 // packet validation and the real Annex B fixture used by the receiver tests.
@@ -61,17 +62,26 @@ async function receiver() {
   await settle();
   return {
     calls, probes, decoders, timers,
+    async control(event) { frames.shift()(ipcEvent(event)); await settle(); },
     select(id) { get("members").value = String(id); get("members").onchange(); },
     async push(id, index = 0) {
       assert.ok(frames.length, "receiver should be waiting for the next frame");
-      frames.shift()({
+      frames.shift()(ipcEvent({
         ...windows[id - 1], type: "frame", codec: "h264", stream_id: 1, key_frame: index === 0,
-        encoded_width: 640, encoded_height: 480, data: fixture.frames[index],
-      });
+        encoded_width: 640, encoded_height: 480,
+      }, fixture.frames[index]));
       await settle();
     },
   };
 }
+
+test("application controls without video payloads keep the receiver connected", async () => {
+  const view = await receiver();
+  await view.control({ type: "error", code: "input_focus_required" });
+  assert.ok(!view.calls.includes("receiver_disconnect"));
+  await view.push(1);
+  assert.equal(view.probes.length, 1);
+});
 
 test("a decoder probe for a previous selection cannot initialize or disconnect the current window", async () => {
   for (const outcome of ["supported", "unsupported", "rejected", "reselected"]) {
@@ -110,4 +120,51 @@ test("switching while a decoder is backpressured discards delayed frames and old
   assert.ok(!view.calls.includes("receiver_disconnect"));
   await view.push(2);
   assert.equal(view.probes.length, 1);
+});
+
+test("the display accepts raw frames, retires the decoder on reconnect and stops on an empty body", async () => {
+  const source = await readFile(new URL("../src/display.ts", import.meta.url), "utf8");
+  const js = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const picture = ticket => ipcEvent({
+    type: "frame", ticket, window_id: 1, codec: "h264", stream_id: 1, key_frame: true,
+    width: 640, height: 480, geometry_revision: 1, encoded_width: 640, encoded_height: 480,
+  }, fixture.frames[0]);
+  const first = picture(1), second = picture(2);
+  const events = [first, ipcEvent({ type: "reconnecting" }), second, new ArrayBuffer(0)];
+  const buffers = [], notices = [], decoders = [];
+  const status = {};
+  const canvas = { getContext: () => ({ drawImage() {} }) };
+  const root = { querySelector: selector => selector === "canvas" ? canvas : selector === "button" ? {} : status };
+  const invoke = async (name, args) => {
+    if (name === "display_notice") return notices.push(args.notice.kind);
+    assert.equal(name, "display_next");
+    assert.ok(events.length, "no further pulls after the empty body");
+    return events.shift();
+  };
+  class Decoder {
+    static async isConfigSupported() { return { supported: true }; }
+    constructor({ output }) { this.output = output; decoders.push(this); }
+    configure() { this.state = "configured"; }
+    close() { this.state = "closed"; }
+    decode(chunk) {
+      buffers.push(chunk.data.buffer);
+      this.output({ timestamp: chunk.timestamp, displayWidth: 640, displayHeight: 480, close() {} });
+    }
+  }
+  const imports = { "@tauri-apps/api/core": { invoke }, "./receiver-core": core, "./display.css": {} };
+  runInNewContext(js, {
+    exports: {}, require: id => imports[id], clearTimeout, window: { addEventListener() {} },
+    document: { querySelector: () => root }, VideoDecoder: Decoder,
+    EncodedVideoChunk: class { constructor(fields) { Object.assign(this, fields); } },
+  });
+  await settle();
+  assert.equal(events.length, 0);
+  assert.deepEqual(notices, ["painted", "painted"]);
+  assert.equal(decoders.length, 2);
+  assert.equal(decoders[0].state, "closed");
+  assert.match(status.textContent, /重连/);
+  assert.equal(buffers[0], first);
+  assert.equal(buffers[1], second);
 });

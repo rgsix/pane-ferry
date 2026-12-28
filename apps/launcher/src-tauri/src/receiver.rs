@@ -24,6 +24,7 @@ use tokio::{
 struct Connection {
     reader: AsyncMutex<BufReader<ReadHalf<LocalStream>>>,
     writer: AsyncMutex<WriteHalf<LocalStream>>,
+    binary_frames: bool,
     windows: Mutex<HashSet<u64>>,
     stop: watch::Sender<bool>,
 }
@@ -227,6 +228,7 @@ pub async fn open(label: &str, selected_fps: Option<u8>) -> Result<Value, String
         if hello["type"] != "hello" || !capabilities.iter().any(|c| c == "native.h264") {
             return Err("远端不支持 H.264 接收。".into());
         }
+        let binary_frames = local_rpc::negotiate_binary_frames(&mut input, &mut output, &hello).await?;
         let qos = capabilities.iter().any(|c| c == "video.qos");
         let max_fps = (fps as u64).min(hello["video_max_fps"].as_u64().filter(|n| (1..=90).contains(n)).unwrap_or(90));
         let mut enable = json!({"type":"video.enable","version":1,"codec":"h264"});
@@ -250,7 +252,10 @@ pub async fn open(label: &str, selected_fps: Option<u8>) -> Result<Value, String
         let ids: HashSet<u64> = windows.iter().filter_map(|w| w["window_id"].as_u64().filter(|id| *id > 0)).collect();
         if ids.len() != windows.len() { return Err("窗口目录无效。".into()); }
         let (stop, _) = watch::channel(false);
-        let connection = Arc::new(Connection { reader: AsyncMutex::new(input), writer: AsyncMutex::new(output), windows: Mutex::new(ids), stop });
+        let connection = Arc::new(Connection {
+            reader: AsyncMutex::new(input), writer: AsyncMutex::new(output),
+            binary_frames, windows: Mutex::new(ids), stop,
+        });
         let mut entries = entries().lock_recover();
         let entry = entries.get_mut(label).filter(|e| e.epoch == epoch).ok_or("连接已失效。")?;
         entry.connection = Some(connection);
@@ -258,19 +263,39 @@ pub async fn open(label: &str, selected_fps: Option<u8>) -> Result<Value, String
     }).await.map_err(|_| "连接超时，请稍后重试。".to_string())?;
     result
 }
-pub async fn next(label: &str, epoch: u64) -> Result<Value, String> {
+pub async fn next(label: &str, epoch: u64) -> Result<Vec<u8>, String> {
     let (connection, session) = connection(label, epoch)?;
     let mut stopped = connection.stop.subscribe();
+    let mut reader = connection.reader.lock().await;
     if *stopped.borrow() {
         return Err("连接已关闭。".into());
     }
-    let value = tokio::select! {
+    let message = tokio::select! {
         _ = stopped.changed() => return Err("连接已关闭。".into()),
-        value = async {
-            let mut reader = connection.reader.lock().await;
-            local_rpc::read(&mut *reader).await
-        } => value?,
+        result = local_rpc::read_message(&mut *reader, connection.binary_frames) => result,
     };
+    let result = message.and_then(|msg| encode_event(&connection, &session, msg));
+    if result.is_err() {
+        // A malformed or partial record cannot be resynchronized. Only retire
+        // this epoch, even if a replacement connection has already opened.
+        connection.stop.send_replace(true);
+        if let Some(entry) = entries()
+            .lock_recover()
+            .get_mut(label)
+            .filter(|e| e.epoch == epoch)
+        {
+            entry.connection = None;
+        }
+    }
+    result
+}
+
+fn encode_event(
+    connection: &Connection,
+    session: &str,
+    message: local_rpc::LocalMessage,
+) -> Result<Vec<u8>, String> {
+    let value = message.meta();
     if value["version"] != 1
         || (value["session_id"] != session
             && !(value["type"] == "error" && value["session_id"] == ""))
@@ -290,7 +315,7 @@ pub async fn next(label: &str, epoch: u64) -> Result<Value, String> {
             connection.windows.lock_recover().remove(&id);
         }
     }
-    Ok(value)
+    local_rpc::encode_ipc_message(message)
 }
 pub async fn send(label: &str, epoch: u64, mut body: Value) -> Result<(), String> {
     let (connection, _) = connection(label, epoch)?;

@@ -1,6 +1,9 @@
 use super::*;
 use crate::screen_extension::slot::Slot;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use paneferry_platform::ipc::{self, LocalListener};
+use paneferry_protocol::{local_frame, LOCAL_BINARY_FRAME_CAPABILITY};
+use tokio::io::AsyncWriteExt;
 
 const OFFER: &str = "dc6459dc-b889-4f24-90e6-7f5c78d4ab74";
 const SOURCE: &str = "display.extension.source.v1";
@@ -86,11 +89,14 @@ async fn run(driver: Driver) -> bool {
     stopped.failed
 }
 
-async fn next(display: &Receiver) -> Value {
-    timeout(Duration::from_secs(3), display.next())
+async fn next(display: &Receiver, expected: &[u8]) -> Value {
+    let bytes = timeout(Duration::from_secs(3), display.next())
         .await
-        .unwrap()
-        .unwrap()
+        .unwrap();
+    let (event, payload) = local_rpc::unpack_ipc(&bytes);
+    assert!(event.get("data").is_none());
+    assert_eq!(payload, expected);
+    event
 }
 
 #[tokio::test]
@@ -103,7 +109,7 @@ async fn anonymous_platform_reconnects_after_lost_snapshot_and_picture_then_rele
     assert!(uuid::Uuid::parse_str(identity).is_ok());
     assert_eq!(attach["attempt"], 1);
     drop(first);
-    assert_eq!(next(&display).await["type"], "reconnecting");
+    assert_eq!(next(&display, &[]).await, json!({"type":"reconnecting"}));
     assert_eq!(display.phase(), "reconnecting");
 
     for attempt in [2, 3] {
@@ -113,7 +119,7 @@ async fn anonymous_platform_reconnects_after_lost_snapshot_and_picture_then_rele
         assert_eq!(again["attempt"], attempt);
         source.write(snapshot()).await;
         source.write(frame(u64::MAX)).await;
-        let first = next(&display).await;
+        let first = next(&display, &[0]).await;
         let ticket = first["ticket"].as_u64().unwrap();
         assert!(first.get("session_id").is_none() && first.get("frame_id").is_none());
         assert_eq!(display.phase(), "reconnecting");
@@ -132,11 +138,11 @@ async fn anonymous_platform_reconnects_after_lost_snapshot_and_picture_then_rele
         );
         assert_eq!(display.phase(), "active");
         source.write(frame(u64::MAX - 1)).await;
-        let changed = next(&display).await;
+        let changed = next(&display, &[0]).await;
         assert_ne!(first["stream_id"], changed["stream_id"]);
         if attempt == 2 {
             drop(source);
-            assert_eq!(next(&display).await["type"], "reconnecting");
+            assert_eq!(next(&display, &[]).await["type"], "reconnecting");
         } else {
             display.close(false);
             let mut control = Source::accept(&listener, CAPS).await;
@@ -150,7 +156,7 @@ async fn anonymous_platform_reconnects_after_lost_snapshot_and_picture_then_rele
         }
     }
     assert!(!task.await.unwrap());
-    assert!(display.next().await.is_none());
+    assert!(display.next().await.is_empty());
 }
 
 #[tokio::test]
@@ -164,7 +170,16 @@ async fn consecutive_h264_frames_keep_one_stream_and_ack_the_original_frame_ids(
     assert!(frames.len() >= 3);
     let (_dir, listener, display, driver) = setup();
     let task = tokio::spawn(run(driver));
-    let mut source = Source::accept(&listener, CAPS).await;
+    let mut caps = CAPS.to_vec();
+    caps.push(LOCAL_BINARY_FRAME_CAPABILITY);
+    let mut source = Source::accept(&listener, &caps).await;
+    assert_eq!(
+        source.read().await,
+        json!({"version":1,"type":"local.binary_frame.enable"})
+    );
+    source
+        .write(json!({"version":1,"type":"local.binary_frame.ready"}))
+        .await;
     source.attach(true).await;
     source.write(snapshot()).await;
 
@@ -174,16 +189,20 @@ async fn consecutive_h264_frames_keep_one_stream_and_ack_the_original_frame_ids(
         let mut msg = frame(u64::MAX);
         msg["frame_id"] = json!(first_id + i as u64);
         msg["key_frame"] = json!(i == 0);
-        msg["data"] = data.clone();
-        source.write(msg).await;
+        msg.as_object_mut().unwrap().remove("data");
+        let payload = STANDARD.decode(data.as_str().unwrap()).unwrap();
+        let mut wire = Vec::new();
+        local_frame::write_local_binary_frame(&mut wire, &msg, &payload).unwrap();
+        source.output.write_all(&wire).await.unwrap();
     }
     for (i, data) in frames.iter().enumerate() {
-        let picture = next(&display).await;
+        let payload = STANDARD.decode(data.as_str().unwrap()).unwrap();
+        let picture = next(&display, &payload).await;
         let ticket = i as u64 + 1;
         assert_eq!(picture["ticket"], ticket);
         assert_eq!(picture["stream_id"], 1);
         assert_eq!(picture["key_frame"], i == 0);
-        assert_eq!(&picture["data"], data);
+        assert!(picture.get("session_id").is_none() && picture.get("frame_id").is_none());
     }
     // Drain the bounded IPC queue before waiting synchronously for feedback.
     for i in 0..frames.len() {
@@ -197,6 +216,7 @@ async fn consecutive_h264_frames_keep_one_stream_and_ack_the_original_frame_ids(
         .write(json!({"version":1,"type":"session.exited","session_id":OFFER}))
         .await;
     assert!(!task.await.unwrap());
+    assert!(display.next().await.is_empty());
 }
 
 #[tokio::test]
@@ -210,7 +230,7 @@ async fn legacy_source_has_no_resume_or_extension_feedback_fields_and_can_end_th
     );
     source.write(snapshot()).await;
     source.write(frame(7)).await;
-    display.painted(next(&display).await["ticket"].as_u64().unwrap());
+    display.painted(next(&display, &[0]).await["ticket"].as_u64().unwrap());
     assert!(timeout(
         Duration::from_millis(60),
         local_rpc::read(&mut source.input)
@@ -404,7 +424,7 @@ async fn exit_while_retrying_releases_even_when_no_snapshot_arrived() {
     let mut source = Source::accept(&listener, CAPS).await;
     let attach = source.attach(true).await;
     drop(source);
-    assert_eq!(next(&display).await["type"], "reconnecting");
+    assert_eq!(next(&display, &[]).await["type"], "reconnecting");
     display.close(false);
     let mut control = Source::accept(&listener, CAPS).await;
     assert_eq!(
@@ -430,10 +450,10 @@ async fn offline_exit_frees_window_but_retries_the_same_attachment_and_filters_o
     let attach = source.attach(true).await;
     source.write(snapshot()).await;
     source.write(frame(1)).await;
-    display.painted(next(&display).await["ticket"].as_u64().unwrap());
+    display.painted(next(&display, &[0]).await["ticket"].as_u64().unwrap());
     assert_eq!(source.read().await["type"], "video.feedback");
     drop(source);
-    assert_eq!(next(&display).await["type"], "reconnecting");
+    assert_eq!(next(&display, &[]).await["type"], "reconnecting");
     slot.detach("a", OFFER).unwrap();
     let stopped = timeout(Duration::from_secs(1), task)
         .await

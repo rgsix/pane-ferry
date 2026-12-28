@@ -1,7 +1,7 @@
 import {invoke} from '@tauri-apps/api/core';
 import {getCurrentWindow} from '@tauri-apps/api/window';
 import {LogicalSize} from '@tauri-apps/api/dpi';
-import {inspectFrame,keysym,logicalKey,metadata,pointer,resizePixels,sourceSize,type RemoteWindow} from './receiver-core';
+import {decodeIpcEvent,inspectFrame,keysym,logicalKey,metadata,pointer,resizePixels,sourceSize,type RemoteWindow} from './receiver-core';
 import './receiver.css';
 
 const root=document.querySelector<HTMLDivElement>('#app')!;
@@ -129,12 +129,12 @@ ime.onkeydown=event=>{
 };
 ime.onkeyup=event=>{const key=pressed.get(event.code);if(!key)return;event.preventDefault();pressed.delete(event.code);transmit({...key,pressed:false});};
 
-async function frame(event:Record<string,unknown>,token:number) {
+async function frame(event:Record<string,unknown>,token:number,payload?:Uint8Array) {
   const wid=Number(event.window_id),w=catalog.get(wid);if(!w||!w.visible||wid!==selected)return;
   if(waitingKey.has(wid)&&event.key_frame!==true)return;
   let video=videos.get(wid);
   const changed=!video||video.stream!==event.stream_id||video.revision!==w.geometry_revision;
-  const packet=inspectFrame(event,w,changed);if(!packet)return;waitingKey.delete(wid);
+  const packet=inspectFrame(event,w,changed,payload);if(!packet)return;waitingKey.delete(wid);
   if(changed){
     clearVideo(wid);const generation=++stamp;
     const config:VideoDecoderConfig={codec:packet.codec!,optimizeForLatency:true};
@@ -181,8 +181,11 @@ async function connect(chosenFps?:number) {
     catalog=new Map(response.snapshot.windows.map(value=>{const w=metadata(value);return [w.window_id,w];}));
     refreshMembers();ready=true;sentResize='';message(`已连接 · 帧率上限 ${response.max_fps} · 复制粘贴使用远端剪贴板`);focusRemote();resize();
     while(token===run&&!closing){
-      const event=await invoke<Record<string,unknown>>('receiver_next',{epoch});if(token!==run)return;
-      if(event.type==='frame')await frame(event,token);
+      const raw=await invoke<ArrayBuffer>('receiver_next',{epoch});if(token!==run)return;
+      const decoded=decodeIpcEvent(raw);
+      if(!decoded)throw Error('invalid_ipc');
+      const {event,payload}=decoded;
+      if(event.type==='frame')await frame(event,token,payload);
       else if(event.type==='window.created'||event.type==='window.metadata'){
         const w=metadata(event),old=catalog.get(w.window_id);
         if(old&&w.geometry_revision<old.geometry_revision)continue;

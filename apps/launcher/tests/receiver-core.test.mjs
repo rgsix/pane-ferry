@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import {metadata,pointer,resizePixels,sourceSize,keysym,logicalKey,annexB,spsInfo,inspectFrame} from '../src/receiver-core.ts';
+import {decodeIpcEvent,metadata,pointer,resizePixels,sourceSize,keysym,logicalKey,annexB,spsInfo,inspectFrame} from '../src/receiver-core.ts';
+import {ipcEvent} from './ipc-fixture.ts';
 const fixture=JSON.parse(fs.readFileSync(new URL('../../../tests/fixtures/native-video.json',import.meta.url)));
 const window=metadata({window_id:1,width:640,height:480,geometry_revision:1,title:'测试'});
 function frame(index=0){return {window_id:1,codec:'h264',width:640,height:480,encoded_width:640,encoded_height:480,stream_id:1,key_frame:index===0,geometry_revision:1,data:fixture.frames[index]};}
@@ -35,6 +36,47 @@ test('real Annex B fixture begins with validated SPS, PPS and IDR',()=>{
   assert.deepEqual(info,{width:640,height:480,codec:'avc1.42c01e'});
   assert.equal(inspectFrame(frame(),window,true).key,true);
   for(let i=1;i<fixture.frames.length;i++)assert.equal(inspectFrame(frame(i),window,false).key,false);
+});
+test('raw IPC reads UTF-8 byte lengths and shares the payload buffer through frame inspection',()=>{
+  const control={type:'window.created',title:'窗渡 🪟'};
+  assert.deepEqual(decodeIpcEvent(ipcEvent(control)),{event:control});
+  for(const index of fixture.frames.keys()){
+    const {data,...fields}=frame(index);
+    const meta={...fields,type:'frame',title:control.title};
+    const raw=ipcEvent(meta,data);
+    const padded=new Uint8Array(raw.byteLength+7);
+    padded.set(new Uint8Array(raw),3);
+    for(const input of [raw,padded.subarray(3,-4)]){
+      const {event,payload}=decodeIpcEvent(input);
+      assert.deepEqual(event,meta);
+      assert.equal(payload.buffer,input.buffer??input);
+      assert.deepEqual(payload,new Uint8Array(Buffer.from(data,'base64')));
+      const packet=inspectFrame(event,window,index===0,payload);
+      assert.equal(packet.data,payload);
+      assert.deepEqual(packet,inspectFrame(frame(index),window,index===0));
+    }
+  }
+});
+test('empty IPC ends the stream and malformed metadata never reaches the decoder',()=>{
+  for(const raw of [undefined,null,new ArrayBuffer(0),new Uint8Array()])assert.equal(decodeIpcEvent(raw),null);
+  for(const raw of [
+    new Uint8Array(3),new Uint8Array(4),new Uint8Array([255,255,255,255,123,125]),
+    new Uint8Array([0,0,0,1,123]),ipcEvent({type:'frame'}).slice(0,-1),
+    ipcEvent(null),ipcEvent([]),ipcEvent('frame'),ipcEvent(1),
+  ])assert.throws(()=>decodeIpcEvent(raw));
+  const invalidUtf8=new Uint8Array(ipcEvent({title:'x'}));
+  invalidUtf8[invalidUtf8.length-3]=255;
+  assert.throws(()=>decodeIpcEvent(invalidUtf8));
+});
+test('binary video rejects data conflicts, invalid sizes and missing keyframes',()=>{
+  const {data,...meta}=frame();
+  const payload=new Uint8Array(Buffer.from(data,'base64'));
+  for(const value of [data,null,''])assert.throws(()=>inspectFrame({...meta,data:value},window,true,payload),/invalid_video/);
+  for(const bytes of [undefined,new Uint8Array(),new Uint8Array(12*1024*1024+1)]){
+    assert.throws(()=>inspectFrame(meta,window,true,bytes),/invalid_video/);
+  }
+  const delta=new Uint8Array(Buffer.from(fixture.frames[1],'base64'));
+  assert.throws(()=>inspectFrame({...meta,key_frame:false},window,true,delta),/missing_keyframe/);
 });
 test('reconnect cannot start on dependent frames or accept changed geometry',()=>{
   assert.throws(()=>inspectFrame(frame(1),window,true),/missing_keyframe/);

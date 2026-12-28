@@ -126,9 +126,9 @@ pub(crate) enum Notice {
 pub(crate) async fn display_next(
     window: WebviewWindow,
     service: tauri::State<'_, Service>,
-) -> Result<Option<serde_json::Value>, String> {
+) -> Result<tauri::ipc::Response, String> {
     let display = service.slot()?.window(window.label())?;
-    Ok(display.next().await)
+    Ok(tauri::ipc::Response::new(display.next().await))
 }
 
 #[tauri::command]

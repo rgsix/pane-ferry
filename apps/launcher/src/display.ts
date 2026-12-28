@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { inspectFrame, metadata } from "./receiver-core";
+import { decodeIpcEvent, inspectFrame, metadata } from "./receiver-core";
 import "./display.css";
 
 const root = document.querySelector<HTMLDivElement>("#app")!;
@@ -71,12 +71,11 @@ async function painted(ticket: number) {
   }
 }
 
-type Frame = Record<string, unknown> & { ticket: number; stream_id: number };
-async function decode(frame: Frame) {
+async function decode(frame: Record<string, unknown>, payload?: Uint8Array) {
   const surface = metadata(frame);
   const fresh = stream !== frame.stream_id;
-  const packet = inspectFrame(frame, surface, fresh);
-  if (!context || !packet || !Number.isSafeInteger(frame.ticket) || frame.ticket < 1) throw Error("invalid_frame");
+  const packet = inspectFrame(frame, surface, fresh, payload);
+  if (!context || !packet || typeof frame.ticket !== "number" || !Number.isSafeInteger(frame.ticket) || frame.ticket < 1) throw Error("invalid_frame");
   if (fresh) {
     resetDecoder();
     const config = { codec: packet.codec!, optimizeForLatency: true };
@@ -105,7 +104,7 @@ async function decode(frame: Frame) {
       error: () => { if (current === decoder) finish("failed"); },
     });
     decoder = current;
-    stream = frame.stream_id;
+    stream = Number(frame.stream_id);
     current.configure(config);
   }
   // Apply backpressure before pulling the next frame. Dropping a compressed
@@ -120,14 +119,15 @@ async function receive() {
   try {
     if (!context || typeof VideoDecoder === "undefined") throw Error("decoder_unavailable");
     while (!closed) {
-      const event = await invoke<Frame | null>("display_next");
-      if (closed || !event) break;
+      const message = decodeIpcEvent(await invoke<ArrayBuffer>("display_next"));
+      if (closed || !message) break;
+      const { event, payload } = message;
       if (event.type === "reconnecting") {
         resetDecoder();
         status.textContent = "连接中断，正在重连…";
         status.hidden = false;
       } else if (event.type === "frame") {
-        await decode(event);
+        await decode(event, payload);
       } else throw Error("invalid_message");
     }
   } catch {

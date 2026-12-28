@@ -2,21 +2,22 @@
 // The source is a local H.264 fixture. Only the Tauri IPC boundary is mocked.
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import fixture from "../../../tests/fixtures/native-video.json";
+import { ipcEvent } from "./ipc-fixture";
 
-const events: Record<string, unknown>[] = [];
+const events: ArrayBuffer[] = [];
 const notices: {kind: string; ticket?: number}[] = [];
 const unexpected: string[] = [];
-let waiting: ((value: Record<string, unknown>) => void) | undefined;
-function push(event: Record<string, unknown>) {
+let waiting: ((value: ArrayBuffer) => void) | undefined;
+function push(event: ArrayBuffer) {
   if (!waiting) { events.push(event); return; }
   const resume = waiting;
   waiting = undefined;
   resume(event);
 }
 function picture(stream: number, ticket: number, index: number) {
-  push({type:"frame", window_id:7, codec:"h264", stream_id:stream, geometry_revision:2,
+  push(ipcEvent({type:"frame", window_id:7, codec:"h264", stream_id:stream, geometry_revision:2,
     width:640, height:480, encoded_width:640, encoded_height:480, key_frame:index === 0,
-    data:fixture.frames[index], ticket});
+    ticket}, fixture.frames[index]));
 }
 mockWindows("display-test");
 mockIPC((command, args) => {
@@ -68,7 +69,7 @@ async function run() {
   check(getComputedStyle(root).cursor === "none", "cursor visible at rest");
   check(getComputedStyle(canvas).objectFit === "contain", "aspect ratio is not preserved");
   const next = await play(canvas, status, 1);
-  push({type:"reconnecting"});
+  push(ipcEvent({type:"reconnecting"}));
   await until(() => !status.hidden && status.textContent!.includes("重连"), "no reconnect notice");
   localInput(canvas);
   check(getComputedStyle(button).opacity === "1", "exit control is hidden on movement");

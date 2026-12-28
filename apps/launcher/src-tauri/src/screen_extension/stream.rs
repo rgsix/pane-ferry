@@ -1,7 +1,7 @@
 //! Passive RWP receiver. Only the native side knows the paired route, offer
 //! and attachment identity. The renderer can acknowledge a local ticket, but
 //! cannot construct requests, choose another stream or forward input.
-use crate::local_rpc;
+use crate::local_rpc::{self, LocalMessage};
 use crate::runtime::MutexExt;
 use paneferry_platform::ipc::LocalStream;
 #[cfg(test)]
@@ -24,7 +24,7 @@ pub(super) struct Receiver {
     pub offer: String,
     pub label: String,
     phase: Mutex<&'static str>,
-    frames: AsyncMutex<mpsc::Receiver<Value>>,
+    frames: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
     painted: watch::Sender<u64>,
     stop: watch::Sender<Option<bool>>,
 }
@@ -32,7 +32,7 @@ pub(super) struct Receiver {
 pub(super) struct Driver {
     display: Arc<Receiver>,
     route: PathBuf,
-    frames: mpsc::Sender<Value>,
+    frames: mpsc::Sender<Vec<u8>>,
     painted: watch::Receiver<u64>,
     stop: watch::Receiver<Option<bool>>,
     ticket: u64,
@@ -91,8 +91,9 @@ impl Receiver {
         self.stop.borrow().is_some()
     }
 
-    pub async fn next(&self) -> Option<Value> {
-        self.frames.lock().await.recv().await
+    pub async fn next(&self) -> Vec<u8> {
+        // An empty IPC body is reserved for end of stream.
+        self.frames.lock().await.recv().await.unwrap_or_default()
     }
 
     pub fn painted(&self, ticket: u64) {
@@ -134,6 +135,11 @@ async fn send(out: &mut (impl AsyncWrite + Unpin), body: Value) -> Result<()> {
 
 async fn receive(input: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
     let msg = local_rpc::read(input).await.map_err(|_| Failure::Retry)?;
+    check_response(&msg)?;
+    Ok(msg)
+}
+
+fn check_response(msg: &Value) -> Result<()> {
     if msg["version"] != 1 {
         return Err(Failure::Invalid);
     }
@@ -144,7 +150,7 @@ async fn receive(input: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
             Failure::Rejected
         });
     }
-    Ok(msg)
+    Ok(())
 }
 
 async fn hello(
@@ -171,6 +177,15 @@ struct Surface {
     width: u64,
     height: u64,
 }
+
+struct Attachment {
+    input: BufReader<ReadHalf<LocalStream>>,
+    out: WriteHalf<LocalStream>,
+    surface: Surface,
+    feedback: bool,
+    binary_frames: bool,
+}
+
 impl Surface {
     fn parse(msg: &Value, offer: &str) -> Result<Self> {
         let windows = msg["windows"].as_array().ok_or(Failure::Invalid)?;
@@ -211,7 +226,7 @@ impl Surface {
             || frame["height"] != self.height
             || !frame["key_frame"].is_boolean()
             || !frame["stream_id"].as_u64().is_some_and(|n| n > 0)
-            || !frame["data"].is_string()
+            || frame.get("png").is_some()
         {
             return Err(Failure::Invalid);
         }
@@ -273,27 +288,24 @@ impl Release {
 }
 
 impl Driver {
-    async fn deliver(&self, event: Value) -> Result<()> {
-        timeout(Duration::from_secs(4), self.frames.send(event))
+    async fn deliver(&self, event: LocalMessage) -> Result<()> {
+        let bytes = local_rpc::encode_ipc_message(event).map_err(|_| Failure::Invalid)?;
+        timeout(Duration::from_secs(4), self.frames.send(bytes))
             .await
             .map_err(|_| Failure::Invalid)?
             .map_err(|_| Failure::Invalid)
     }
 
-    async fn negotiate(
-        &mut self,
-    ) -> Result<(
-        BufReader<ReadHalf<LocalStream>>,
-        WriteHalf<LocalStream>,
-        Surface,
-        bool,
-    )> {
+    async fn negotiate(&mut self) -> Result<Attachment> {
         let stream = LocalStream::connect(&self.route)
             .await
             .map_err(|_| Failure::Retry)?;
         let (input, mut out) = tokio::io::split(stream);
         let mut input = BufReader::new(input);
         let greeting = hello(&mut input, &mut out).await?;
+        let binary_frames = local_rpc::negotiate_binary_frames(&mut input, &mut out, &greeting)
+            .await
+            .map_err(|_| Failure::Retry)?;
         let feedback = supports(&greeting, "video.qos")
             && supports(&greeting, "display.extension.feedback.v1");
         let fps = greeting["video_max_fps"]
@@ -323,11 +335,23 @@ impl Driver {
         let snapshot = receive(&mut input).await?;
         self.attached = true;
         let surface = Surface::parse(&snapshot, &self.display.offer)?;
-        Ok((input, out, surface, feedback))
+        Ok(Attachment {
+            input,
+            out,
+            surface,
+            feedback,
+            binary_frames,
+        })
     }
 
     async fn attach(&mut self, until: Instant) -> Result<()> {
-        let (mut input, mut out, surface, feedback) = timeout_at(
+        let Attachment {
+            mut input,
+            mut out,
+            surface,
+            feedback,
+            binary_frames,
+        } = timeout_at(
             until.min(Instant::now() + Duration::from_secs(8)),
             self.negotiate(),
         )
@@ -339,11 +363,11 @@ impl Driver {
         let mut stream_tag = 0;
         loop {
             // Do not cancel a partial record when an acknowledgement arrives.
-            let read = receive(&mut input);
+            let read = local_rpc::read_message(&mut input, binary_frames);
             tokio::pin!(read);
-            let mut msg = loop {
+            let mut message = loop {
                 tokio::select! {
-                    value = &mut read => break value?,
+                    value = &mut read => break value.map_err(|_| Failure::Retry)?,
                     _ = sleep_until(until), if !active => return Err(Failure::Retry),
                     _ = self.painted.changed() => {
                         let ticket = *self.painted.borrow_and_update();
@@ -357,13 +381,15 @@ impl Driver {
                     }
                 }
             };
+            let msg = message.meta_mut();
+            check_response(msg)?;
             if msg["session_id"] != self.display.offer {
                 return Err(Failure::Invalid);
             }
             if msg["type"] == "session.exited" {
                 return Ok(());
             }
-            surface.validate(&msg)?;
+            surface.validate(msg)?;
             if pending.len() >= 64 {
                 return Err(Failure::Invalid);
             }
@@ -394,7 +420,7 @@ impl Driver {
             });
             msg["stream_id"] = json!(stream_tag);
             msg["ticket"] = json!(self.ticket);
-            self.deliver(msg).await?;
+            self.deliver(message).await?;
         }
     }
 
@@ -419,7 +445,8 @@ impl Driver {
             // acknowledgement. Retire that decoder even if the phase did not change.
             if self.ticket != before || self.display.phase() != "reconnecting" {
                 *self.display.phase.lock_recover() = "reconnecting";
-                self.deliver(json!({"type":"reconnecting"})).await?;
+                self.deliver(LocalMessage::Json(json!({"type":"reconnecting"})))
+                    .await?;
             }
             sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(1));

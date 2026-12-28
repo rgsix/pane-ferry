@@ -840,10 +840,12 @@ async fn receiver_open(
 async fn receiver_next(
     window: tauri::WebviewWindow,
     epoch: u64,
-) -> Result<serde_json::Value, String> {
+) -> Result<tauri::ipc::Response, String> {
     #[cfg(windows)]
     {
-        return receiver::next(window.label(), epoch).await;
+        return receiver::next(window.label(), epoch)
+            .await
+            .map(tauri::ipc::Response::new);
     }
     #[cfg(not(windows))]
     {

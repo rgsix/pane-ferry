@@ -26,6 +26,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Wind
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 # macOS 27 rejects misaligned dylibs produced by affected Rust strip paths.
 # Keep host build tools/proc macros intact; the application remains optimized.

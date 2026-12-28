@@ -1,8 +1,9 @@
 use super::*;
 use paneferry_platform::{ipc, storage};
+use paneferry_protocol::local_frame;
+use tokio::io::AsyncWriteExt;
 
-#[tokio::test]
-async fn receiver_binds_session_negotiates_fps_and_cancels_idle_reads() {
+fn setup() -> (tempfile::TempDir, ipc::LocalListener, String, String) {
     let directory = tempfile::tempdir().unwrap();
     storage::private_directory(directory.path()).unwrap();
     let route = directory.path().join("fixture.sock");
@@ -27,29 +28,64 @@ async fn receiver_binds_session_negotiates_fps_and_cancels_idle_reads() {
         lookup("test", Some(&session), None).unwrap().as_deref(),
         Some(session.as_str())
     );
-    let server_session = session.clone();
+    (directory, listener, label, session)
+}
+
+async fn handshake(
+    listener: &ipc::LocalListener,
+    session: &str,
+    binary: bool,
+) -> (BufReader<ReadHalf<LocalStream>>, WriteHalf<LocalStream>) {
+    let (stream, _) = listener.accept().await.unwrap();
+    assert!(ipc::same_user(&stream));
+    let (input, mut output) = tokio::io::split(stream);
+    let mut input = BufReader::new(input);
+    assert_eq!(
+        local_rpc::read(&mut input).await.unwrap(),
+        json!({"type":"hello","version":1})
+    );
+    let mut caps = vec!["native.h264", "video.qos", "input.key.logical"];
+    if binary {
+        caps.push(local_frame::LOCAL_BINARY_FRAME_CAPABILITY);
+    }
+    local_rpc::write(
+        &mut output,
+        &json!({"type":"hello","version":1,"capabilities":caps,"video_max_fps":30}),
+    )
+    .await
+    .unwrap();
+    if binary {
+        assert_eq!(
+            local_rpc::read(&mut input).await.unwrap(),
+            json!({"type":"local.binary_frame.enable","version":1})
+        );
+        local_rpc::write(
+            &mut output,
+            &json!({"type":"local.binary_frame.ready","version":1}),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        local_rpc::read(&mut input).await.unwrap(),
+        json!({"type":"video.enable","version":1,"codec":"h264","max_fps":30,"feedback":true})
+    );
+    local_rpc::write(&mut output, &json!({"type":"video.ready","version":1}))
+        .await
+        .unwrap();
+    assert_eq!(
+        local_rpc::read(&mut input).await.unwrap(),
+        json!({"type":"session.resume","version":1,"session_id":session})
+    );
+    local_rpc::write(&mut output, &json!({"type":"session.snapshot","version":1,"session_id":session,"windows":[{"window_id":7,"width":640,"height":480,"geometry_revision":1}]})).await.unwrap();
+    (input, output)
+}
+
+#[tokio::test]
+async fn receiver_binds_session_negotiates_fps_and_cancels_idle_reads() {
+    let (_directory, listener, label, session) = setup();
     let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        assert!(ipc::same_user(&stream));
-        let (input, mut output) = stream.into_split();
-        let mut input = BufReader::new(input);
-        assert_eq!(
-            local_rpc::read(&mut input).await.unwrap(),
-            json!({"type":"hello","version":1})
-        );
-        local_rpc::write(&mut output, &json!({"type":"hello","version":1,"capabilities":["native.h264","video.qos","input.key.logical"],"video_max_fps":30})).await.unwrap();
-        assert_eq!(
-            local_rpc::read(&mut input).await.unwrap(),
-            json!({"type":"video.enable","version":1,"codec":"h264","max_fps":30,"feedback":true})
-        );
-        local_rpc::write(&mut output, &json!({"type":"video.ready","version":1}))
-            .await
-            .unwrap();
-        assert_eq!(
-            local_rpc::read(&mut input).await.unwrap(),
-            json!({"type":"session.resume","version":1,"session_id":server_session})
-        );
-        local_rpc::write(&mut output, &json!({"type":"session.snapshot","version":1,"session_id":server_session,"windows":[{"window_id":7,"width":640,"height":480,"geometry_revision":1}]})).await.unwrap();
+        let (mut input, _output) = handshake(&listener, &session, false).await;
         let pointer = local_rpc::read(&mut input).await.unwrap();
         assert_eq!(pointer["version"], 1);
         assert_eq!(serde_json::to_vec(&pointer).unwrap().len() + 1, 64 * 1024);
@@ -124,5 +160,57 @@ async fn receiver_binds_session_negotiates_fps_and_cancels_idle_reads() {
         .await
         .unwrap()
         .unwrap();
+    remove(&label);
+}
+
+#[tokio::test]
+async fn reconnect_renegotiates_frames_tracks_windows_and_retires_bad_streams() {
+    let (_dir, listener, label, session) = setup();
+    let payload = b"\0\0\0\x01\x65\n\xff";
+    for binary in [true, false] {
+        let (opened, (mut input, mut output)) =
+            tokio::join!(open(&label, None), handshake(&listener, &session, binary));
+        let epoch = opened.unwrap()["epoch"].as_u64().unwrap();
+        let created =
+            json!({"version":1,"type":"window.created","window_id":8,"session_id":session});
+        local_rpc::write(&mut output, &created).await.unwrap();
+        let bytes = next(&label, epoch).await.unwrap();
+        assert_eq!(local_rpc::unpack_ipc(&bytes), (created, &[][..]));
+        let focus = json!({"type":"window.focus","window_id":8});
+        send(&label, epoch, focus.clone()).await.unwrap();
+        assert_eq!(local_rpc::read(&mut input).await.unwrap()["window_id"], 8);
+
+        let mut meta = json!({"version":1,"type":"frame","window_id":8,"session_id":session,"seq":5,"codec":"h264"});
+        if binary {
+            let mut wire = Vec::new();
+            local_frame::write_local_binary_frame(&mut wire, &meta, payload).unwrap();
+            output.write_all(&wire).await.unwrap();
+        } else {
+            use base64::{engine::general_purpose::STANDARD, Engine};
+            let mut legacy = meta.clone();
+            legacy["data"] = json!(STANDARD.encode(payload));
+            local_rpc::write(&mut output, &legacy).await.unwrap();
+        }
+        let bytes = next(&label, epoch).await.unwrap();
+        assert_eq!(
+            local_rpc::unpack_ipc(&bytes),
+            (meta.clone(), payload.as_slice())
+        );
+        let destroyed =
+            json!({"version":1,"type":"window.destroyed","window_id":8,"session_id":session});
+        local_rpc::write(&mut output, &destroyed).await.unwrap();
+        let bytes = next(&label, epoch).await.unwrap();
+        assert_eq!(local_rpc::unpack_ipc(&bytes), (destroyed, &[][..]));
+        assert!(send(&label, epoch, focus).await.is_err());
+
+        if binary {
+            meta["session_id"] = json!("another-session");
+        }
+        let mut wire = Vec::new();
+        local_frame::write_local_binary_frame(&mut wire, &meta, payload).unwrap();
+        output.write_all(&wire).await.unwrap();
+        assert!(next(&label, epoch).await.is_err());
+        assert!(connection(&label, epoch).is_err());
+    }
     remove(&label);
 }

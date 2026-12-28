@@ -3,19 +3,20 @@
 // and DOM input events. It does not claim to test QUIC or a remote desktop.
 import {mockIPC,mockWindows} from '@tauri-apps/api/mocks';
 import fixture from '../../../tests/fixtures/native-video.json';
+import {ipcEvent} from './ipc-fixture';
 let generation=0,index=0,sendCount=0;
 const sent:{epoch:number;body:Record<string,unknown>}[]=[];
-let waiting:((value:Record<string,unknown>)=>void)|undefined;
+let waiting:((value:ArrayBuffer)=>void)|undefined;
 mockWindows('receiver-fixture');
 mockIPC((command,args)=>{
   const value=args as Record<string,unknown>;
   if(command==='receiver_open') {generation++;index=0;return {epoch:generation,capabilities:['native.h264','input.key.logical','video.qos'],max_fps:30,selected_fps:30,snapshot:{windows:[{window_id:1,width:640,height:480,geometry_revision:1,title:'Windows H.264 接收验证',visible:true}]}};}
   if(command==='receiver_next') {
-    if(index<fixture.frames.length){const n=index++;return {type:'frame',window_id:1,geometry_revision:1,codec:'h264',width:640,height:480,encoded_width:640,encoded_height:480,stream_id:1,key_frame:n===0,data:fixture.frames[n],frame_id:n+1};}
-    return new Promise<Record<string,unknown>>(resolve=>{waiting=resolve;});
+    if(index<fixture.frames.length){const n=index++;return ipcEvent({type:'frame',window_id:1,geometry_revision:1,codec:'h264',width:640,height:480,encoded_width:640,encoded_height:480,stream_id:1,key_frame:n===0,frame_id:n+1},fixture.frames[n]);}
+    return new Promise<ArrayBuffer>(resolve=>{waiting=resolve;});
   }
   if(command==='receiver_send'){sent.push(value as typeof sent[number]);sendCount++;}
-  if(command==='receiver_disconnect'){waiting?.({type:'session.exited'});waiting=undefined;}
+  if(command==='receiver_disconnect'){waiting?.(ipcEvent({type:'session.exited'}));waiting=undefined;}
 });
 const pause=(ms:number)=>new Promise(r=>setTimeout(r,ms));
 function assert(value:unknown,message:string){if(!value)throw Error(message);}
