@@ -781,11 +781,10 @@ fn main() {
                 window.state::<screen_extension::Service>().shutdown();
             }
             #[cfg(windows)]
-            if window.label().starts_with("receiver-") {
-                if matches!(event, tauri::WindowEvent::Destroyed) {
-                    receiver::remove(window.label());
-                }
-                return;
+            if window.label().starts_with("receiver-")
+                && matches!(event, tauri::WindowEvent::Destroyed)
+            {
+                receiver::remove(window.label());
             }
             #[cfg(target_os = "macos")]
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -869,7 +868,7 @@ async fn receiver_open(
 ) -> Result<serde_json::Value, String> {
     #[cfg(windows)]
     {
-        return receiver::open(window.label(), fps).await;
+        receiver::open(window.label(), fps).await
     }
     #[cfg(not(windows))]
     {
@@ -884,9 +883,9 @@ async fn receiver_next(
 ) -> Result<tauri::ipc::Response, String> {
     #[cfg(windows)]
     {
-        return receiver::next(window.label(), epoch)
+        receiver::next(window.label(), epoch)
             .await
-            .map(tauri::ipc::Response::new);
+            .map(tauri::ipc::Response::new)
     }
     #[cfg(not(windows))]
     {
@@ -902,7 +901,7 @@ async fn receiver_send(
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
-        return receiver::send(window.label(), epoch, body).await;
+        receiver::send(window.label(), epoch, body).await
     }
     #[cfg(not(windows))]
     {
