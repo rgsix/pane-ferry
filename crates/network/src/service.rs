@@ -1,7 +1,9 @@
 use crate::{
     diagnostics::Diagnostics,
+    discovery,
     framing::{self, LocalMessage, Packet},
     identity::{self, Identity, Peer},
+    lan,
     media_queue::MediaQueue,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -30,6 +32,9 @@ use tokio::{
     task::JoinSet,
     time::Instant,
 };
+
+mod dialing;
+pub use crate::discovery::DiscoveredPeer;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const PEER_LIMIT: usize = 32;
@@ -124,6 +129,7 @@ pub struct Service {
     management_slots: Arc<Semaphore>,
     bulk_slots: Arc<Semaphore>,
     diagnostics: Diagnostics,
+    discovery: discovery::Cache,
     _lock: fs::File,
 }
 fn now() -> u64 {
@@ -215,6 +221,7 @@ impl Service {
             management_slots: Arc::new(Semaphore::new(16)),
             bulk_slots: Arc::new(Semaphore::new(8)),
             diagnostics,
+            discovery: discovery::Cache::default(),
             _lock: lock,
         }))
     }
@@ -270,11 +277,17 @@ impl Service {
             expires,
             claimed: None,
         });
-        self.persist(move |service| service.save_pending(pending))
+        let peer = self
+            .persist(move |service| {
+                let mut peer = service.local_peer();
+                peer.address = lan::invitation_address(service.address()).to_string();
+                service.save_pending(pending)?;
+                Ok(peer)
+            })
             .await?;
         Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&Invitation {
             version: 2,
-            peer: self.local_peer(),
+            peer,
             token,
             expires,
         })?))
@@ -337,49 +350,34 @@ impl Service {
         self.save_peers(peers)
     }
     pub async fn update_address(self: &Arc<Self>, id: &str, address: SocketAddr) -> Result<()> {
+        self.set_address(id, address, None).await
+    }
+    async fn set_address(
+        self: &Arc<Self>,
+        id: &str,
+        address: SocketAddr,
+        expected: Option<Peer>,
+    ) -> Result<()> {
+        ensure!(
+            address.port() != 0 && lan::unicast(address.ip()),
+            "invalid_address"
+        );
         let id = id.to_owned();
         self.persist(move |service| {
-            // A queued address change must never reinsert a revoked device.
+            // Never undo a concurrent revoke, re-pair or manual edit while an
+            // authenticated recovery was in flight.
             let mut peers = service.state.lock().unwrap().peers.clone();
-            peers.get_mut(&id).context("unknown device")?.address = address.to_string();
+            let peer = peers.get_mut(&id).context("unknown device")?;
+            if let Some(old) = expected {
+                ensure!(
+                    old.certificate == peer.certificate && old.address == peer.address,
+                    "device changed"
+                );
+            }
+            peer.address = address.to_string();
             service.save_peers(peers)
         })
         .await
-    }
-    pub async fn pair(self: &Arc<Self>, invitation: &str, address: &str) -> Result<Peer> {
-        ensure!(invitation.len() < 16384, "invalid invitation");
-        let invite: Invitation = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(invitation)?)?;
-        ensure!(
-            invite.version == 2 && invite.expires >= now() && invite.expires <= now() + 600,
-            "invitation expired"
-        );
-        let mut peer = invite.peer;
-        peer.address = address.parse::<SocketAddr>()?.to_string();
-        peer.validate()?;
-        // Reject a changed pin before sending the invitation secret.
-        if let Some(old) = self.state.lock().unwrap().peers.get(&peer.device_id) {
-            ensure!(
-                old.certificate == peer.certificate,
-                "device identity changed"
-            );
-        }
-        let mut pending = self
-            .dial(
-                &peer,
-                json!({"op":"pair", "token":invite.token,"peer":self.local_peer()}),
-                Instant::now() + TIMEOUT,
-            )
-            .await?;
-        let connection = pending.connection.clone();
-        self.persist_peer(peer.clone()).await?;
-        self.register(&peer.device_id, &connection)?;
-        pending.registered = true;
-        let service = self.clone();
-        let id = peer.device_id.clone();
-        tokio::spawn(async move {
-            service.connected(connection, id).await;
-        });
-        Ok(peer)
     }
     fn register(&self, id: &str, connection: &Connection) -> Result<()> {
         let certificate = identity::remote_certificate(connection)?;
@@ -430,6 +428,16 @@ impl Service {
         })
         .await
     }
+    async fn probe(&self, wait: Duration) {
+        if let Err(error) = discovery::probe(&self.discovery, self.id(), wait).await {
+            self.diagnostics
+                .record("discovery_probe_failed", None, Some(&error.to_string()));
+        }
+    }
+    pub async fn discover(self: &Arc<Self>, wait: Duration) -> Vec<DiscoveredPeer> {
+        self.probe(wait).await;
+        self.discovery.devices(&self.state.lock().unwrap().peers)
+    }
     pub fn status(&self) -> Value {
         let state = self.state.lock().unwrap();
         let mut peers: Vec<_> = state.peers.values().map(|p| {
@@ -440,12 +448,45 @@ impl Service {
             json!({"device_id":p.device_id,"name":p.name,"address":p.address,"fingerprint":identity::fingerprint(&p.certificate).unwrap_or_default(),"socket":route_path(&self.config.state,&p.device_id),"transport":"quic","generation":p.device_id,"connected":connection.is_some(),"rtt_ms":connection.map(|c| c.rtt().as_secs_f64() * 1000.0)})
         }).collect();
         peers.sort_by(|a, b| a["device_id"].as_str().cmp(&b["device_id"].as_str()));
-        json!({"version":2,"device_id":self.id(),"name":self.config.name,"listen":self.address(),"fingerprint":identity::fingerprint(&self.identity.certificate).unwrap_or_default(),"peers":peers})
+        json!({
+            "version": 2, "device_id": self.id(), "name": self.config.name, "listen": self.address(),
+            "fingerprint": identity::fingerprint(&self.identity.certificate).unwrap_or_default(),
+            "peers": peers, "discovered": self.discovery.devices(&state.peers)
+        })
     }
     pub async fn run(self: Arc<Self>) -> Result<()> {
         ensure!(!self.client_only, "client-only service");
         let listener = bind(&self.config.state.join("control.sock"))?;
         self.diagnostics.record("service_started", None, None);
+        // Optional tasks are cancelled with run(), but a port conflict or a
+        // disabled multicast stack must never take down QUIC or local IPC.
+        let mut optional = JoinSet::new();
+        let listen = self.address();
+        // Never advertise an isolated loopback listener on the LAN.
+        if listen.is_ipv4() && !listen.ip().is_loopback() {
+            let service = self.clone();
+            optional.spawn(async move {
+                let result = async {
+                    let fingerprint = discovery::short_fingerprint(&service.identity.certificate)?;
+                    discovery::listen(
+                        &service.discovery,
+                        service.id(),
+                        &service.config.name,
+                        listen.port(),
+                        fingerprint,
+                    )
+                    .await
+                }
+                .await;
+                if let Err(error) = result {
+                    service.diagnostics.record(
+                        "discovery_unavailable",
+                        None,
+                        Some(&error.to_string()),
+                    );
+                }
+            });
+        }
         let mut listeners = JoinSet::new();
         let service = self.clone();
         listeners.spawn(async move {
@@ -591,9 +632,18 @@ impl Service {
             }
             peer
         };
-        let mut pending = self
-            .dial(&peer, json!({"op":"auth","device_id":self.id()}), deadline)
+        let old = peer.address.parse()?;
+        let pending = self
+            .dial_candidates(&peer, None, Some(old), &[], deadline)
             .await?;
+        let address = pending.connection.remote_address();
+        if address != old {
+            // The new route proved the exact pinned certificate AND accepted auth.
+            self.set_address(id, address, Some(peer)).await?;
+        }
+        self.activate(id, pending)
+    }
+    fn activate(self: &Arc<Self>, id: &str, mut pending: PendingConnection) -> Result<Connection> {
         let connection = pending.connection.clone();
         self.register(id, &connection)?;
         pending.registered = true;
@@ -604,53 +654,6 @@ impl Service {
             service.connected(clone, remote).await;
         });
         Ok(connection)
-    }
-    async fn dial(
-        &self,
-        peer: &Peer,
-        request: Value,
-        deadline: Instant,
-    ) -> Result<PendingConnection> {
-        let connection = within(
-            deadline,
-            "TLS handshake",
-            self.endpoint.connect_with(
-                self.identity.client(&peer.certificate)?,
-                peer.address.parse()?,
-                "lan-remoteapp",
-            )?,
-        )
-        .await?;
-        let pending = PendingConnection {
-            connection,
-            registered: false,
-        };
-        let connection = &pending.connection;
-        ensure!(
-            identity::remote_certificate(connection)? == peer.certificate,
-            "certificate mismatch"
-        );
-        let (mut send, mut recv) =
-            within(deadline, "open authentication stream", connection.open_bi()).await?;
-        within(
-            deadline,
-            "write authentication",
-            Packet::new(request, 0)?.write(&mut send),
-        )
-        .await?;
-        ensure!(
-            within(
-                deadline,
-                "read authentication",
-                Packet::read_header(&mut recv)
-            )
-            .await?
-            .value()["ok"]
-                == true,
-            "authentication rejected"
-        );
-        send.finish()?;
-        Ok(pending)
     }
     async fn connected(self: Arc<Self>, connection: Connection, id: String) {
         self.diagnostics.record(
@@ -849,14 +852,22 @@ impl Service {
             match request["op"].as_str() {
                 Some("status") => Ok(self.status()),
                 Some("invite") => Ok(json!({"invitation":self.invite().await?,"expires_in":300})),
+                Some("discover") => {
+                    Ok(json!({"discovered":self.discover(Duration::from_millis(800)).await}))
+                }
                 Some("pair") => {
+                    #[derive(Deserialize)]
+                    struct PairRequest {
+                        invitation: String,
+                        address: Option<String>,
+                        #[serde(default)]
+                        addresses: Vec<String>,
+                    }
+                    let pair: PairRequest = serde_json::from_value(request.clone())
+                        .ok()
+                        .context("invalid pairing request")?;
                     let peer = self
-                        .pair(
-                            request["invitation"]
-                                .as_str()
-                                .context("invitation required")?,
-                            request["address"].as_str().context("address required")?,
-                        )
+                        .pair_candidates(&pair.invitation, pair.address.as_deref(), &pair.addresses)
                         .await?;
                     Ok(json!({"device_id":peer.device_id}))
                 }
@@ -1743,6 +1754,7 @@ pub async fn receive_bulk<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWr
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod lan_pairing;
 
     #[test]
     fn display_extensions_bind_the_authenticated_peer_and_keep_offers_local() {
@@ -2544,7 +2556,8 @@ mod tests {
         let result = service
             .dial(
                 &peer,
-                json!({"op":"auth","device_id":service.id()}),
+                remote.address(),
+                None,
                 Instant::now() + Duration::from_secs(1),
             )
             .await;

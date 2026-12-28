@@ -95,7 +95,7 @@ async fn run() -> Result<()> {
             tokio::try_join!(input, output)?;
             Ok(())
         }
-        "status" | "invite" | "pair" | "revoke" | "address" => {
+        "status" | "discover" | "invite" | "pair" | "revoke" | "address" => {
             let mut request = if command == "pair" || command == "address" || command == "revoke" {
                 framing::line(&mut BufReader::new(tokio::io::stdin())).await?
             } else {
