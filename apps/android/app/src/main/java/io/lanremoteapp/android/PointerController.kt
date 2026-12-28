@@ -18,28 +18,38 @@ internal class TwoFingerGesture(
     private val slop: Float,
     allowRightClick: Boolean,
 ) {
+    private enum class Mode { UNDECIDED, SCROLL, PINCH }
+
     private val origin = first.midpoint(second)
     private val span = first.distance(second).coerceAtLeast(1f)
+    private val pinchSlop = maxOf(slop * 2.5f, 36f)
     private var previous = origin
-    private var pinching = false
-    private var dragging = false
+    private var mode = Mode.UNDECIDED
     var rightClick = allowRightClick
         private set
 
     fun move(a: Pixel, b: Pixel, scroll: (Float, Float) -> Unit, transform: (Viewport) -> Unit) {
         val center = a.midpoint(b)
         val distance = a.distance(b)
-        if (abs(distance - span) > slop) pinching = true
-        if (origin.distance(center) > slop) dragging = true
-        if (pinching || dragging || first.distance(a) > slop || second.distance(b) > slop) rightClick = false
-        when {
-            pinching -> {
+        val spanDelta = abs(distance - span)
+        val moveDelta = origin.distance(center)
+        if (spanDelta > slop || moveDelta > slop || first.distance(a) > slop || second.distance(b) > slop) {
+            rightClick = false
+        }
+        if (mode == Mode.UNDECIDED) {
+            mode = when {
+                spanDelta > pinchSlop && spanDelta > moveDelta * 1.1f -> Mode.PINCH
+                moveDelta > slop -> Mode.SCROLL
+                else -> return
+            }
+        }
+        when (mode) {
+            Mode.PINCH -> {
                 val zoom = start.zoom * distance / span
                 transform(start.zoomAt(if (zoom < 1.06f) 1f else zoom, origin, center))
             }
-            dragging && start.zoom > 1.02f -> transform(start.zoomAt(start.zoom, origin, center))
-            dragging -> scroll(previous.x - center.x, center.y - previous.y)
-            else -> return
+            Mode.SCROLL -> scroll(previous.x - center.x, center.y - previous.y)
+            Mode.UNDECIDED -> return
         }
         previous = center
     }
@@ -51,7 +61,7 @@ internal class PointerController(
 ) {
     private val config = ViewConfiguration.get(view.context)
     private val slop = config.scaledTouchSlop
-    private val step = 26f * view.resources.displayMetrics.density
+    private val step = 14f * view.resources.displayMetrics.density
     private var cursor = Pixel(0f, 0f)
     private var viewport: Viewport? = null
     private var direct = false
@@ -64,6 +74,7 @@ internal class PointerController(
     private var moved = false
     private var multiple = false
     private var gesture: TwoFingerGesture? = null
+    private var panStart: Pair<Viewport, Pixel>? = null
     private var outside = false
     private var onZoom: (ZoomState) -> Unit = {}
     private var longPressed = false
@@ -113,6 +124,7 @@ internal class PointerController(
         buttons(0)
         tracking = false
         gesture = null
+        panStart = null
         lastTap = 0
         wheelX = 0f
         wheelY = 0f
@@ -167,13 +179,25 @@ internal class PointerController(
 
     private fun MotionEvent.point(index: Int) = Pixel(getX(index), getY(index))
 
-    private fun movePair(event: MotionEvent) {
-        gesture?.move(event.point(0), event.point(1), { dx, dy -> scroll(dx / step, dy / step) }) { next ->
-            viewport = next
-            cursor = next.visibleCursor(cursor)
-            onZoom(next.transform)
-            view.invalidate()
+    private fun MotionEvent.centroid(): Pixel {
+        var sumX = 0f
+        var sumY = 0f
+        for (i in 0 until pointerCount) {
+            sumX += getX(i)
+            sumY += getY(i)
         }
+        return Pixel(sumX / pointerCount, sumY / pointerCount)
+    }
+
+    private fun applyViewport(next: Viewport) {
+        viewport = next
+        cursor = next.visibleCursor(cursor)
+        onZoom(next.transform)
+        view.invalidate()
+    }
+
+    private fun movePair(event: MotionEvent) {
+        gesture?.move(event.point(0), event.point(1), { dx, dy -> scroll(dx / step, dy / step) }, ::applyViewport)
     }
 
     fun touch(event: MotionEvent, primaryClick: () -> Unit): Boolean {
@@ -192,6 +216,7 @@ internal class PointerController(
                 moved = false
                 multiple = false
                 gesture = null
+                panStart = null
                 longPressed = false
                 down = point
                 previous = point
@@ -214,10 +239,24 @@ internal class PointerController(
                 when (event.actionMasked) {
                     MotionEvent.ACTION_POINTER_DOWN -> {
                         view.removeCallbacks(longPress)
-                        gesture = if (!multiple && event.pointerCount == 2)
-                            TwoFingerGesture(area, event.point(0), event.point(1), slop.toFloat(),
+                        if (!multiple && event.pointerCount == 2) {
+                            val a = event.point(0)
+                            val b = event.point(1)
+                            if (direct) {
+                                val mid = a.midpoint(b)
+                                cursor = area.sourceAt(mid.x, mid.y, clamp = true)!!
+                                outside = false
+                            }
+                            gesture = TwoFingerGesture(area, a, b, slop.toFloat(),
                                 !direct && !moved && !dragging && !longPressed)
-                        else null
+                            panStart = null
+                        } else if (event.pointerCount == 3 && area.zoom > 1.02f) {
+                            gesture = null
+                            panStart = area to event.centroid()
+                        } else {
+                            gesture = null
+                            panStart = null
+                        }
                         releaseDrag()
                         multiple = true
                         wheelX = 0f
@@ -226,11 +265,18 @@ internal class PointerController(
                     MotionEvent.ACTION_POINTER_UP -> if (event.pointerCount == 2) {
                         movePair(event)
                         down = event.point(1 - event.actionIndex)
+                    } else if (event.pointerCount == 3) {
+                        panStart = null
                     }
                     MotionEvent.ACTION_MOVE -> {
                         if (multiple) {
-                            if (event.pointerCount == 2) movePair(event)
-                            else if (event.pointerCount == 1 && down.distance(point) > slop) moved = true
+                            when {
+                                event.pointerCount == 2 -> movePair(event)
+                                event.pointerCount == 3 -> panStart?.let { (startView, origin) ->
+                                    applyViewport(startView.zoomAt(startView.zoom, origin, event.centroid()))
+                                }
+                                event.pointerCount == 1 && down.distance(point) > slop -> moved = true
+                            }
                         } else if (!longPressed && !outside) {
                             if (hypot(point.x - down.x, point.y - down.y) > slop) moved = true
                             if (moved || dragging) {
@@ -239,8 +285,18 @@ internal class PointerController(
                                     dragging = true
                                     send(cursor, 1, true)
                                 }
-                                val next = if (direct) area.sourceAt(point.x, point.y, clamp = true)!!
-                                    else area.trackpadMove(cursor, point.x - previous.x, point.y - previous.y, sensitivity)
+                                val next = if (direct) {
+                                    area.sourceAt(point.x, point.y, clamp = true)!!
+                                } else {
+                                    val (movedCursor, nextView) = area.trackpadMoveWithPan(
+                                        cursor, point.x - previous.x, point.y - previous.y, sensitivity,
+                                    )
+                                    if (nextView !== area) {
+                                        viewport = nextView
+                                        onZoom(nextView.transform)
+                                    }
+                                    movedCursor
+                                }
                                 setCursor(next)
                                 previous = point
                             }

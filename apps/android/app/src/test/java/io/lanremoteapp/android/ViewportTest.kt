@@ -69,19 +69,29 @@ class ViewportTest {
         assertFalse(TwoFingerGesture(base, first, second, 8f, false).rightClick)
     }
 
-    @Test fun dragScrollsAtFitAndPansOnlyWhenZoomed() {
+    @Test fun dragScrollsAtFitAndWhenZoomedWithoutPinchHijack() {
         val drag = TwoFingerGesture(base, first, second, 8f, true)
         val steps = mutableListOf<Pixel>()
         val scroll: (Float, Float) -> Unit = { x, y -> steps.add(Pixel(x, y)) }
         drag.move(Pixel(390f, 320f), Pixel(590f, 320f), scroll, noZoom)
-        drag.move(Pixel(395f, 316f), Pixel(595f, 316f), scroll, noZoom)
-        assertEquals(listOf(Pixel(-10f, 20f), Pixel(-5f, -4f)), steps)
+        // Natural finger-spacing drift mid-scroll must never hijack an active scroll into pinch zoom.
+        drag.move(Pixel(370f, 355f), Pixel(620f, 355f), scroll, noZoom)
+        assertEquals(listOf(Pixel(-10f, 20f), Pixel(-5f, 35f)), steps)
         assertFalse(drag.rightClick)
-        val pan = TwoFingerGesture(Viewport(source, host, 2f), first, second, 8f, true)
-        var result: ZoomState? = null
-        pan.move(Pixel(400f, 330f), Pixel(600f, 330f), noScroll) { result = it.transform }
-        assertEquals(ZoomState(2f, 20f, 30f), result)
-        assertFalse(pan.rightClick)
+
+        // Two-finger parallel drag continues scrolling remote content even while zoomed in.
+        val zoomedDrag = TwoFingerGesture(Viewport(source, host, 2f), first, second, 8f, true)
+        val zoomedSteps = mutableListOf<Pixel>()
+        zoomedDrag.move(Pixel(380f, 250f), Pixel(580f, 250f), { x, y -> zoomedSteps.add(Pixel(x, y)) }, noZoom)
+        assertEquals(listOf(Pixel(0f, -50f)), zoomedSteps)
+        assertFalse(zoomedDrag.rightClick)
+    }
+
+    @Test fun trackpadEdgeMotionPansZoomedViewportToFollowCursor() {
+        val zoomed = Viewport(source, host, 2f)
+        val (cursor, panned) = zoomed.trackpadMoveWithPan(Pixel(1440f, 900f), 800f, 0f, 1f)
+        assertTrue(panned.panX < 0f)
+        assertTrue(cursor.x > 2160f)
     }
 
     @Test fun pinchNeverTurnsIntoScrollOrClickEvenWhenReturningToFit() {

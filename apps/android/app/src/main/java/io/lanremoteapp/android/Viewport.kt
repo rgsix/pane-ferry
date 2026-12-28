@@ -67,6 +67,26 @@ internal class Viewport(
         source.move(from, dx * source.width / width, dy * source.height / height, sensitivity)
     )
 
+    // Move the cursor in source space and pan the zoomed viewport if it reaches the visible edge.
+    fun trackpadMoveWithPan(from: Pixel, dx: Float, dy: Float, sensitivity: Float): Pair<Pixel, Viewport> {
+        val nextCursor = source.move(from, dx * source.width / width, dy * source.height / height, sensitivity)
+        if (zoom <= 1.001f) return nextCursor to this
+        val screen = screenAt(nextCursor)
+        val shiftX = when {
+            screen.x < 0f -> -screen.x
+            screen.x > host.width -> host.width - screen.x
+            else -> 0f
+        }
+        val shiftY = when {
+            screen.y < 0f -> -screen.y
+            screen.y > host.height -> host.height - screen.y
+            else -> 0f
+        }
+        if (shiftX == 0f && shiftY == 0f) return nextCursor to this
+        val panned = Viewport(source, host, zoom, panX + shiftX, panY + shiftY)
+        return panned.visibleCursor(nextCursor) to panned
+    }
+
     fun sourceAt(x: Float, y: Float, clamp: Boolean = false): Pixel? {
         if (!clamp && (x < left || y < top || x >= left + width || y >= top + height)) return null
         return source.clamp(Pixel(floor((x - left) * source.width / width), floor((y - top) * source.height / height)))
