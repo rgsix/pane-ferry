@@ -100,7 +100,7 @@
       <div class="reading instructions">
         <section id="install">
           <h2>在两台电脑上安装窗渡</h2>
-          <p>前往<a href="../download/">下载页</a>，为两台电脑分别选择 v0.1.5 安装包，核对文件后安装。Mac 使用 Apple Silicon 版 ZIP，Ubuntu x86_64 推荐 DEB，Windows x86_64 使用 EXE。</p>
+          <p>前往<a href="../download/">下载页</a>，按设备系统选择 v0.2.0 安装包，核对文件后安装。Mac 使用 Apple Silicon 版 ZIP，Ubuntu x86_64 推荐 DEB，Windows x86_64 使用 EXE，Android 手机或平板使用 arm64-v8a APK。</p>
           <p>让两台电脑接入彼此可访问的局域网，分别打开窗渡。设备使用原生 QUIC 直连，默认端口为 UDP 42424。</p>
         </section>
         <section id="share">
@@ -119,8 +119,8 @@
           <h2>用一次性邀请配对</h2>
           <ol>
             <li>在 Ubuntu 的「设备管理」中点击「生成本机邀请」。通过可信方式将邀请传给 Mac，邀请五分钟内有效，仅可使用一次。</li>
-            <li>在 Mac 打开「设备管理」的「添加设备」。在「对方地址」填写 Ubuntu 的局域网地址，例如 <code>192.168.1.20:42424</code>，请换成实际地址。</li>
-            <li>在「对方邀请」粘贴收到的邀请，点击「配对设备」。两端会保存配对关系，之后可以双向连接。</li>
+            <li>在 Mac 打开「设备管理」的「添加设备」，直接粘贴收到的邀请，或用 Android 端离线扫描桌面二维码；同一局域网通常无需手填地址（跨网段或发现受限时可展开手动填写地址，例如 <code>192.168.1.20:42424</code>）。</li>
+            <li>核对目标设备后点击「配对设备」。两端会保存配对关系，之后可以自动重连。</li>
           </ol>
           <p class="note">仅与信任的设备配对。已配对设备可在共享开启时读取应用列表并操作应用。请勿在截图或问题反馈中公开邀请。</p>
         </section>
@@ -137,7 +137,7 @@
         </section>
         <div class="continuation">
           <a class="next" href="../faq/">遇到问题，查看排查步骤 <svg class="icon" aria-hidden="true"><use href="../assets/icons.svg#arrow"></use></svg></a>
-          <a href="https://github.com/rgsix/pane-ferry/blob/v0.1.5/docs/usage.md">完整使用教程 <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
+          <a href="https://github.com/rgsix/pane-ferry/blob/v0.2.0/docs/usage.md">完整使用教程 <svg class="icon small" aria-hidden="true"><use href="../assets/icons.svg#up-right"></use></svg></a>
         </div>
       </div>
     </div>
@@ -156,7 +156,7 @@
         </nav>
       </div>
       <div class="fine">
-        <span>在 <a href="https://github.com/rgsix/pane-ferry/blob/v0.1.5/LICENSE">PolyForm Noncommercial 1.0.0</a> 许可范围内免费使用。</span>
+        <span>在 <a href="https://github.com/rgsix/pane-ferry/blob/v0.2.0/LICENSE">PolyForm Noncommercial 1.0.0</a> 许可范围内免费使用。</span>
         <div><a href="../llms.txt">项目概要</a><a href="../sitemap.xml">站点地图</a></div>
       </div>
     </div>

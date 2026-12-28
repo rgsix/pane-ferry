@@ -74,12 +74,12 @@ for (const route of [...routes, '404.html']) {
     assert.ok(html.includes('>' + tag + '<') && summary.includes(tag));
     const downloads = read('download/index.html');
     const packages = [...downloads.matchAll(/href="https:\/\/github\.com\/[\w-]+\/pane-ferry\/releases\/download\/([^/]+)\/([^"]+)"/g)];
-    assert.equal(packages.length, 5);
+    assert.equal(packages.length, 6);
     for (const [, version, name] of packages) {
       assert.equal(version, tag);
       assert.ok(name === 'SHA256SUMS' || name.includes(app.softwareVersion), name);
     }
-    assert.equal(downloads.match(/<code>[a-f\d]{64}<\/code>/g)?.length, 3);
+    assert.equal(downloads.match(/<code>[a-f\d]{64}<\/code>/g)?.length, 4);
   }
 }
 

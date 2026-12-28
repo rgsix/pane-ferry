@@ -86,7 +86,7 @@
       <div class="wrap">
         <nav class="crumb" aria-label="面包屑"><a href="../">首页</a><span aria-hidden="true">/</span><span aria-current="page">常见问题</span></nav>
         <h1>常见问题</h1>
-        <p>这里按 v0.1.5 正式版整理。第一次连接设备，可以从<a href="../guide/">快速开始</a>逐步操作。</p>
+        <p>这里按 v0.2.0 正式版整理。第一次连接设备，可以从<a href="../guide/">快速开始</a>逐步操作。</p>
       </div>
     </div>
     <div class="wrap document">
@@ -101,15 +101,15 @@
           <h2>网络与配对</h2>
           <details>
             <summary>能通过公网连接家里的电脑吗？</summary>
-            <p>窗渡 v0.1.5 面向可互访的局域网，使用原生 QUIC，默认端口为 UDP 42424。它不提供公网穿透服务，也不会自动修改防火墙。</p>
+            <p>窗渡 v0.2.0 面向可互访的局域网，使用原生 QUIC，默认端口为 UDP 42424（局域网发现使用 UDP 42425）。它不提供公网穿透服务，也不会自动修改防火墙。</p>
           </details>
           <details>
             <summary>邀请还在有效期内，为什么仍然配对失败？</summary>
-            <p>邀请只能用一次。重新生成邀请或重启后，旧邀请会失效。请用最新邀请，在五分钟内完成配对。地址应填写生成邀请那台电脑的局域网 IP 和端口。确认两端已打开窗渡、网络可互访，再按<a href="../guide/#pair">配对步骤</a>重试。</p>
+            <p>邀请只能用一次。重新生成邀请或重启后，旧邀请会失效。请用最新邀请，在五分钟内完成配对。同一局域网通常无需手填地址，若跨网段或发现受限，可展开手动填写对方的局域网 IP 和端口。确认两端已打开窗渡、网络可互访，再按<a href="../guide/#pair">配对步骤</a>重试。</p>
           </details>
           <details>
             <summary>换了 Wi-Fi，需要重新配对吗？</summary>
-            <p>已保存的配对关系会保留。如果对方的局域网 IP 改变，请在「设备管理」更新连接地址。移除一条保存的地址不会撤销设备配对。</p>
+            <p>已保存的配对关系会保留。在同一局域网下，窗渡可通过局域网发现重新定位对方，并在通过 QUIC 身份认证后自动更新保存的连接地址；跨网段时也可在「设备管理」手动更新地址。</p>
           </details>
         </section>
         <section id="windows">
@@ -135,15 +135,15 @@
           <h2>文件、画面与声音</h2>
           <details>
             <summary>文件保存在哪里？剪贴板会自动同步吗？</summary>
-            <p>文件保存在运行应用的电脑上。跨设备剪贴板只在主动复制或粘贴时传输。Mac 与 Ubuntu 的 X11 / XWayland 窗口支持双向复制文本、截图、文件和文件夹，Windows 窗口使用远端剪贴板。<a href="https://github.com/rgsix/pane-ferry/blob/v0.1.5/docs/clipboard.md">查看格式与大小限制</a></p>
+            <p>文件保存在运行应用的电脑上。跨设备剪贴板只在主动复制或粘贴时传输。Mac 与 Ubuntu 的 X11 / XWayland 窗口支持双向复制文本、截图、文件和文件夹，Windows 窗口使用远端剪贴板。<a href="https://github.com/rgsix/pane-ferry/blob/v0.2.0/docs/clipboard.md">查看格式与大小限制</a></p>
           </details>
           <details>
             <summary>可以连接整个桌面吗？</summary>
-            <p>可以。v0.1.5 的整桌面功能仍处于实验阶段。可在「整桌面」选择显示器，连接 Ubuntu GNOME / Wayland 或 Windows 已登录的桌面。调整接收窗口只改变本机画面大小。<a href="https://github.com/rgsix/pane-ferry/blob/v0.1.5/docs/desktop-mode.md">整桌面使用说明</a></p>
+            <p>可以。可在「整桌面」选择物理显示器，连接 Ubuntu GNOME / Wayland、Windows 或 macOS 已登录的桌面。调整接收窗口只改变本机画面大小。<a href="https://github.com/rgsix/pane-ferry/blob/v0.2.0/docs/desktop-mode.md">整桌面使用说明</a></p>
           </details>
           <details>
             <summary>为什么连接后没有声音？</summary>
-            <p>系统声音默认关闭。接收 Windows 或 Ubuntu 的系统播放声音时，在「设备管理」开启「接收这台设备的系统声音」。声音开关独立于应用窗口，关掉画面后要停止收听，请关闭此开关。<a href="https://github.com/rgsix/pane-ferry/blob/v0.1.5/docs/system-audio.md">系统声音说明</a></p>
+            <p>系统声音默认关闭。接收 Windows 或 Ubuntu 的系统播放声音时，在「设备管理」开启「接收这台设备的系统声音」。声音开关独立于应用窗口，关掉画面后要停止收听，请关闭此开关。<a href="https://github.com/rgsix/pane-ferry/blob/v0.2.0/docs/system-audio.md">系统声音说明</a></p>
           </details>
         </section>
         <section id="license">
@@ -154,7 +154,7 @@
           </details>
           <details>
             <summary>窗渡可以用于商业项目吗？</summary>
-            <p>窗渡 PaneFerry 采用 <a href="https://github.com/rgsix/pane-ferry/blob/v0.1.5/LICENSE">PolyForm Noncommercial 1.0.0</a> 源码可用许可证。请核对原文中有关许可用途、个人用途和非商业机构的条款。超出许可范围的商业用途须事先取得单独书面授权。可通过<a href="https://github.com/rgsix/pane-ferry">项目仓库</a>联系维护者。</p>
+            <p>窗渡 PaneFerry 采用 <a href="https://github.com/rgsix/pane-ferry/blob/v0.2.0/LICENSE">PolyForm Noncommercial 1.0.0</a> 源码可用许可证。请核对原文中有关许可用途、个人用途和非商业机构的条款。超出许可范围的商业用途须事先取得单独书面授权。可通过<a href="https://github.com/rgsix/pane-ferry">项目仓库</a>联系维护者。</p>
           </details>
         </section>
         <div class="continuation">
@@ -178,7 +178,7 @@
         </nav>
       </div>
       <div class="fine">
-        <span>在 <a href="https://github.com/rgsix/pane-ferry/blob/v0.1.5/LICENSE">PolyForm Noncommercial 1.0.0</a> 许可范围内免费使用。</span>
+        <span>在 <a href="https://github.com/rgsix/pane-ferry/blob/v0.2.0/LICENSE">PolyForm Noncommercial 1.0.0</a> 许可范围内免费使用。</span>
         <div><a href="../llms.txt">项目概要</a><a href="../sitemap.xml">站点地图</a></div>
       </div>
     </div>
