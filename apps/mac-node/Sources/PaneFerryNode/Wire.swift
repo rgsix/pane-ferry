@@ -54,6 +54,14 @@ final class Wire {
     }
     deinit { finish(); Darwin.close(fd) }
     func finish() { lock.lock(); defer { lock.unlock() }; if !ended { ended = true; shutdown(fd, SHUT_RDWR) } }
+    // Only the final management reply needs draining. A stalled reader must
+    // neither block termination nor slow down normal capture disconnections.
+    func flushAndFinish() {
+        let drained = DispatchSemaphore(value: 0)
+        writer.async { drained.signal() }
+        _ = drained.wait(timeout: .now() + .milliseconds(250))
+        finish()
+    }
     struct Prepared {
         fileprivate var data: Data
         fileprivate var payload = Data()

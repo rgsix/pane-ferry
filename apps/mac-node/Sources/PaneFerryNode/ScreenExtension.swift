@@ -52,6 +52,7 @@ struct DisplayAttachment {
     }
     nonisolated static var available: Bool { PFExtensionDisplay.available }
     private var current: Offer?
+    var hasSession: Bool { current?.client != nil || current?.display != nil }
     private let width = 1920, height = 1080
     private let uptime: () -> TimeInterval
 

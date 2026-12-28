@@ -1,13 +1,29 @@
 #!/usr/bin/env python3
-"""Compile production boundary logic without XCTest or touching desktop contents."""
+"""Compile the production publisher with a probe, using the macOS Command Line Tools."""
 from pathlib import Path
 import subprocess
 import tempfile
+
 root = Path(__file__).resolve().parents[2]
-source = root / 'apps/mac-node/Sources/PaneFerryNode'
-with tempfile.TemporaryDirectory(prefix='paneferry-publisher-boundaries-') as temporary:
-    output = str(Path(temporary) / 'boundaries')
-    subprocess.run(['swiftc', '-module-cache-path', temporary + '/cache',
-        *[str(source / name) for name in ('Wire.swift', 'ProcessIdentity.swift', 'Publisher.swift', 'Clipboard.swift', 'VideoRateController.swift')],
-        str(root / 'tests/swift/MacPublisherBoundarySmoke.swift'), '-o', output], check=True, timeout=120)
-    subprocess.run([output], check=True, timeout=30)
+sources = root / 'apps/mac-node/Sources'
+hardware = sources / 'DisplayHardware'
+
+
+def run_publisher_probe(name):
+    with tempfile.TemporaryDirectory(prefix='paneferry-publisher-') as directory:
+        tmp = Path(directory)
+        (tmp / 'module.modulemap').write_text(
+            f'module DisplayHardware {{ header "{hardware}/include/DisplayHardware.h" export * }}\n')
+        obj = tmp / 'display.o'
+        subprocess.run(['xcrun', 'clang', '-fobjc-arc', '-I', hardware / 'include', '-c',
+                        hardware / 'DisplayHardware.m', '-o', obj], check=True, timeout=60)
+        files = sorted(p for p in (sources / 'PaneFerryNode').glob('*.swift') if p.name != 'main.swift')
+        probe = tmp / 'probe'
+        subprocess.run(['xcrun', 'swiftc', '-module-cache-path', tmp / 'modules', '-I', tmp, *files,
+                        root / 'tests/swift' / name, obj, '-o', probe],
+                       check=True, timeout=180)
+        subprocess.run([probe], check=True, timeout=40)
+
+
+if __name__ == '__main__':
+    run_publisher_probe('MacPublisherBoundarySmoke.swift')

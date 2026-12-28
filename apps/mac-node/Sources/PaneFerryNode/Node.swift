@@ -30,8 +30,17 @@ final class Client {
     private let icons = AppIconCache()
     let screenExtension = ScreenExtension()
     let instanceLock:Int32
+    private var listeners = [String: Int32]()
+    private var stopping = false
+    private var pendingLaunches = 0
+    private let terminate: @MainActor () -> Void
     var clients=[UUID:Client](),timer:Timer?,discovering=false
-    init(_ directory:URL) throws {
+    init(_ directory: URL, terminate: @escaping @MainActor () -> Void = {
+        // AppKit may not complete termination in a headless login session.
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(300)) { _exit(0) }
+        NSApplication.shared.terminate(nil)
+    }) throws {
+        self.terminate = terminate
         try privateDirectory(directory)
         instanceLock=open(directory.appendingPathComponent(".service.lock").path,O_RDWR|O_CREAT|O_NOFOLLOW,0o600)
         guard instanceLock>=0,flock(instanceLock,LOCK_EX|LOCK_NB)==0 else { throw NodeError.invalid_request }
@@ -49,10 +58,16 @@ final class Client {
         if let fd=try? unixSocket(path,listening:false) { close(fd);throw NodeError.invalid_request }
         unlink(path)
         let listener=try unixSocket(path,listening:true)
+        listeners[path] = listener
         let node=self
         DispatchQueue.global().async {
             while true {
-                let fd=accept(listener,nil,nil);if fd<0 { continue }
+                let fd = accept(listener, nil, nil)
+                if fd < 0 {
+                    if errno == EBADF || errno == EINVAL || errno == ENOTSOCK { break }
+                    if errno != EINTR && errno != ECONNABORTED { usleep(50_000) }
+                    continue
+                }
                 var uid:uid_t=0,gid:gid_t=0
                 guard getpeereid(fd,&uid,&gid)==0,uid==geteuid() else { close(fd);continue }
                 let wire=Wire(fd),client=Client(wire,local:local)
@@ -69,6 +84,7 @@ final class Client {
                             let finished=DispatchSemaphore(value:0)
                             Task { @MainActor in
                                 defer { finished.signal() }
+                                guard !node.stopping else { wire.finish(); return }
                                 if node.clients[client.id]==nil {
                                     guard node.clients.count<16 else { wire.finish();return }
                                     node.clients[client.id]=client
@@ -88,6 +104,33 @@ final class Client {
                 }
             }
         }
+    }
+    // Keep controlled and resumable sessions. The catalogue can retain dead
+    // entries until the next launch, and app.launch can suspend before inserting.
+    private var localSessionCount: Int {
+        let sessions = publisher.sessions.values.filter { $0.controller != nil || $0.valid() }
+        return sessions.count + pendingLaunches + (screenExtension.hasSession ? 1 : 0)
+    }
+    private func stop(_ client: Client) throws {
+        // An incoming session may have started since the launcher's node.info.
+        guard localSessionCount == 0 else { throw NodeError.session_controlled }
+        stopping = true
+        timer?.invalidate()
+        screenExtension.stop()
+        for other in clients.values {
+            other.detach()
+            if other !== client { other.wire.finish() }
+        }
+        for (path, listener) in listeners {
+            shutdown(listener, SHUT_RDWR)
+            close(listener)
+            unlink(path)
+        }
+        listeners.removeAll()
+        client.wire.send(["type":"node.stopping"])
+        client.wire.flushAndFinish()
+        close(instanceLock)
+        terminate()
     }
     func owns(_ session:PublishedSession,_ client:Client) -> Bool {
         publisher.sharing && session.controller==client.id && client.session===session && session.valid()
@@ -199,7 +242,7 @@ final class Client {
             "display.extension.offer":["peer_id"], "display.extension.stop":["peer_id","offer"],
             "display.extension.attach":["peer_id","offer","receiver_id","attempt"],
             "display.extension.release":["peer_id","offer","receiver_id"],
-            "node.info":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":[],"session.list":[],
+            "node.info":[],"node.shutdown":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":[],"session.list":[],
             "video.enable":["codec","max_fps","feedback"],"video.configure":["max_fps"],"video.feedback":["frame_id"],"video.keyframe":["window_id"],
             "app.launch":["app_id","request_id","backend","attach","scale_factor"],"session.resume":["session_id"],"session.detach":[],
             "window.focus":["window_id"],"window.close.request":["window_id"],"window.configure":["window_id","width","height"],
@@ -248,7 +291,15 @@ final class Client {
         case "node.info":
             var info = publisher.info()
             info["display_extension_source"] = ScreenExtension.available
+            if client.local {
+                info["bundle_path"] = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
+                info["pid"] = Int(ProcessInfo.processInfo.processIdentifier)
+                info["session_count"] = localSessionCount
+            }
             client.wire.send(info)
+        case "node.shutdown":
+            guard client.local else { throw NodeError.invalid_request }
+            try stop(client)
         case "permissions.request":
             guard client.local else { throw NodeError.invalid_request }
             _ = CGRequestScreenCaptureAccess()
@@ -299,7 +350,12 @@ final class Client {
             }
         case "app.launch":
             guard let app=request["app_id"] as? String,let id=request["request_id"] as? String,request["backend"] as? String == "native" else { throw NodeError.invalid_request }
-            let session=try await publisher.launch(app,id)
+            let session: PublishedSession
+            pendingLaunches += 1
+            do {
+                defer { pendingLaunches -= 1 }
+                session = try await publisher.launch(app, id)
+            }
             client.wire.send(["type":"session.started","backend":"native","display":0,"scale_factor":2],session:session.id)
             if request["attach"] as? Bool != false { try await attach(session,client,snapshot:false) }
         case "session.resume":

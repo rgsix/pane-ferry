@@ -93,8 +93,58 @@ import Darwin
         for _ in 0..<count { result = try wire.read() }
         return result
     }
-    static func main() throws {
-        catalogBoundaries()
+    @MainActor static func nodeManagementBoundaries() async throws {
+        // Use short, isolated paths within Darwin's sockaddr_un limit.
+        let directory = URL(fileURLWithPath: "/tmp/pf-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var terminated = false
+        let node = try Node(directory) { terminated = true }
+        let remote = directory.appendingPathComponent("node.sock").path
+        let local = directory.appendingPathComponent("management.sock").path
+        try node.listen("node.sock", local: false)
+        try node.listen("management.sock", local: true)
+        let peer = UUID()
+        try node.screenExtension.offer(to: peer, authorize: {})
+        try await Task.detached {
+            func request(_ wire: Wire, _ type: String, fields: [String: Any] = [:]) throws -> [String: Any] {
+                var body = fields
+                body["type"] = type
+                body["version"] = 1
+                var data = try JSONSerialization.data(withJSONObject: body)
+                data.append(10)
+                try FileHandle(fileDescriptor: wire.fd, closeOnDealloc: false).write(contentsOf: data)
+                guard let response = try wire.read() else { fatalError("missing \(type) response") }
+                return response
+            }
+            let publisher = Wire(try unixSocket(remote, listening: false))
+            let manager = Wire(try unixSocket(local, listening: false))
+            for wire in [publisher, manager] {
+                let hello = try request(wire, "hello")
+                precondition(hello["type"] as? String == "hello")
+            }
+            let denied = try request(publisher, "node.shutdown")
+            precondition(denied["type"] as? String == "error" && denied["code"] as? String == "invalid_request")
+            let publicInfo = try request(publisher, "node.info")
+            precondition(publicInfo["type"] as? String == "node.info")
+            precondition(publicInfo["bundle_path"] == nil && publicInfo["pid"] == nil)
+            let info = try request(manager, "node.info")
+            precondition(info["bundle_path"] as? String == Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path)
+            precondition(info["pid"] as? Int == Int(getpid()))
+            let malformed = try request(manager, "node.shutdown", fields: ["force": true])
+            precondition(malformed["code"] as? String == "invalid_request")
+            let stopping = try request(manager, "node.shutdown")
+            precondition(stopping["type"] as? String == "node.stopping")
+            let end = try manager.read(), disconnected = try publisher.read()
+            precondition(end == nil && disconnected == nil)
+        }.value
+        precondition(terminated && node.screenExtension.status(for: peer)["state"] as? String == "idle")
+        precondition(!FileManager.default.fileExists(atPath: remote) && !FileManager.default.fileExists(atPath: local))
+        let lock = open(directory.appendingPathComponent(".service.lock").path, O_RDWR)
+        defer { close(lock) }
+        precondition(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0)
+        print("PASS: management-only node identity and shutdown, final reply, socket cleanup and lock release")
+    }
+    static func wireBoundaries() throws {
         let hello = try readRequest(#"{"type":"hello","version":1}"#)
         precondition(hello?["type"] as? String == "hello")
         let buffered = try readRequest(#"{"type":"hello","version":1}"# + "\n" + #"{"type":"next","version":1}"#, count: 2)
@@ -166,6 +216,10 @@ import Darwin
         precondition(frameCount == 24)
         print("PASS: strict binary enable and legacy JSON/Base64 until negotiated")
         sender.finish(); receiver.finish()
+    }
+    @MainActor static func main() async throws {
+        catalogBoundaries()
+        try wireBoundaries()
         let identity=ProcessIdentity.read(getpid())!.identity
         precondition(identity.current && identity.descends(from:identity))
         let reused=ProcessIdentity(pid:identity.pid,started:identity.started+1,executable:identity.executable)
@@ -293,5 +347,6 @@ import Darwin
         precondition(rate.desiredFPS(now:6.9)==35, "fresh display feedback must allow recovery")
         print("PASS: display pacing, feedback after idle and stale IDs")
         print("PASS: Mac publisher exclusion, identifiers, frame and image budgets")
+        try await nodeManagementBoundaries()
     }
 }
