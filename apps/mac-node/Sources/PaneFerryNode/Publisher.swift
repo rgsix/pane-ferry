@@ -49,28 +49,100 @@ func receivedApplication(_ url:URL, _ bundleID:String) -> Bool {
         || path.contains("/io.lanremoteapp.launcher/WindowHosts/")
         || bundleID == "com.apple.loginwindow" || bundleID == "com.apple.SecurityAgent"
 }
+func plistFlag(_ value: Any?) -> Bool {
+    if let number = value as? NSNumber { return number.boolValue }
+    guard let string = value as? String else { return false }
+    return ["1", "true", "yes"].contains(string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+}
+
+func isPublishableAppBundle(url: URL, info: [String: Any], bundleID: String) -> Bool {
+    guard !bundleID.isEmpty, !receivedApplication(url, bundleID),
+          !(info["NSExtension"] is [String: Any]),
+          !["LSUIElement", "LSBackgroundOnly", "NSUIElement"].contains(where: { plistFlag(info[$0]) })
+    else { return false }
+    // Check both the directory entry and its destination, including aliases to helpers.
+    for location in [url.standardizedFileURL, url.resolvingSymlinksInPath().standardizedFileURL] {
+        let path = location.path.lowercased()
+        guard location.pathExtension.lowercased() == "app", !path.contains(".app/"),
+              !path.hasPrefix("/system/library/"), !path.hasPrefix("/library/application support/")
+        else { return false }
+    }
+    return true
+}
+
+func applicationCatalog(_ candidates: [PublishedApp], runningPaths: Set<String>, userApplications: URL) -> [String: PublishedApp] {
+    // scan() must still match the actual running bundle by path, never by bundle ID alone.
+    func priority(_ app: PublishedApp) -> (Int, Int, String) {
+        let path = app.url.path
+        let installed = path.hasPrefix("/Applications/") || path.hasPrefix(userApplications.path + "/")
+        return (runningPaths.contains(path) ? 0 : 1, installed ? 0 : 1, path)
+    }
+    var seen = Set<String>(), result = [String: PublishedApp]()
+    for app in candidates.sorted(by: { priority($0) < priority($1) }) where seen.insert(app.bundleID).inserted {
+        result[app.id] = app
+        if result.count >= 512 { break }
+    }
+    return result
+}
+
 func installedApps() -> [String:PublishedApp] {
+    let userApplications = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
     let roots=[URL(fileURLWithPath:"/Applications"),URL(fileURLWithPath:"/System/Applications"),
-        URL(fileURLWithPath:"/System/Applications/Utilities"),FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
+        URL(fileURLWithPath:"/System/Applications/Utilities"),userApplications]
     var urls=Set<URL>()
     for root in roots {
         guard let iterator=FileManager.default.enumerator(at:root,includingPropertiesForKeys:[.isDirectoryKey],options:[.skipsHiddenFiles,.skipsPackageDescendants]) else { continue }
-        for case let url as URL in iterator where url.pathExtension == "app" { urls.insert(url) }
+        for case let url as URL in iterator where url.pathExtension.lowercased() == "app" { urls.insert(url) }
     }
-    for app in NSWorkspace.shared.runningApplications { if let url=app.bundleURL { urls.insert(url) } }
-    var result=[String:PublishedApp]()
-    for url in urls.sorted(by:{$0.path<$1.path}) {
-        guard let bundle=Bundle(url:url),let id=bundle.bundleIdentifier,!receivedApplication(url,id),
-              bundle.object(forInfoDictionaryKey:"LSUIElement") as? Bool != true,
-              bundle.object(forInfoDictionaryKey:"LSBackgroundOnly") as? Bool != true else { continue }
+    var runningPaths = Set<String>()
+    for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+        guard let url = app.bundleURL, url.pathExtension.lowercased() == "app" else { continue }
+        urls.insert(url)
+        runningPaths.insert(url.path)
+    }
+    let candidates = urls.compactMap { url -> PublishedApp? in
+        guard let bundle = Bundle(url: url), let id = bundle.bundleIdentifier, let info = bundle.infoDictionary,
+              isPublishableAppBundle(url: url, info: info, bundleID: id) else { return nil }
         let hash=SHA256.hash(data:Data((id+"\n"+url.resolvingSymlinksInPath().path).utf8)).prefix(16).map{String(format:"%02x",$0)}.joined()
         let key="desktop-\(hash)"
         let name=(bundle.object(forInfoDictionaryKey:"CFBundleDisplayName") as? String)
             ?? (bundle.object(forInfoDictionaryKey:"CFBundleName") as? String) ?? url.deletingPathExtension().lastPathComponent
-        result[key]=PublishedApp(id:key,name:String(name.prefix(256)),url:url,bundleID:id)
-        if result.count>=512 { break }
+        return PublishedApp(id:key,name:String(name.prefix(256)),url:url,bundleID:id)
     }
-    return result
+    return applicationCatalog(candidates, runningPaths: runningPaths, userApplications: userApplications)
+}
+
+struct WindowListEntry {
+    let id: String, windowID: UInt32, app: PublishedApp, title: String, isOnScreen: Bool, size: CGSize
+    let sessionID: String?, controlled: Bool
+    var hasTitle: Bool { !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    @MainActor func publicValue(icons: AppIconCache) -> [String: Any] {
+        ["id":id, "window_id":windowID, "app_id":app.id, "name":app.name, "title":String(title.prefix(512)),
+         "width":Int(size.width.rounded()), "height":Int(size.height.rounded()),
+         "icon_png":icons.png(for:app.url) ?? NSNull(), "minimized":!isOnScreen,
+         "controlled":controlled, "session_id":sessionID ?? NSNull()]
+    }
+}
+
+// Presentation only. scan() must retain the full set for child discovery and session refresh.
+func filterDisplayableWindows(_ windows: [WindowListEntry]) -> [WindowListEntry] {
+    let titled = windows.filter(\.hasTitle)
+    let titledApps = Set(titled.map { $0.app.id })
+    var fallbacks = [String: WindowListEntry]()
+    for window in windows where window.isOnScreen && !titledApps.contains(window.app.id)
+        && window.size.width >= 200 && window.size.height >= 120 {
+        if let other = fallbacks[window.app.id] {
+            let area = window.size.width * window.size.height
+            let otherArea = other.size.width * other.size.height
+            if area < otherArea || (area == otherArea && window.windowID > other.windowID) { continue }
+        }
+        fallbacks[window.app.id] = window
+    }
+    return (titled + fallbacks.values).sorted {
+        if $0.isOnScreen != $1.isOnScreen { return $0.isOnScreen }
+        return ($0.app.name, $0.title, $0.windowID) < ($1.app.name, $1.title, $1.windowID)
+    }
 }
 struct Target {
     let window:SCWindow, application:NSRunningApplication, app:PublishedApp

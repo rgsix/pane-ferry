@@ -262,15 +262,18 @@ final class Client {
         case "app.list":
             guard publisher.sharing else { throw NodeError.sharing_disabled }
             publisher.apps=installedApps()
-            let apps = publisher.apps.values.sorted { $0.name < $1.name }.map { $0.publicValue(icons: icons) }
+            let apps = publisher.apps.values.sorted { ($0.name, $0.id) < ($1.name, $1.id) }.map { $0.publicValue(icons: icons) }
             client.wire.send(["type":"app.list","apps":apps,"discovery_supported":true,"discovery_error":NSNull()])
         case "window.list":
             let targets=try await publisher.scan()
-            let windows=targets.filter{target in target.rootEligible || publisher.sessions.values.contains{$0.windows[target.window.windowID]?.target.id==target.id && $0.valid()}}.prefix(128).map{target -> [String:Any] in
+            let entries = targets.compactMap { target -> WindowListEntry? in
                 let session=publisher.sessions.values.first{$0.windows[target.window.windowID]?.target.id==target.id && $0.valid()}
-                return ["id":target.id,"window_id":target.window.windowID,"name":target.app.name,"title":String((target.window.title ?? "").prefix(512)),
-                    "icon_png":icons.png(for: target.app.url) ?? NSNull(),"minimized":!target.window.isOnScreen,"controlled":session?.controller != nil,"session_id":session?.id ?? NSNull()]
+                guard target.rootEligible || session != nil else { return nil }
+                return WindowListEntry(id: target.id, windowID: target.window.windowID, app: target.app,
+                    title: target.window.title ?? "", isOnScreen: target.window.isOnScreen, size: target.window.frame.size,
+                    sessionID: session?.id, controlled: session?.controller != nil)
             }
+            let windows = filterDisplayableWindows(entries).prefix(128).map { $0.publicValue(icons: icons) }
             client.wire.send(["type":"window.list","windows":windows,"unavailable_reason":NSNull()])
         case "session.list":
             let sessions=publisher.sessions.values.filter{$0.valid()}.map{["session_id":$0.id,"app_id":$0.appID,"backend":"native","display":0,"controlled":$0.controller != nil] as [String:Any]}

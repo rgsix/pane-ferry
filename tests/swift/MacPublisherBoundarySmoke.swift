@@ -1,6 +1,73 @@
 import AppKit
 import Darwin
 @main struct MacPublisherBoundarySmoke {
+    @MainActor static func catalogBoundaries() {
+        func allowed(_ path: String, _ info: [String: Any] = [:], id: String = "test.example") -> Bool {
+            isPublishableAppBundle(url: URL(fileURLWithPath: path, isDirectory: true), info: info, bundleID: id)
+        }
+        let appPath = "/Applications/Example.app"
+        for path in [appPath, "/Users/test/Applications/Editor.APP", "/System/Applications/Calendar.app",
+                     "/System/Applications/Utilities/Terminal.app"] {
+            precondition(allowed(path), path)
+        }
+        for path in ["/Applications/Widget.appex", "/Applications/Service.xpc", "/Applications/Tool.framework",
+                     "/Applications/Lark.app/Contents/Frameworks/Lark Helper.app",
+                     "/Applications/WeChat.APP/Contents/PlugIns/Mini Program.app",
+                     "/System/Library/CoreServices/CursorUIViewService.app",
+                     "/Library/Application Support/Vendor/Agent.app"] {
+            precondition(!allowed(path), path)
+        }
+        precondition(!allowed(appPath, id: "io.lanremoteapp.host.fixture"))
+        precondition(!allowed(appPath, ["NSExtension": [String: Any]()]))
+        for key in ["LSUIElement", "LSBackgroundOnly", "NSUIElement"] {
+            for flag: Any in [true, NSNumber(value: 2), "1", "TrUe", " YES "] {
+                precondition(!allowed(appPath, [key: flag]))
+            }
+            for flag: Any in [false, NSNumber(value: 0), "0", "false", "no"] {
+                precondition(allowed(appPath, [key: flag]))
+            }
+        }
+        func fixture(_ name: String, _ path: String, bundle: String = "example") -> PublishedApp {
+            PublishedApp(id: name, name: name, url: URL(fileURLWithPath: path), bundleID: bundle)
+        }
+        let installed = fixture("Editor", appPath), copy = fixture("Copy", "/Volumes/Test/Example.app")
+        let user = fixture("User", "/Users/test/Applications/Example.app")
+        let other = fixture("Browser", "/Applications/Browser.app", bundle: "browser")
+        func catalog(_ apps: [PublishedApp], running: Set<String> = []) -> Set<String> {
+            Set(applicationCatalog(apps, runningPaths: running,
+                userApplications: URL(fileURLWithPath: "/Users/test/Applications")).keys)
+        }
+        precondition(catalog([copy, user]) == ["User"])
+        precondition(catalog([user, installed, other, copy]) == ["Editor", "Browser"])
+        precondition(catalog([copy, other, installed, user]) == ["Editor", "Browser"])
+        precondition(catalog([installed, user, copy], running: [copy.url.path]) == ["Copy"])
+
+        func window(_ id: UInt32, _ app: PublishedApp, _ title: String, visible: Bool = true,
+                    width: CGFloat = 800, height: CGFloat = 600) -> WindowListEntry {
+            WindowListEntry(id: "w-\(id)", windowID: id, app: app, title: title, isOnScreen: visible,
+                size: CGSize(width: width, height: height), sessionID: "session", controlled: false)
+        }
+        let list = [
+            window(1, installed, "  \n"), window(2, installed, "", visible: false),
+            window(3, installed, "Notes", visible: false), window(4, other, "", visible: false),
+            window(5, other, "", width: 199), window(6, other, " ", height: 119),
+            window(7, other, "\t", width: 200, height: 120), window(8, other, ""),
+            window(9, user, "Z"), window(10, user, "A", width: 101, height: 60),
+            window(11, copy, "Hidden", visible: false, width: 333.6, height: 220.4)
+        ]
+        precondition(filterDisplayableWindows(Array(list.prefix(6))).map(\.windowID) == [3])
+        precondition(filterDisplayableWindows(Array(list.prefix(7))).map(\.windowID) == [7, 3])
+        for order in [list, Array(list.reversed())] {
+            let entries = filterDisplayableWindows(order)
+            precondition(entries.map(\.windowID) == [8, 10, 9, 11, 3])
+            let value = entries[3].publicValue(icons: AppIconCache { _ in nil })
+            precondition(value["app_id"] as? String == "Copy" && value["session_id"] as? String == "session")
+            precondition(value["width"] as? Int == 334 && value["height"] as? Int == 220)
+            precondition(value["minimized"] as? Bool == true)
+        }
+        print("PASS: app bundle filtering, duplicate selection, window visibility, order and metadata")
+    }
+
     static func readRequest(_ json: String, count: Int = 1) throws -> [String: Any]? {
         var sockets = [Int32](repeating: 0, count: 2)
         precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
@@ -27,6 +94,7 @@ import Darwin
         return result
     }
     static func main() throws {
+        catalogBoundaries()
         let hello = try readRequest(#"{"type":"hello","version":1}"#)
         precondition(hello?["type"] as? String == "hello")
         let buffered = try readRequest(#"{"type":"hello","version":1}"# + "\n" + #"{"type":"next","version":1}"#, count: 2)
