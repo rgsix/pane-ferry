@@ -4,7 +4,7 @@ members = ["crates/audio", "crates/backend-windows", "crates/platform", "crates/
 exclude = ["apps/launcher/src-tauri"]
 [workspace.package]
 license = "PolyForm-Noncommercial-1.0.0"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2021"
 [workspace.dependencies]
 anyhow = "1"

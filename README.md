@@ -8,23 +8,24 @@
 
 ## 快速开始
 
-### 两台电脑分别安装
+### 在两台设备上安装
 
-两端各装一份窗渡，每台设备都可以同时共享本机应用和接收远端窗口。本页按 **v0.1.5 正式版** 编写。在发布页选定版本，展开 **Assets**，下载对应平台的安装包，用同一版本的 `SHA256SUMS` 核对文件。
+Mac、Windows 和 Ubuntu 可以同时共享本机应用和接收远端窗口。Android 手机和平板可作为接收端。在 [v0.2.0 正式版](https://github.com/rgsix/pane-ferry/releases/tag/v0.2.0) 发布页展开 **Assets**，下载两端对应的安装包，用同一版本的 `SHA256SUMS` 核对文件。
 
 | 设备 | 安装方式 |
 | --- | --- |
 | Apple Silicon Mac（macOS 13 及以上） | 解压以 `-macos-arm64.zip` 结尾的安装包，将“窗渡 PaneFerry.app”拖入“应用程序”。 |
 | Windows x86_64 | 运行以 `-windows-x86_64-setup.exe` 结尾的安装程序，按当前用户安装。共享窗口时保持 Windows 桌面已登录并解锁。 |
 | Ubuntu x86_64 | 双击以 `_amd64.deb` 结尾的安装包，用“应用中心”或“软件安装”安装，然后从应用菜单打开窗渡。用户目录安装可选 `-linux-x86_64.tar.gz`。[脚本安装步骤](docs/usage.md#ubuntu脚本安装包保留兼容) |
+| Android 8.0 及以上（arm64-v8a） | 下载开发签名的 `paneferry-v0.2.0-android-arm64-v8a.apk`，核对来源后按系统提示允许安装未知来源应用。 |
 
-Ubuntu 安装包 `paneferry_0.1.5-1_amd64.deb` 随附 GNOME 扩展 v14。在 GNOME 50 上接管本机已有的 Wayland 窗口时，请在“扩展”中启用“窗渡 PaneFerry”。首次安装后若找不到扩展，先保存工作，再注销并重新登录 Ubuntu 桌面。
+Ubuntu 安装包 `paneferry_0.2.0-1_amd64.deb` 随附 GNOME 扩展 v17。在 GNOME 50 上接管本机已有的 Wayland 窗口时，请在“扩展”中启用“窗渡 PaneFerry”。首次安装后若找不到扩展，先保存工作，再注销并重新登录 Ubuntu 桌面。
 
 ### 在 Mac 上打开 Ubuntu 的应用窗口
 
 1. 两台电脑接入可互访的局域网，分别打开窗渡。在 Ubuntu 的“本机共享”确认共享已开启。设备使用原生 QUIC 连接，默认端口为 UDP 42424。
 2. 在 Ubuntu 的“设备管理”点击“生成本机邀请”，通过可信方式把邀请传到 Mac。邀请五分钟内有效，只能使用一次。
-3. 在 Mac 的“设备管理 → 添加设备”填写 Ubuntu 的局域网地址（例如 `192.168.1.20:42424`，请换成实际 IP），粘贴邀请，点击“配对设备”。两端都会保存配对关系。
+3. 在 Mac 的“设备管理 → 添加设备”粘贴邀请，点击“配对设备”。同一局域网内通常会自动找到 Ubuntu，无需手填地址。两端都会保存配对关系。
 4. 在 Mac 的“应用工作台 → 当前设备”选择 Ubuntu。在“运行中的窗口”找到 Firefox，点“连接窗口”。如果 Firefox 已安装但尚未打开，在应用列表找到它，点“在原桌面打开”。
 5. 首次接管时，在 **Ubuntu 本机** 的系统控制授权弹窗点“允许”。现在可以在 Mac 的 Firefox 接收窗口里点击、滚动和输入。
 6. 用完后关闭 **Mac 接收窗口**，Firefox 会继续在 Ubuntu 上运行。下次从“运行中的窗口”重新连接即可。若要结束 Firefox，请在远端应用画面内退出。
@@ -33,7 +34,11 @@ Ubuntu 安装包 `paneferry_0.1.5-1_amd64.deb` 随附 GNOME 扩展 v14。在 GNO
 
 要使用 Windows 上的应用，在 Windows 的“本机共享”开启共享，与控制端配对，再从控制端的“运行中的窗口”选择目标窗口。属于该窗口的菜单和对话框可随主窗口一起显示。[Windows 发布指南](docs/windows-publishing.md)
 
-配对失败时，先核对邀请是否过期、地址是否属于发出邀请的电脑，以及两端能否通过 UDP 42424 通信。已经配对却看不到应用时，检查对方是否开启共享，再点“刷新应用”。已有窗口的变化用“刷新运行状态”查看。[常见问题](docs/usage.md#7-常见问题)
+配对失败时，先核对邀请是否过期，以及两端能否通过 UDP 42424 通信。若局域网发现（UDP 42425）受限，可展开“手动填写对方地址”，输入对方的局域网地址。已经配对却看不到应用时，检查对方是否开启共享，再点“刷新应用”。已有窗口的变化用“刷新运行状态”查看。[常见问题](docs/usage.md#7-常见问题)
+
+### 在 Android 上连接电脑
+
+在电脑的“设备管理”点击“生成本机邀请”。在 Android 的“设备”页点“扫码配对”，扫描电脑上的二维码，核对来源后点“配对设备”。扫码在本机完成，也可直接粘贴邀请码。到工作台的“窗口”栏连接已有窗口，或在“应用”栏搜索并打开应用。[Android 操作说明](apps/android/README.md#操作)
 
 ## 产品功能
 
@@ -42,13 +47,13 @@ Ubuntu 安装包 `paneferry_0.1.5-1_amd64.deb` 随附 GNOME 扩展 v14。在 GNO
 | 应用工作台 | 按名称搜索所选设备的应用或窗口。点星号收藏常用应用，也可从“最近使用”再次打开。切换设备后，已打开的窗口仍连接原设备。 |
 | Ubuntu 独立运行 | 两人需要分别操作时，可在支持的应用条目上点“独立运行”，在独立虚拟桌面启动或恢复该应用。本机使用者可继续操作原桌面。 |
 | 多窗口接管 | 手动连接应用后，可用“新窗口自动接入”选择后续要接入的窗口。“接管全部窗口”会连接这台设备已有和新出现的可接管窗口。两项默认关闭。 |
-| 整桌面（实验功能） | 在“整桌面”选中显示器，点“连接桌面”，可操作 Ubuntu GNOME/Wayland 或 Windows 当前已登录的桌面。调整接收窗口只改变本机显示大小。[整桌面说明](docs/desktop-mode.md) |
+| 整桌面（实验功能） | 在“整桌面”选中显示器，可操作 Mac、Ubuntu GNOME/Wayland 或 Windows 当前已登录的桌面。Mac 只列出物理显示器，操作会影响本机前台。[整桌面说明](docs/usage.md#6-整桌面模式实验功能) |
 | 输入与剪贴板 | 中文由本机输入法组合后提交。跨设备剪贴板仅在主动复制或粘贴时传输。Mac 控制 Ubuntu 的 X11/XWayland 窗口时可双向传递文本、截图、文件和文件夹。控制 Windows 窗口时使用远端剪贴板。[剪贴板格式与上限](docs/clipboard.md) |
 | 窗口尺寸 | 在“显示设置”选择“适配本机窗口”或“保持源窗口尺寸”。Mac 接收窗口的“显示”菜单还可切换全屏或指定固定分辨率。[窗口显示设置](docs/usage.md#4-窗口显示和帧率) |
 | 帧率与画质 | 帧率上限可选 30 或 60 帧/秒，默认 60，实际帧率随画面和连接状态变化。Mac 已打开的窗口可从“显示 → 帧率”即时切换。发布端支持时，Mac 和 Ubuntu 接收端还可试用 4:4:4 清晰色彩，改善彩色文字和细线的显示。 |
 | 系统声音 | 可收听 Windows 或 Ubuntu 的系统播放声音。在“设备管理”为指定设备开启“接收这台设备的系统声音”。声音默认关闭，关闭画面后仍可收听，关闭声音开关即停止。[系统声音说明](docs/system-audio.md) |
 
-开发版的**屏幕扩展**可以把本机桌面扩展到另一台已配对设备的屏幕上。当前 macOS 可以提供扩展桌面，Ubuntu 和 Windows 可以接收画面。Ubuntu 已通过双机实测，Windows 接收端尚待真机验收。[开发版使用说明](docs/screen-extension.md)
+**屏幕扩展**可以把 Mac 桌面扩展到已配对的 Ubuntu、Windows 或 Android 设备。接收端只显示画面，用 Mac 的键鼠操作。Ubuntu 已通过双机实测，Windows 接收端尚待真机验收。[桌面端使用说明](docs/screen-extension.md)
 
 ## 运行链路
 
@@ -62,6 +67,7 @@ Ubuntu Agent 以当前用户身份读取应用名称、图标和可接管的窗�
 
 - `apps/linux-agent`：用户级发布器、私有本机接口、持久图形会话。
 - `apps/launcher`：Mac、Windows、Linux 共用的 Tauri 2 + Vue/TypeScript 管理界面和平台适配。
+- `apps/android` 和 `crates/mobile-core` 提供 Android 接收端和原生 QUIC 连接核心。
 - `apps/mac-windowhost`：Swift/AppKit 原生窗口宿主。
 - `apps/mac-node`：Mac 本机窗口发布、H.264 编码和输入执行辅助组件。
 - `apps/windows-node`：Windows 当前桌面单窗口发布入口。
@@ -87,6 +93,7 @@ Ubuntu Agent 以当前用户身份读取应用名称、图标和可接管的窗�
 | macOS | `bash apps/launcher/scripts/build-macos.sh` | [启动器](apps/launcher/README.md) · [Mac 窗口宿主](apps/mac-windowhost/README.md) |
 | Windows | 在 PowerShell 中运行 `.\scripts\build-windows.ps1` | [Windows 控制端构建](docs/windows-receiving.md#构建和启动) |
 | Ubuntu | `bash scripts/build-deb.sh` | [Debian 包构建](docs/debian-package.md) · [Linux Agent](apps/linux-agent/README.md) |
+| Android arm64-v8a | `bash scripts/build-android.sh` | [Android 构建与安装](apps/android/README.md#构建与安装) |
 
 ## 当前边界
 

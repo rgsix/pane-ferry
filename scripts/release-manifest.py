@@ -13,7 +13,7 @@ import tomllib
 root = Path(__file__).resolve().parents[1]
 os.chdir(root)
 name = sys.argv[1]
-assert name in {"windows", "macos", "linux"}
+assert name in {"windows", "macos", "linux", "android"}
 version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
 if os.environ.get("GITHUB_REF_TYPE") == "tag":
     assert os.environ["GITHUB_REF_NAME"] == "v" + version

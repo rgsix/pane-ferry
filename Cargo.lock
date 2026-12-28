@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-agent"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-audio"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-backend-windows"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "paneferry-platform",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-backend-x11"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-capture"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "paneferry-protocol",
@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-core"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "paneferry-platform",
@@ -924,7 +924,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-mobile-core"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "jni",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-network"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-platform"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "libc",
  "sha2",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-protocol"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-transport"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "base64",
  "paneferry-platform",
@@ -998,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-windows"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",

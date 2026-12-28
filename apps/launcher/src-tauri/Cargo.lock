@@ -2279,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-audio"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -2292,7 +2292,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-launcher"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "if-addrs",
@@ -2315,7 +2315,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-platform"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "libc",
  "sha2",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-protocol"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "paneferry-transport"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "paneferry-platform",
