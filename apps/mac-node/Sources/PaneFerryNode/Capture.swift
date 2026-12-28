@@ -203,7 +203,10 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             let avgBitRate = min(12_000_000, max(3_000_000, w * h * 2 * cap / 60))
             for (key,value) in [(kVTCompressionPropertyKey_RealTime,kCFBooleanTrue as Any),
                                 (kVTCompressionPropertyKey_AllowFrameReordering,kCFBooleanFalse as Any),
-                                (kVTCompressionPropertyKey_ProfileLevel,kVTProfileLevel_H264_Main_AutoLevel as Any),
+                                // Baseline guarantees zero B-frame reordering even on decoders (such as
+                                // Qualcomm OMX.qcom.video.decoder.avc) that buffer 8+ frames on Main profile
+                                // when VideoToolbox omits VUI max_num_reorder_frames=0.
+                                (kVTCompressionPropertyKey_ProfileLevel,kVTProfileLevel_H264_Baseline_AutoLevel as Any),
                                 (kVTCompressionPropertyKey_AverageBitRate,NSNumber(value:avgBitRate) as Any),
                                 (kVTCompressionPropertyKey_MaxKeyFrameInterval,NSNumber(value:cap) as Any),
                                 (kVTCompressionPropertyKey_ExpectedFrameRate,NSNumber(value:cap) as Any)] {
