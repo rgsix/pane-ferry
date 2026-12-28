@@ -1,0 +1,281 @@
+package io.lanremoteapp.android
+
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.os.Build
+import android.view.Surface
+import android.view.SurfaceHolder
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+import org.json.JSONObject
+
+/** All codec access, including release and output draining, belongs to one background thread. */
+internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolder.Callback {
+    interface Listener {
+        fun acknowledge(frameId: Long, generation: Long)
+        fun requestKeyframe(windowId: Long)
+        fun picture(target: VideoTarget?)
+        fun failed(code: String)
+        fun ready()
+    }
+
+    private val inbox = FrameQueue()
+    private val stopped = AtomicBoolean()
+    private val attached = AtomicReference<Surface?>(null)
+    private var surface: Surface? = null
+    private var target: VideoTarget? = null
+    private var gate: FrameGate? = null
+    private var codec: MediaCodec? = null
+    private var codecGeneration = -1L
+    private val output = MediaCodec.BufferInfo()
+    private val pending = mutableMapOf<Long, Long?>()
+    private var pts = 0L
+    private var visible = false
+    private var failures = 0
+    private var lowLatency = Build.VERSION.SDK_INT >= 30
+    private var requestSent = false
+
+    val generation get() = inbox.generation
+
+    init {
+        thread(name = "PaneFerry-AVC") {
+            try {
+                while (!stopped.get()) {
+                    when (val item = inbox.poll(if (pending.isEmpty()) 250 else 3)) {
+                        is FrameQueue.Control -> item.action()
+                        is FrameQueue.Frame -> if (item.generation == generation) decode(item)
+                        FrameQueue.Loss -> recover()
+                        null -> Unit
+                    }
+                    if (pending.isNotEmpty()) {
+                        try {
+                            drain()
+                        } catch (_: MediaCodec.CodecException) {
+                            brokenCodec()
+                        } catch (_: IllegalStateException) {
+                            brokenCodec()
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                listener.failed("invalid_protocol")
+            } finally {
+                release()
+            }
+        }
+    }
+
+    fun enqueue(meta: String, bytes: ByteArray) {
+        if (!stopped.get() && !inbox.offer(meta, bytes)) listener.failed("input_queue_full")
+    }
+
+    fun post(action: () -> Unit) {
+        if (!stopped.get() && !inbox.post(action)) listener.failed("input_queue_full")
+    }
+
+    fun invalidate() {
+        inbox.invalidate()
+    }
+
+    fun stop() {
+        stopped.set(true)
+        attached.set(null)
+        invalidate()
+        inbox.post {}
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        val next = holder.surface
+        attached.set(next)
+        post {
+            if (attached.get() !== next) return@post
+            surface = next
+            listener.ready()
+            refresh()
+        }
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        if (!attached.compareAndSet(holder.surface, null)) return
+        invalidate()
+        post {
+            surface = null
+            reset()
+        }
+    }
+
+    // Called on this worker from an ordered control event, before any frame of the new geometry.
+    fun select(next: VideoTarget?, forceRefresh: Boolean = false) {
+        if (next == target && !forceRefresh) return
+        target = next
+        reset()
+        if (forceRefresh) refresh()
+    }
+
+    private fun reset() {
+        release()
+        gate = target?.let(::FrameGate)
+        requestSent = false
+        failures = 0
+        visible = false
+        listener.picture(null)
+    }
+
+    private fun refresh() {
+        val window = target ?: return
+        if (!requestSent && surface != null && attached.get() === surface) {
+            requestSent = true
+            listener.requestKeyframe(window.windowId)
+        }
+    }
+
+    private fun recover() {
+        gate?.lost()
+        release()
+        refresh()
+    }
+
+    private fun brokenCodec() {
+        lowLatency = false
+        requestSent = false
+        recover()
+        if (surface?.isValid == true && ++failures >= 3) listener.failed("decoder_failed")
+    }
+
+    private fun release() {
+        val old = codec
+        codec = null
+        pending.clear()
+        try {
+            old?.release()
+        } catch (_: IllegalStateException) {
+            // The codec service may have disconnected during a surface transition.
+        }
+    }
+
+    private fun create(size: Dimensions, destination: Surface, packet: ByteArray, fast: Boolean): MediaCodec {
+        val format = MediaFormat.createVideoFormat("video/avc", size.encodedWidth, size.encodedHeight)
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(1024 * 1024, packet.size))
+        if (fast && Build.VERSION.SDK_INT >= 30) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        parameterSets(packet).forEach { (key, data) -> format.setByteBuffer(key, data) }
+        val decoder = MediaCodec.createDecoderByType("video/avc")
+        try {
+            decoder.configure(format, destination, null, 0)
+            decoder.start()
+            return decoder
+        } catch (e: Exception) {
+            decoder.release()
+            throw e
+        }
+    }
+
+    private fun start(size: Dimensions, destination: Surface, packet: ByteArray): MediaCodec {
+        if (lowLatency) {
+            try {
+                return create(size, destination, packet, true)
+            } catch (_: Exception) {
+                lowLatency = false
+            }
+        }
+        return create(size, destination, packet, false)
+    }
+
+    private fun decode(frame: FrameQueue.Frame) {
+        val destination = surface ?: return
+        if (attached.get() !== destination || !destination.isValid) return
+        val gate = gate ?: return
+        val meta = JSONObject(frame.meta)
+        val size = Dimensions(meta.getInt("width"), meta.getInt("height"))
+        val geometry = VideoTarget(meta.getLong("window_id"), meta.getLong("geometry_revision"), size)
+        if (geometry != target || meta.getInt("encoded_width") != size.encodedWidth ||
+            meta.getInt("encoded_height") != size.encodedHeight) return
+        val next = Stream(geometry, meta.getLong("stream_id"))
+        val key = meta.getBoolean("key_frame")
+        val changed = gate.stream != next
+        if (!gate.accept(next, key)) {
+            if (gate.needsKeyframe) refresh()
+            return
+        }
+        if (changed) release()
+        if (key) requestSent = false
+        try {
+            val decoder = codec ?: start(size, destination, frame.bytes).also {
+                codec = it
+                codecGeneration = frame.generation
+            }
+            drain()
+            val slot = decoder.dequeueInputBuffer(10_000)
+            val buffer = if (slot >= 0) decoder.getInputBuffer(slot) else null
+            if (buffer == null || buffer.capacity() < frame.bytes.size || pending.size >= 32) {
+                recover()
+                return
+            }
+            if (frame.generation != generation || attached.get() !== destination) {
+                recover()
+                return
+            }
+            buffer.clear()
+            buffer.put(frame.bytes)
+            pts += 16_667
+            pending[pts] = meta.optLong("frame_id").takeIf { it > 0 }
+            decoder.queueInputBuffer(slot, 0, frame.bytes.size, pts, if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+        } catch (_: Exception) {
+            brokenCodec()
+        }
+    }
+
+    private fun drain() {
+        val decoder = codec ?: return
+        while (true) {
+            val index = decoder.dequeueOutputBuffer(output, 0)
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
+            if (index < 0) return
+            val render = output.size > 0 && output.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 &&
+                codecGeneration == generation && attached.get() === surface && surface?.isValid == true &&
+                pending.containsKey(output.presentationTimeUs)
+            val id = pending.remove(output.presentationTimeUs)
+            decoder.releaseOutputBuffer(index, render)
+            if (render && codecGeneration == generation) {
+                if (id != null) listener.acknowledge(id, codecGeneration)
+                if (!visible) listener.picture(target)
+                failures = 0
+                visible = true
+            }
+        }
+    }
+}
+
+// The Rust receiver has validated the Annex B access unit and bounded each parameter set.
+// Give AVC decoders separate, four-byte-prefixed codec-specific data even with 3-byte start codes.
+internal fun parameterSets(packet: ByteArray): Map<String, ByteBuffer> {
+    val result = mutableMapOf<String, ByteBuffer>()
+    var start = -1
+    var i = 0
+    while (i <= packet.size) {
+        val end = i == packet.size
+        if (end || (i + 2 < packet.size && packet[i] == 0.toByte() &&
+                packet[i + 1] == 0.toByte() && packet[i + 2] == 1.toByte())) {
+            if (start >= 0 && start < i) {
+                val kind = packet[start].toInt() and 31
+                if (kind == 7 || kind == 8) {
+                    val limit = if (packet[i - 1] == 0.toByte()) i - 1 else i
+                    val bytes = ByteBuffer.allocate(4 + limit - start)
+                    bytes.putInt(1).put(packet, start, limit - start)
+                    bytes.flip()
+                    result["csd-${kind - 7}"] = bytes
+                }
+            }
+            if (end || result.size == 2) break
+            start = i + 3
+            if (start < packet.size && packet[start].toInt() and 31 in 1..5) break
+            i = start
+        } else {
+            i++
+        }
+    }
+    return result
+}

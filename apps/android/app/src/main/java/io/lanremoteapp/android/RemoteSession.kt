@@ -1,0 +1,283 @@
+package io.lanremoteapp.android
+
+import android.app.Application
+import androidx.annotation.Keep
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import io.lanremoteapp.android.nativebridge.NativeBridge
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+internal data class RemoteWindow(
+    val video: VideoTarget,
+    val title: String,
+    val visible: Boolean,
+    val role: String,
+) {
+    val id get() = video.windowId
+    constructor(data: JSONObject) : this(
+        VideoTarget(data.getLong("window_id"), data.getLong("geometry_revision"),
+            Dimensions(data.getInt("width"), data.getInt("height"))),
+        data.text("title") ?: "窗口 ${data.getLong("window_id")}",
+        data.optBoolean("visible", true), data.optString("role"),
+    )
+}
+
+internal data class RemoteState(
+    val epoch: Long = 0,
+    val connected: Boolean = false,
+    val status: String? = "连接中…",
+    val notice: String? = null,
+    val windows: List<RemoteWindow> = emptyList(),
+    val selected: Long? = null,
+    val picture: VideoTarget? = null,
+    val authorization: String? = null,
+    val remoteOnly: Boolean = true,
+) {
+    val current get() = windows.firstOrNull { it.id == selected }
+    val video get() = current?.takeIf { it.visible }?.video
+    val canInput get() = connected && authorization == null && picture != null && picture == video
+    val canCopy get() = canInput && !remoteOnly
+    val message get() = status ?: when {
+        current == null -> "等待远端窗口…"
+        !current!!.visible -> "窗口已隐藏，可在窗口列表恢复"
+        picture == null -> "正在接收画面…"
+        else -> authorization
+    }
+
+    fun withWindows(next: List<RemoteWindow>, preferred: Long? = selected): RemoteState {
+        val active = next.firstOrNull { it.id == preferred && it.visible }
+            ?: next.firstOrNull { it.visible } ?: next.firstOrNull()
+        return copy(windows = next, selected = active?.id,
+            picture = picture?.takeIf { active?.visible == true && active.video == it })
+    }
+}
+
+internal fun authorization(state: String) = when (state) {
+    "ready" -> null
+    "pending" -> messageFor("desktop_authorization_pending")
+    "paused" -> messageFor("desktop_input_paused")
+    "denied" -> messageFor("desktop_authorization_denied")
+    else -> messageFor("input_unavailable")
+}
+
+@Keep
+internal class RemoteSession(private val app: Application, launch: Launch?) :
+    ViewModel(), NativeBridge.Callbacks, H264SurfaceDecoder.Listener {
+    val display = launch is Launch.Display
+    val defaultDirect = (launch as? Launch.Window)?.direct == true
+    val expired = launch == null
+    private var pending = launch
+    private val closed = AtomicBoolean()
+    private val epoch = AtomicLong()
+    private val state = MutableStateFlow(RemoteState())
+    val ui = state.asStateFlow()
+    private val handle = AtomicLong()
+    private class Command(val epoch: Long, val body: JSONObject, val videoGeneration: Long?)
+    private val commands = Channel<Command>(128)
+    val decoder = H264SurfaceDecoder(this)
+
+    // Open once, after the first Surface is ready. The ViewModel survives Activity rotation.
+    override fun ready() {
+        val launch = pending ?: return
+        pending = null
+        viewModelScope.launch(Dispatchers.IO) {
+            var id = 0L
+            try {
+                id = PaneFerryClient.openOnIo(app, launch, this@RemoteSession)
+                handle.set(id)
+                for (command in commands) {
+                    if (closed.get()) break
+                    if (command.epoch != epoch.get()) continue
+                    if (command.videoGeneration != null && command.videoGeneration != decoder.generation) continue
+                    try {
+                        PaneFerryClient.commandOnIo(id, command.body)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        if (command.epoch == epoch.get() && !closed.get()) {
+                            if (command.body.optString("op") == "request_keyframe" && e.message == "unsupported_capability") {
+                                failed("unsupported_capability")
+                            } else notice(messageFor(e.message))
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                if (e !is CancellationException) failed(e.message ?: "operation_failed")
+            } finally {
+                handle.set(0)
+                if (id > 0) {
+                    try {
+                        PaneFerryClient.closeOnIo(id)
+                    } catch (_: Exception) {
+                        notice(messageFor("close_failed"))
+                    }
+                }
+            }
+        }
+    }
+
+    @Keep
+    override fun onVideoFrame(metaJson: String, annexB: ByteArray) {
+        decoder.enqueue(metaJson, annexB)
+    }
+
+    @Keep
+    override fun onEvent(eventJson: String) {
+        // Invalidate pending input/feedback immediately, even if the decoder is in a codec call.
+        if (eventJson.length < 512 && eventJson.contains("\"mobile.state\"")) {
+            val data = try { JSONObject(eventJson) } catch (_: Exception) { null }
+            if (data?.optString("type") == "mobile.state" && data.optString("state") in listOf("reconnecting", "stopped")) {
+                epoch.incrementAndGet()
+                decoder.invalidate()
+            }
+        }
+        decoder.post { event(JSONObject(eventJson)) }
+    }
+
+    private fun event(data: JSONObject) {
+        if (closed.get()) return
+        val old = state.value
+        when (data.getString("type")) {
+            "session.snapshot" -> {
+                val next = data.objects("windows", ::RemoteWindow)
+                val fresh = RemoteState(epoch = epoch.get(), status = old.status).withWindows(next, old.selected)
+                state.value = fresh
+                decoder.select(fresh.video)
+            }
+            "mobile.state" -> when (data.getString("state")) {
+                "connected", "reconnected" -> state.update {
+                    it.copy(connected = true, status = null, remoteOnly = display || data.opt("clipboard_remote_only") != false)
+                }
+                "reconnecting" -> {
+                    state.value = RemoteState(epoch = epoch.get(), status = "断线重连中…", selected = old.selected)
+                    decoder.select(null)
+                }
+                "stopped" -> finish(data.text("code"))
+            }
+            "window.created", "window.metadata", "window.destroyed" -> {
+                val id = data.getLong("window_id")
+                val removed = data.getString("type") == "window.destroyed"
+                val list = old.windows.toMutableList()
+                val index = list.indexOfFirst { it.id == id }
+                if (removed) {
+                    if (index >= 0) list.removeAt(index)
+                } else {
+                    val window = RemoteWindow(data)
+                    if (index >= 0) list[index] = window else list.add(window)
+                }
+                val prefer = if (data.getString("type") == "window.created" && data.optString("role") == "dialog") id else old.selected
+                val next = old.withWindows(list, prefer)
+                state.value = next
+                decoder.select(next.video, forceRefresh = old.selected != next.selected && next.selected != id)
+            }
+            "input.authorization" -> {
+                val reason = authorization(data.getString("state"))
+                state.update { it.copy(epoch = epoch.incrementAndGet(), authorization = reason) }
+            }
+            "error" -> notice(messageFor(data.text("code")))
+        }
+    }
+
+    fun select(id: Long) {
+        if (display) return
+        decoder.post {
+            val current = state.value
+            if (current.connected && current.authorization == null && current.windows.any { it.id == id }) {
+                send(current, op("focus_window").put("window_id", id))
+                val next = current.copy(selected = id, picture = null)
+                state.value = next
+                decoder.select(next.video, forceRefresh = true)
+            }
+        }
+    }
+
+    private fun send(snapshot: RemoteState, body: JSONObject, videoGeneration: Long? = null) {
+        if (closed.get() || !snapshot.connected || snapshot.epoch != epoch.get()) return
+        if (display && body.optString("op") != "ack_frame") return
+        if (!commands.trySend(Command(snapshot.epoch, body, videoGeneration)).isSuccess && !closed.get()) {
+            failed("input_queue_full")
+        }
+    }
+
+    fun input(target: VideoTarget, body: JSONObject) {
+        val snapshot = state.value
+        if (display || target != snapshot.video || !snapshot.canInput) return
+        send(snapshot, body.put("window_id", target.windowId))
+    }
+
+    fun configure(target: VideoTarget, size: Dimensions) {
+        val snapshot = state.value
+        if (display || snapshot.video != target || snapshot.authorization != null ||
+            snapshot.current?.role in listOf("desktop", "session")) return
+        send(snapshot, op("configure_window").put("window_id", target.windowId)
+            .put("width", size.width).put("height", size.height))
+    }
+
+    fun paste(read: () -> String?) {
+        val snapshot = state.value
+        if (display || !snapshot.canCopy || snapshot.epoch != epoch.get() || closed.get()) return
+        val text = read()
+        if (text == null || !validText(text)) {
+            notice(messageFor("invalid_text"))
+            return
+        }
+        send(snapshot, op("paste_clipboard").put("window_id", snapshot.selected).put("text", text))
+    }
+
+    suspend fun copy(write: (String) -> Unit) {
+        val snapshot = state.value
+        val id = handle.get()
+        if (display || !snapshot.canCopy || snapshot.epoch != epoch.get() || closed.get() || id == 0L) return
+        try {
+            // A copy may wait up to 3 seconds. Never hold up input, video acknowledgements or close.
+            val text = withContext(Dispatchers.IO) {
+                val body = op("copy_clipboard").put("window_id", snapshot.selected)
+                JSONObject(PaneFerryClient.commandOnIo(id, body)).getString("text")
+            }
+            val now = state.value
+            if (now.canCopy && now.video == snapshot.video && snapshot.epoch == epoch.get() &&
+                !closed.get() && validText(text)) write(text)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            notice(messageFor(e.message))
+        }
+    }
+
+    override fun acknowledge(frameId: Long, generation: Long) {
+        send(state.value, op("ack_frame").put("frame_id", frameId), generation)
+    }
+
+    override fun requestKeyframe(windowId: Long) {
+        if (!display) send(state.value, op("request_keyframe").put("window_id", windowId))
+    }
+
+    override fun picture(target: VideoTarget?) {
+        state.update { it.copy(picture = target) }
+    }
+
+    fun notice(text: String?) {
+        state.update { it.copy(notice = text) }
+    }
+
+    override fun failed(code: String) = finish(code)
+
+    fun finish(code: String? = null) {
+        if (!closed.compareAndSet(false, true)) return
+        epoch.incrementAndGet()
+        commands.cancel()
+        decoder.stop()
+        val reason = code?.let { "已断开 · ${messageFor(it)}" } ?: "已断开"
+        state.value = RemoteState(status = reason)
+    }
+
+    override fun onCleared() = finish()
+}
