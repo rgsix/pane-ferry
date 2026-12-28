@@ -1057,7 +1057,7 @@ impl PublishChannel<'_> {
                         serial = serial.checked_add(1).context("media generation overflow")?;
                         slot.serial = serial;
                         let generation = serial;
-                        let (tx, mut rx) = mpsc::channel::<Packet>(2);
+                        let (tx, mut rx) = mpsc::channel::<Packet>(8);
                         slot.sender = Some(tx);
                         let connection = connection.clone();
                         let channel = channel.clone();
@@ -1093,7 +1093,11 @@ impl PublishChannel<'_> {
                     }
                     // Never wait on an individual window here. Lost P frames
                     // trigger keyframe gating, not broken GOPs.
+                    let was_waiting = slot.needs_keyframe();
                     slot.enqueue(packet, &quota.media);
+                    if !was_waiting && slot.needs_keyframe() && supports_refresh {
+                        let _ = local_tx.try_send(PublisherRequest::Keyframe(window));
+                    }
                     ensure!(
                         supports_refresh || !slot.needs_keyframe(),
                         "publisher upgrade required for media recovery"
