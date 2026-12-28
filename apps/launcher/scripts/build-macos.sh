@@ -13,10 +13,21 @@ install -m 755 ../../target/release/paneferry-network src-tauri/resources/panefe
 npm ci
 npm run tauri -- build
 bundle="src-tauri/target/release/bundle/macos/窗渡 PaneFerry.app"
+SIGN_IDENTITY="${PANEFERRY_CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"PaneFerry Local Dev"'; then
+    SIGN_IDENTITY="PaneFerry Local Dev"
+  else
+    SIGN_IDENTITY="-"
+  fi
+fi
 # Tauri may leave the launcher executable linker-signed without sealing the
-# containing bundle. Seal all embedded helpers before this development build is
-# installed; an unsealed bundle fails macOS strict verification.
-codesign --force --deep --sign - "$bundle"
+# containing bundle. Sign embedded helpers and binaries explicitly before
+# sealing the outer app so certificate-backed TCC requirements stay stable.
+codesign --force --sign "$SIGN_IDENTITY" --identifier io.lanremoteapp.network "$bundle/Contents/Resources/paneferry-network"
+codesign --force --sign "$SIGN_IDENTITY" --identifier local.lanremoteapp.windowhost "$bundle/Contents/Resources/PaneFerryWindowHost.app"
+codesign --force --sign "$SIGN_IDENTITY" --identifier io.lanremoteapp.node "$bundle/Contents/Resources/PaneFerryNode.app"
+codesign --force --sign "$SIGN_IDENTITY" "$bundle"
 codesign --verify --deep --strict "$bundle"
 # Helpers live in Resources; verify their app seals explicitly as well.
 codesign --verify --deep --strict "$bundle/Contents/Resources/PaneFerryWindowHost.app"

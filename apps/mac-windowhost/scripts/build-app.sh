@@ -26,7 +26,19 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - --identifier local.lanremoteapp.windowhost "$APP"
+SIGN_IDENTITY="${PANEFERRY_CODESIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"PaneFerry Local Dev"'; then
+    SIGN_IDENTITY="PaneFerry Local Dev"
+  else
+    SIGN_IDENTITY="-"
+  fi
+fi
+codesign --force --sign "$SIGN_IDENTITY" --identifier local.lanremoteapp.windowhost "$APP"
 codesign --verify --deep --strict "$APP"
-printf '已生成 %s（本机临时签名开发包，未公证）。\n' "$APP"
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  printf '已生成 %s（本机临时签名开发包，未公证）。\n' "$APP"
+else
+  printf '已生成 %s（使用本机证书 %s 签名，未公证）。\n' "$APP" "$SIGN_IDENTITY"
+fi
 printf '通过启动器或带 --native-peer --native-state --native-helper --app 参数启动 Contents/MacOS/PaneFerryWindowHost。\n'

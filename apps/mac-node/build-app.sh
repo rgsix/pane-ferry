@@ -23,4 +23,12 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - --identifier io.lanremoteapp.node "$app"
+SIGN_IDENTITY="${PANEFERRY_CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"PaneFerry Local Dev"'; then
+    SIGN_IDENTITY="PaneFerry Local Dev"
+  else
+    SIGN_IDENTITY="-"
+  fi
+fi
+codesign --force --sign "$SIGN_IDENTITY" --identifier io.lanremoteapp.node "$app"
