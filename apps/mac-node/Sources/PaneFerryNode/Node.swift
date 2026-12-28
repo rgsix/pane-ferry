@@ -374,8 +374,11 @@ final class Client {
             guard publisher.sharing else { throw NodeError.sharing_disabled }
             guard let session=client.session,session.controller==client.id,let window=request["window_id"] as? UInt32,let member=session.member(window) else { throw NodeError.window_unavailable }
             try member.ensureInput()
+            let pointerButton = request["button"] as? Int ?? 0
+            let isScroll = type == "input.pointer" && (4...7).contains(pointerButton)
+            let alreadyActive = member.target.application.isActive || session.target.application.isActive
             if type=="window.focus" || type.hasPrefix("clipboard.") ||
-                (type=="input.pointer" && request["pressed"] as? Bool == true && request["button"] as? Int != 0) ||
+                (type=="input.pointer" && request["pressed"] as? Bool == true && pointerButton != 0 && (!isScroll || !alreadyActive)) ||
                 (type=="input.key.logical" && request["pressed"] as? Bool == true) || type=="input.text.commit" {
                 try await focusForInput(session,member,client)
             }
