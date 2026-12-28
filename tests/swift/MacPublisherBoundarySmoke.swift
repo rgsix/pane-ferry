@@ -77,6 +77,20 @@ import Darwin
             window(25, other, "Feed", visible: false, session: "active-session", openable: false)
         ]
         precondition(filterDisplayableWindows(dedup).map(\.windowID) == [20, 24, 25])
+        // Stacked identical-frame windows (e.g. maximized browser windows) must match by
+        // exact CGWindowID first and fall back to unique title when window ID is unavailable.
+        let stacked = CGRect(x: 0, y: 38, width: 1470, height: 818)
+        let byID = [
+            AXWindowCandidate(windowID: 83, frame: stacked, title: "Same"),
+            AXWindowCandidate(windowID: 205, frame: stacked, title: "Same")
+        ]
+        precondition(matchAXWindowIndex(candidates: byID, targetWindowID: 205, targetFrame: stacked, targetTitle: "Same") == 1)
+        let byTitle = [
+            AXWindowCandidate(windowID: nil, frame: stacked, title: "Tab A"),
+            AXWindowCandidate(windowID: nil, frame: stacked, title: "Tab B")
+        ]
+        precondition(matchAXWindowIndex(candidates: byTitle, targetWindowID: 205, targetFrame: stacked, targetTitle: "Tab B") == 1)
+        precondition(matchAXWindowIndex(candidates: byTitle, targetWindowID: 205, targetFrame: stacked, targetTitle: nil) == nil)
         print("PASS: app bundle filtering, duplicate selection, window visibility, order and metadata")
     }
 

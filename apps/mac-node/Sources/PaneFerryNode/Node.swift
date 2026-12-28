@@ -322,7 +322,12 @@ final class Client {
                 let session=publisher.sessions.values.first{$0.windows[target.window.windowID]?.target.id==target.id && $0.valid()}
                 guard target.rootEligible || session != nil else { return nil }
                 let openable = target.window.isOnScreen || session != nil
-                    || axSnapshot.isOpenable(pid: target.application.processIdentifier, frame: target.window.frame)
+                    || axSnapshot.isOpenable(
+                        pid: target.application.processIdentifier,
+                        windowID: target.window.windowID,
+                        frame: target.window.frame,
+                        title: target.window.title
+                    )
                 return WindowListEntry(id: target.id, windowID: target.window.windowID, app: target.app,
                     title: target.window.title ?? "", isOnScreen: target.window.isOnScreen, size: target.window.frame.size,
                     sessionID: session?.id, controlled: session?.controller != nil, openable: openable)

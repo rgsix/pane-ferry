@@ -132,42 +132,90 @@ struct WindowListEntry {
     }
 }
 
-/// Snapshot AX window frames once per PID so window.list can tell real
+private typealias AXUIElementGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+private let axUIElementGetWindow: AXUIElementGetWindowFn? = {
+    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return nil }
+    return unsafeBitCast(symbol, to: AXUIElementGetWindowFn.self)
+}()
+
+func axWindowID(_ element: AXUIElement) -> UInt32? {
+    guard let getID = axUIElementGetWindow else { return nil }
+    var id: CGWindowID = 0
+    return getID(element, &id) == .success && id != 0 ? id : nil
+}
+
+struct AXWindowCandidate {
+    let windowID: UInt32?, frame: CGRect?, title: String?
+}
+
+/// Resolve an AX window by exact CGWindowID first, then unique frame match,
+/// disambiguating stacked identical-frame windows by non-empty title.
+func matchAXWindowIndex(
+    candidates: [AXWindowCandidate],
+    targetWindowID: UInt32,
+    targetFrame: CGRect,
+    targetTitle: String?
+) -> Int? {
+    let idMatches = candidates.indices.filter { candidates[$0].windowID == targetWindowID }
+    if idMatches.count == 1 { return idMatches[0] }
+    let frameMatches = candidates.indices.filter {
+        guard let frame = candidates[$0].frame else { return false }
+        return abs(frame.minX - targetFrame.minX) < 3 && abs(frame.minY - targetFrame.minY) < 3
+            && abs(frame.width - targetFrame.width) < 3 && abs(frame.height - targetFrame.height) < 3
+    }
+    if frameMatches.count == 1 { return frameMatches[0] }
+    if frameMatches.count > 1, let expected = targetTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty {
+        let titleMatches = frameMatches.filter {
+            candidates[$0].title?.trimmingCharacters(in: .whitespacesAndNewlines) == expected
+        }
+        if titleMatches.count == 1 { return titleMatches[0] }
+    }
+    return nil
+}
+
+/// Snapshot AX window metadata once per PID so window.list can tell real
 /// minimized/other-Space windows apart from hidden orderOut/backing windows.
 final class AXWindowSnapshot {
     private let trusted = AXIsProcessTrusted()
-    private var framesByPID = [pid_t: [CGRect]]()
+    private var candidatesByPID = [pid_t: [AXWindowCandidate]]()
 
-    func isOpenable(pid: pid_t, frame: CGRect) -> Bool {
+    func isOpenable(pid: pid_t, windowID: UInt32, frame: CGRect, title: String?) -> Bool {
         guard trusted else { return true }
-        let frames: [CGRect]
-        if let cached = framesByPID[pid] {
-            frames = cached
+        let candidates: [AXWindowCandidate]
+        if let cached = candidatesByPID[pid] {
+            candidates = cached
         } else {
             let app = AXUIElementCreateApplication(pid)
             var values: CFTypeRef?
-            var loaded = [CGRect]()
+            var loaded = [AXWindowCandidate]()
             if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &values) == .success,
                let windows = values as? [AXUIElement] {
                 for window in windows {
-                    var p: CFTypeRef?, s: CFTypeRef?
-                    guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &p) == .success,
-                          AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &s) == .success,
-                          let p = p, let s = s,
-                          CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { continue }
-                    var point = CGPoint.zero, size = CGSize.zero
-                    AXValueGetValue(p as! AXValue, .cgPoint, &point)
-                    AXValueGetValue(s as! AXValue, .cgSize, &size)
-                    loaded.append(CGRect(origin: point, size: size))
+                    var p: CFTypeRef?, s: CFTypeRef?, t: CFTypeRef?
+                    var rect: CGRect?
+                    if AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &p) == .success,
+                       AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &s) == .success,
+                       let p = p, let s = s,
+                       CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() {
+                        var point = CGPoint.zero, size = CGSize.zero
+                        AXValueGetValue(p as! AXValue, .cgPoint, &point)
+                        AXValueGetValue(s as! AXValue, .cgSize, &size)
+                        rect = CGRect(origin: point, size: size)
+                    }
+                    let axTitle = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &t) == .success
+                        ? (t as? String) : nil
+                    loaded.append(AXWindowCandidate(windowID: axWindowID(window), frame: rect, title: axTitle))
                 }
             }
-            framesByPID[pid] = loaded
-            frames = loaded
+            candidatesByPID[pid] = loaded
+            candidates = loaded
         }
-        return frames.contains {
-            abs($0.minX - frame.minX) < 3 && abs($0.minY - frame.minY) < 3
-                && abs($0.width - frame.width) < 3 && abs($0.height - frame.height) < 3
-        }
+        return matchAXWindowIndex(
+            candidates: candidates,
+            targetWindowID: windowID,
+            targetFrame: frame,
+            targetTitle: title
+        ) != nil
     }
 }
 
@@ -299,18 +347,29 @@ final class PublishedWindow {
         var values:CFTypeRef?
         guard AXUIElementCopyAttributeValue(app,kAXWindowsAttribute as CFString,&values) == .success,
               let windows=values as? [AXUIElement] else { throw NodeError.window_unavailable }
-        var matches=[AXUIElement]()
-        for window in windows {
-            var p:CFTypeRef?,s:CFTypeRef?
-            guard AXUIElementCopyAttributeValue(window,kAXPositionAttribute as CFString,&p) == .success,
-                  AXUIElementCopyAttributeValue(window,kAXSizeAttribute as CFString,&s) == .success,
-                  let p=p,let s=s,CFGetTypeID(p)==AXValueGetTypeID(),CFGetTypeID(s)==AXValueGetTypeID() else { continue }
-            var point=CGPoint.zero,size=CGSize.zero
-            AXValueGetValue(p as! AXValue,.cgPoint,&point);AXValueGetValue(s as! AXValue,.cgSize,&size)
-            if abs(point.x-lastFrame.minX)<3 && abs(point.y-lastFrame.minY)<3
-                && abs(size.width-lastFrame.width)<3 && abs(size.height-lastFrame.height)<3 { matches.append(window) }
+        let candidates = windows.map { window -> AXWindowCandidate in
+            var p: CFTypeRef?, s: CFTypeRef?, t: CFTypeRef?
+            var rect: CGRect?
+            if AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &p) == .success,
+               AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &s) == .success,
+               let p = p, let s = s,
+               CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() {
+                var point = CGPoint.zero, size = CGSize.zero
+                AXValueGetValue(p as! AXValue, .cgPoint, &point)
+                AXValueGetValue(s as! AXValue, .cgSize, &size)
+                rect = CGRect(origin: point, size: size)
+            }
+            let axTitle = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &t) == .success
+                ? (t as? String) : nil
+            return AXWindowCandidate(windowID: axWindowID(window), frame: rect, title: axTitle)
         }
-        guard matches.count == 1 else { throw NodeError.window_unavailable }; return matches[0]
+        guard let index = matchAXWindowIndex(
+            candidates: candidates,
+            targetWindowID: target.window.windowID,
+            targetFrame: lastFrame,
+            targetTitle: target.window.title
+        ) else { throw NodeError.window_unavailable }
+        return windows[index]
     }
     @discardableResult func focus() throws -> NSRunningApplication {
         let window=try axWindow()
