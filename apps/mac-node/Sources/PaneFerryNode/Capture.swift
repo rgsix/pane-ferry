@@ -25,6 +25,7 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var encoderCap = 0
     private var encodedRevision: UInt64 = 0
     private var frameNumber: Int64 = 0
+    private var forceKeyframe = false
     private var streamID = UInt64.random(in: 1...UInt64.max)
     let wire: Wire, session: String, windowID: UInt32, rate: VideoRateController
     let token: UUID
@@ -96,7 +97,7 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func updateRate() async throws { try await stream?.updateConfiguration(config()) }
     func requestKeyframe() {
         queue.async { [self] in
-            if let encoder=encoder { VTCompressionSessionInvalidate(encoder) }; encoder=nil
+            forceKeyframe = true
             if let image=rawLock.withLock({ stopped ? nil : latest }) { encode(image.0, expectedRevision:image.1) }
         }
     }
@@ -196,7 +197,7 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             for (key,value) in [(kVTCompressionPropertyKey_RealTime,kCFBooleanTrue as Any),
                                 (kVTCompressionPropertyKey_AllowFrameReordering,kCFBooleanFalse as Any),
                                 (kVTCompressionPropertyKey_ProfileLevel,kVTProfileLevel_H264_Main_AutoLevel as Any),
-                                (kVTCompressionPropertyKey_AverageBitRate,NSNumber(value:min(48_000_000,max(4_000_000,w*h*6*cap/60))) as Any),
+                                (kVTCompressionPropertyKey_AverageBitRate,NSNumber(value:min(18_000_000,max(4_000_000,w*h*3*cap/60))) as Any),
                                 (kVTCompressionPropertyKey_MaxKeyFrameInterval,NSNumber(value:cap) as Any),
                                 (kVTCompressionPropertyKey_ExpectedFrameRate,NSNumber(value:cap) as Any)] {
                 guard VTSessionSetProperty(encoder,key:key,value:value as CFTypeRef) == noErr else { reportFailure(); return }
@@ -210,8 +211,10 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let info=FrameInfo(width:width,height:height,revision:revision,stream:streamID)
         pendingInfo=info
         if let encoder=encoder {
+            let needKeyframe = frameNumber == 0 || forceKeyframe
+            forceKeyframe = false
             let submitted=VTCompressionSessionEncodeFrame(encoder,imageBuffer:image,presentationTimeStamp:CMTime(value:frameNumber,timescale:Int32(cap)),
-                duration:CMTime(value:1,timescale:Int32(cap)),frameProperties:frameNumber == 0 ? [kVTEncodeFrameOptionKey_ForceKeyFrame:true] as CFDictionary : nil,
+                duration:CMTime(value:1,timescale:Int32(cap)),frameProperties:needKeyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame:true] as CFDictionary : nil,
                 sourceFrameRefcon:nil,infoFlagsOut:nil)
             guard submitted == noErr, VTCompressionSessionCompleteFrames(encoder,untilPresentationTimeStamp:.invalid) == noErr else { reportFailure(); return }
         }
