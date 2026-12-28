@@ -145,3 +145,50 @@ jobs:
             dist/*.tar.gz
             dist/BUILD-INFO-linux.json
           if-no-files-found: error
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android
+          workspaces: |
+            . -> target
+      - uses: taiki-e/install-action@cargo-ndk
+      - name: Test and build Android APK
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ -z "${ANDROID_NDK_HOME:-}" && -n "${ANDROID_NDK_LATEST_HOME:-}" ]]; then
+            export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          fi
+          cargo test --locked -p paneferry-mobile-core
+          (cd apps/android && ./gradlew testDebugUnitTest lintDebug)
+          bash scripts/build-android.sh
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          grep -Fq "versionName = \"$version\"" apps/android/app/build.gradle.kts
+          apk="apps/android/app/build/outputs/apk/debug/app-debug.apk"
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          test -n "$apksigner"
+          "$apksigner" verify --verbose "$apk"
+          mkdir -p dist
+          cp "$apk" "dist/paneferry-v$version-android-arm64-v8a.apk"
+          python3 scripts/release-manifest.py android 'dist/*-android-arm64-v8a.apk'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: |
+            dist/*-android-arm64-v8a.apk
+            dist/BUILD-INFO-android.json
+          if-no-files-found: error
