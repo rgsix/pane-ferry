@@ -134,7 +134,7 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
                 devices = status
                 val peer = status.peers.firstOrNull { it.id == id } ?: status.peers.firstOrNull()
                 selected = peer
-                if (initial || peer == null) workbench = peer != null
+                if (initial) workbench = peer != null
                 initial = false
                 if (workbench && peer != null) {
                     overview = PaneFerryClient.overview(getApplication(), peer.id)

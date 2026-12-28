@@ -66,8 +66,8 @@ internal class PairFields(val address: String, val invitation: String)
 internal fun pastedFields(text: String): PairFields? {
     if (text.length !in 64..32768) return null
     val tokens = text.split(Regex("""[\s,，。；;："'<>]+"""))
-    val code = tokens.firstOrNull(::validInvitation) ?: return null
-    val host = tokens.asSequence().map { it.substringAfter("://").substringAfter("address:") }
+    val code = tokens.asSequence().map { it.substringAfterLast(':') }.firstOrNull(::validInvitation) ?: return null
+    val host = tokens.asSequence().map { it.substringAfter("地址:").substringAfter("address:").substringAfter("://") }
         .firstOrNull { ('.' in it || ':' in it) && validAddress(it) }
     return PairFields(host.orEmpty(), code)
 }

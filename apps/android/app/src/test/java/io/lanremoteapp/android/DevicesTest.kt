@@ -23,6 +23,9 @@ class DevicesTest {
         val parts = pastedFields("地址：192.168.1.20:42424\n邀请码：$code")!!
         assertEquals("192.168.1.20:42424", parts.address)
         assertEquals(code, parts.invitation)
+        val ascii = pastedFields("地址:office.local:42424 邀请码:$code")!!
+        assertEquals("office.local:42424", ascii.address)
+        assertEquals(code, ascii.invitation)
         assertTrue(validInvitation(code))
         assertFalse(validInvitation("1234"))
         assertFalse(validInvitation("$code="))
