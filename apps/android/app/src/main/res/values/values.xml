@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">窗渡 PaneFerry</string>
+    <style name="PaneFerry" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">#101C25</item>
+        <item name="android:colorAccent">#00766A</item>
+    </style>
+</resources>

@@ -9,3 +9,8 @@ apps/launcher/src-tauri/gen/
 .env
 .env.*
 apps/launcher/src-tauri/resources/
+apps/android/.gradle/
+apps/android/.kotlin/
+apps/android/local.properties
+apps/android/**/build/
+apps/android/app/src/main/jniLibs/
