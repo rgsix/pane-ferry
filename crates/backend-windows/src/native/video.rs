@@ -972,7 +972,7 @@ mod tests {
         let (width, height) = (2560, 1440);
         let mut pixels = vec![255u8; width as usize * height as usize * 4];
         // A detailed, deterministic desktop-like grid with scrolling rows.
-        for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = i % width as usize;
             let y = i / width as usize;
             pixel[0] = if x % 13 < 7 && y % 23 < 13 { 32 } else { 220 };

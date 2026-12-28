@@ -451,12 +451,16 @@ mod tests {
         assert!(first
             .cpu_image()?
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p[..3] == [0, 0, 255]));
         assert!(resized
             .cpu_image()?
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p[..3] == [255, 255, 255]));
         drop(first);
         assert!(lease.upgrade().is_none());
@@ -521,8 +525,10 @@ mod tests {
                 .reply()?;
             assert_eq!(snapshot.len(), target.0 as usize * target.1 as usize * 4);
             assert!(snapshot
-                .chunks_exact(4)
-                .zip(reference.data.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(reference.data.as_chunks::<4>().0)
                 .all(|(a, b)| a[..3] == b[..3]));
             if pass == 0 {
                 retained = snapshot;
@@ -583,8 +589,10 @@ mod tests {
                 .reply()?;
             assert!(
                 snapshot
-                    .chunks_exact(4)
-                    .zip(old.data.chunks_exact(4))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(old.data.as_chunks::<4>().0)
                     .all(|(a, b)| a[..3] == b[..3]),
                 "fine detail/filter must match the former render target"
             );
@@ -615,15 +623,17 @@ mod tests {
                 .get_image(ImageFormat::Z_PIXMAP, pixmap, 0, 0, 1470, 809, u32::MAX)?
                 .reply()?;
             assert_eq!(snapshot.len(), 1470 * 809 * 4);
-            assert!(snapshot.chunks_exact(4).all(|p| p[..3]
+            assert!(snapshot.as_chunks::<4>().0.iter().all(|p| p[..3]
                 == [
                     (color & 255) as u8,
                     ((color >> 8) & 255) as u8,
                     ((color >> 16) & 255) as u8
                 ]));
             assert!(snapshot
-                .chunks_exact(4)
-                .zip(old.data.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(old.data.as_chunks::<4>().0)
                 .all(|(a, b)| a[..3] == b[..3]));
         }
         scaler.clear(&conn);

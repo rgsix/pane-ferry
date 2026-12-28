@@ -1214,11 +1214,11 @@ mod tests {
                         assert!(encoder.request_keyframe());
                     }
                     let mut data = vec![0; 384 * 216 * 4];
-                    for pixel in data.chunks_exact_mut(4) {
+                    for pixel in data.as_chunks_mut::<4>().0 {
                         random ^= random << 13;
                         random ^= random >> 17;
                         random ^= random << 5;
-                        pixel.copy_from_slice(&random.to_le_bytes());
+                        *pixel = random.to_le_bytes();
                         pixel[3] = 255;
                     }
                     let image = Arc::new(CapturedImage {
@@ -1702,7 +1702,9 @@ mod tests {
                 });
                 let rgb: Vec<_> = image
                     .data
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|p| [p[2], p[1], p[0]])
                     .collect();
                 let packet = encoder.encode(&image).unwrap();
@@ -1711,7 +1713,9 @@ mod tests {
                 assert!(
                     image
                         .data
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .flat_map(|p| [p[2], p[1], p[0]])
                         .eq(rgb.iter().copied()),
                     "source pixels mutated"

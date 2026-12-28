@@ -304,7 +304,9 @@ mod tests {
             bits.push('0');
         }
         bits.as_bytes()
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 2).unwrap())
             .collect()
     }

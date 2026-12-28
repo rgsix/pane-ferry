@@ -556,12 +556,19 @@ mod tests {
         let VideoCapture::Cpu(image) = next.as_ref() else {
             bail!("software choice must restore capture-side snapshots")
         };
-        assert!(image.data.chunks_exact(4).all(|p| p[..3] == [0, 255, 0]));
+        assert!(image
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[..3] == [0, 255, 0]));
         drop(worker);
         assert!(frame
             .cpu_image()?
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p[..3] == [0, 0, 255]));
         painter.free_gc(gc)?;
         painter.free_pixmap(pixmap)?;

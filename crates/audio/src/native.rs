@@ -494,11 +494,11 @@ fn playback_loop(
                 stats.missing.fetch_add(missing, Ordering::Relaxed);
                 stats.concealed.fetch_add(concealed, Ordering::Relaxed);
                 converted.clear();
-                for frame in pcm.chunks_exact(2) {
-                    resampler.push([frame[0], frame[1]], &mut converted);
+                for frame in pcm.as_chunks::<2>().0 {
+                    resampler.push(*frame, &mut converted);
                 }
-                for frame in converted.chunks_exact(2) {
-                    if queue.force_push([frame[0], frame[1]]).is_some() {
+                for frame in converted.as_chunks::<2>().0 {
+                    if queue.force_push(*frame).is_some() {
                         stats.pcm_drops.fetch_add(1, Ordering::Relaxed);
                     }
                 }

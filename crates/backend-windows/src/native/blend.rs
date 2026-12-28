@@ -1,12 +1,17 @@
 //! Premultiplied BGRA over an opaque scene. No GPU or extra image allocation.
 
 fn scalar(source: &[u8], output: &mut [u8], background: bool) {
-    for (src, dst) in source.chunks_exact(4).zip(output.chunks_exact_mut(4)) {
+    for (src, dst) in source
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(output.as_chunks_mut::<4>().0)
+    {
         if background {
-            dst.copy_from_slice(&[24, 24, 24, 255]);
+            *dst = [24, 24, 24, 255];
         }
         match src[3] {
-            255 => dst.copy_from_slice(src),
+            255 => *dst = *src,
             0 => {}
             alpha => {
                 for c in 0..3 {
@@ -91,7 +96,7 @@ mod tests {
             for value in source.iter_mut().chain(destination.iter_mut()) {
                 *value = next();
             }
-            for (i, p) in source[1..].chunks_exact_mut(4).enumerate() {
+            for (i, p) in source[1..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 p[3] = i as u8;
             }
             for background in [false, true] {

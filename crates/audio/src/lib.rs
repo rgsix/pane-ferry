@@ -85,7 +85,7 @@ mod tests {
                 convert.push([0.25, -0.5], &mut result);
             }
             assert!((result.len() as i64 - 96_000).abs() <= 4);
-            assert!(result.chunks_exact(2).all(|s| s == [0.25, -0.5]));
+            assert!(result.as_chunks::<2>().0.iter().all(|s| *s == [0.25, -0.5]));
         }
     }
     #[test]

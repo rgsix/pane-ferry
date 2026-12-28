@@ -205,8 +205,8 @@ pub fn subscribe() -> Result<Subscription> {
                         break;
                     }
                     let created = Instant::now();
-                    for (out, bytes) in pcm.iter_mut().zip(raw.chunks_exact(4)) {
-                        let v = f32::from_le_bytes(bytes.try_into().unwrap());
+                    for (out, bytes) in pcm.iter_mut().zip(raw.as_chunks::<4>().0) {
+                        let v = f32::from_le_bytes(*bytes);
                         *out = if v.is_finite() {
                             v.clamp(-1.0, 1.0)
                         } else {
@@ -386,15 +386,13 @@ impl Player {
                             jitter.underrun();
                             stats.lock().unwrap().underruns += 1;
                         }
-                        for bytes in raw.chunks_exact_mut(4) {
-                            bytes.copy_from_slice(
-                                &if play {
-                                    queue.pop_front().unwrap()
-                                } else {
-                                    0.0f32
-                                }
-                                .to_le_bytes(),
-                            );
+                        for bytes in raw.as_chunks_mut::<4>().0 {
+                            *bytes = if play {
+                                queue.pop_front().unwrap()
+                            } else {
+                                0.0f32
+                            }
+                            .to_le_bytes();
                         }
                         input.write_all(&raw)?;
                         if play {

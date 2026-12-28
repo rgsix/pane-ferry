@@ -17,8 +17,8 @@ fn benchmark_native_scene_composition() {
         surfaces: vec![],
     };
     let mut pixels = vec![0u8; 2560 * 1440 * 4];
-    for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
-        p.copy_from_slice(&[(i % 197) as u8, (i % 149) as u8, (i % 251) as u8, 255]);
+    for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *p = [(i % 197) as u8, (i % 149) as u8, (i % 251) as u8, 255];
     }
     let overlay = RECT {
         left: 100,
@@ -229,7 +229,9 @@ fn menu_pixels_and_pointer_are_part_of_parent_capture() -> Result<()> {
         if let Some((_, _, pixels)) = desktop.scene.as_mut().unwrap().frame()? {
             // The fixture background is blue; only its popup paints magenta.
             menu_pixels = pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|p| p[0] > 230 && p[1] < 25 && p[2] > 230)
                 .count()
                 > 100;
@@ -336,7 +338,9 @@ fn verify_new_window(desktop: &mut Desktop, anchor: &Target, result: &str) -> Re
             .surfaces
             .iter()
             .any(|w| w.target.name == "PaneFerry new scene window")
-            && p.chunks_exact(4)
+            && p.as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|c| c[2] > 230 && c[0] < 25 && c[1] < 25)
                 .count()
                 > 100
@@ -419,7 +423,9 @@ fn modal_is_composed_outside_parent_and_receives_parent_stream_input() -> Result
         .context("fixture parent missing")?;
     desktop.attach(&anchor, 30)?;
     wait_scene(&mut desktop, |_, p| {
-        p.chunks_exact(4)
+        p.as_chunks::<4>()
+            .0
+            .iter()
             .filter(|c| c[1] > 230 && c[0] < 25 && c[2] < 25)
             .count()
             > 100

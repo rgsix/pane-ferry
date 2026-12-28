@@ -644,7 +644,7 @@ fn paint_base(layout: &Layout, rect: RECT, w: u32, h: u32, source: &[u8], output
         blend::over(source, output, true);
     } else {
         output.fill(24);
-        for pixel in output.chunks_exact_mut(4) {
+        for pixel in output.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
         paint(layout, rect, w, h, source, output);
