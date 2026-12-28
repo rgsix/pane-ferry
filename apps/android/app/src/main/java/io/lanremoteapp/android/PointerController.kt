@@ -7,6 +7,44 @@ import android.view.ViewConfiguration
 import kotlin.math.abs
 import kotlin.math.hypot
 
+private fun Pixel.distance(other: Pixel) = hypot(x - other.x, y - other.y)
+private fun Pixel.midpoint(other: Pixel) = Pixel((x + other.x) / 2f, (y + other.y) / 2f)
+
+/** Keep the initial geometry for the entire gesture, even across video recompositions. */
+internal class TwoFingerGesture(
+    private val start: Viewport,
+    private val first: Pixel,
+    private val second: Pixel,
+    private val slop: Float,
+    allowRightClick: Boolean,
+) {
+    private val origin = first.midpoint(second)
+    private val span = first.distance(second).coerceAtLeast(1f)
+    private var previous = origin
+    private var pinching = false
+    private var dragging = false
+    var rightClick = allowRightClick
+        private set
+
+    fun move(a: Pixel, b: Pixel, scroll: (Float, Float) -> Unit, transform: (Viewport) -> Unit) {
+        val center = a.midpoint(b)
+        val distance = a.distance(b)
+        if (abs(distance - span) > slop) pinching = true
+        if (origin.distance(center) > slop) dragging = true
+        if (pinching || dragging || first.distance(a) > slop || second.distance(b) > slop) rightClick = false
+        when {
+            pinching -> {
+                val zoom = start.zoom * distance / span
+                transform(start.zoomAt(if (zoom < 1.06f) 1f else zoom, origin, center))
+            }
+            dragging && start.zoom > 1.02f -> transform(start.zoomAt(start.zoom, origin, center))
+            dragging -> scroll(previous.x - center.x, center.y - previous.y)
+            else -> return
+        }
+        previous = center
+    }
+}
+
 internal class PointerController(
     private val view: View,
     private val send: (Pixel, Int, Boolean) -> Unit,
@@ -25,7 +63,9 @@ internal class PointerController(
     private var tracking = false
     private var moved = false
     private var multiple = false
-    private var allowRightClick = false
+    private var gesture: TwoFingerGesture? = null
+    private var outside = false
+    private var onZoom: (ZoomState) -> Unit = {}
     private var longPressed = false
     private var dragging = false
     private var mouseButtons = 0
@@ -39,11 +79,13 @@ internal class PointerController(
         }
     }
 
-    fun update(area: Viewport?, direct: Boolean, rate: Float, reset: Boolean) {
-        if (reset || this.direct != direct || viewport !== area) cancel()
+    fun update(area: Viewport?, direct: Boolean, rate: Float, reset: Boolean, onZoom: (ZoomState) -> Unit) {
+        if (reset || this.direct != direct || viewport?.host != area?.host || viewport?.source != area?.source) cancel()
         if (area != null && (reset || viewport == null)) {
             cursor = Pixel((area.source.width - 1) / 2f, (area.source.height - 1) / 2f)
         }
+        this.onZoom = onZoom
+        if (area != null && !direct) cursor = area.visibleCursor(cursor)
         viewport = area
         this.direct = direct
         sensitivity = rate
@@ -51,6 +93,7 @@ internal class PointerController(
     }
 
     fun marker(): Pixel? = if (direct || mouseVisible) null else viewport?.screenAt(cursor)
+    fun screenAt(point: Pixel) = viewport?.screenAt(point)
 
     private fun click(button: Int) {
         send(cursor, button, true)
@@ -69,6 +112,7 @@ internal class PointerController(
         releaseDrag()
         buttons(0)
         tracking = false
+        gesture = null
         lastTap = 0
         wheelX = 0f
         wheelY = 0f
@@ -121,10 +165,16 @@ internal class PointerController(
         return true
     }
 
-    private fun center(event: MotionEvent) = Pixel(
-        (event.getX(0) + event.getX(1)) / 2f,
-        (event.getY(0) + event.getY(1)) / 2f,
-    )
+    private fun MotionEvent.point(index: Int) = Pixel(getX(index), getY(index))
+
+    private fun movePair(event: MotionEvent) {
+        gesture?.move(event.point(0), event.point(1), { dx, dy -> scroll(dx / step, dy / step) }) { next ->
+            viewport = next
+            cursor = next.visibleCursor(cursor)
+            onZoom(next.transform)
+            view.invalidate()
+        }
+    }
 
     fun touch(event: MotionEvent, primaryClick: () -> Unit): Boolean {
         val area = viewport ?: return false
@@ -136,16 +186,20 @@ internal class PointerController(
             MotionEvent.ACTION_DOWN -> {
                 mouseVisible = false
                 val absolute = area.sourceAt(point.x, point.y)
-                if (direct && absolute == null) return false
+                // A pinch may start on a letterbox. Never turn that contact into a direct click.
+                outside = direct && absolute == null
                 tracking = true
                 moved = false
                 multiple = false
+                gesture = null
                 longPressed = false
                 down = point
                 previous = point
                 if (direct) {
-                    cursor = requireNotNull(absolute)
-                    view.postDelayed(longPress, tapTimeout.toLong())
+                    if (absolute != null) {
+                        cursor = absolute
+                        view.postDelayed(longPress, tapTimeout.toLong())
+                    }
                 } else if (lastTap != 0L && event.eventTime - lastTap <= ViewConfiguration.getDoubleTapTimeout() &&
                     hypot(point.x - lastTapAt.x, point.y - lastTapAt.y) <= config.scaledDoubleTapSlop) {
                     dragging = true
@@ -160,24 +214,24 @@ internal class PointerController(
                 when (event.actionMasked) {
                     MotionEvent.ACTION_POINTER_DOWN -> {
                         view.removeCallbacks(longPress)
+                        gesture = if (!multiple && event.pointerCount == 2)
+                            TwoFingerGesture(area, event.point(0), event.point(1), slop.toFloat(),
+                                !direct && !moved && !dragging && !longPressed)
+                        else null
                         releaseDrag()
                         multiple = true
-                        allowRightClick = !direct && event.pointerCount == 2 && !moved
-                        down = center(event)
-                        previous = down
                         wheelX = 0f
                         wheelY = 0f
                     }
+                    MotionEvent.ACTION_POINTER_UP -> if (event.pointerCount == 2) {
+                        movePair(event)
+                        down = event.point(1 - event.actionIndex)
+                    }
                     MotionEvent.ACTION_MOVE -> {
                         if (multiple) {
-                            if (event.pointerCount != 2) return true
-                            val now = center(event)
-                            if (hypot(now.x - down.x, now.y - down.y) > slop) moved = true
-                            if (moved) {
-                                scroll((previous.x - now.x) / step, (now.y - previous.y) / step)
-                                previous = now
-                            }
-                        } else if (!longPressed) {
+                            if (event.pointerCount == 2) movePair(event)
+                            else if (event.pointerCount == 1 && down.distance(point) > slop) moved = true
+                        } else if (!longPressed && !outside) {
                             if (hypot(point.x - down.x, point.y - down.y) > slop) moved = true
                             if (moved || dragging) {
                                 view.removeCallbacks(longPress)
@@ -186,7 +240,7 @@ internal class PointerController(
                                     send(cursor, 1, true)
                                 }
                                 val next = if (direct) area.sourceAt(point.x, point.y, clamp = true)!!
-                                    else area.source.move(cursor, point.x - previous.x, point.y - previous.y, sensitivity)
+                                    else area.trackpadMove(cursor, point.x - previous.x, point.y - previous.y, sensitivity)
                                 setCursor(next)
                                 previous = point
                             }
@@ -198,7 +252,8 @@ internal class PointerController(
                         when {
                             dragging -> releaseDrag()
                             moved || longPressed || elapsed >= tapTimeout -> Unit
-                            multiple -> if (allowRightClick) click(3)
+                            multiple -> if (gesture?.rightClick == true && down.distance(point) <= slop) click(3)
+                            outside -> Unit
                             else -> {
                                 if (direct) cursor = area.sourceAt(point.x, point.y) ?: return true
                                 primaryClick()

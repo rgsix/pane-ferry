@@ -3,14 +3,17 @@ package io.lanremoteapp.android
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.pm.ActivityInfo
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
 import android.view.KeyEvent
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,6 +25,9 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -29,68 +35,122 @@ import kotlinx.coroutines.launch
 internal class RemoteWindowActivity : SessionActivity() {
     private lateinit var controls: RemoteInputView
 
+    private fun immersive() {
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) immersive()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (isFinishing) return
+        immersive()
         controls = RemoteInputView(this, session)
         setContent {
             PaneTheme(dark = true) {
                 val state by session.ui.collectAsStateWithLifecycle()
-                var expanded by rememberSaveable { mutableStateOf(true) }
-                var direct by rememberSaveable { mutableStateOf(session.defaultDirect) }
-                var rate by rememberSaveable { mutableFloatStateOf(1f) }
-                var fit by rememberSaveable { mutableStateOf(false) }
-                VideoStage(session, state, Modifier.fillMaxSize().safeDrawingPadding().onPreviewKeyEvent {
-                    controls.hardware(it.nativeKeyEvent)
-                }) { host, area ->
-                    val canResize = state.current?.role !in listOf("desktop", "session")
-                    val target by rememberUpdatedState(state.video)
-                    // Acknowledged geometry does not itself trigger a resize request.
-                    LaunchedEffect(host, state.selected, fit, state.epoch, state.connected, canResize, state.video != null) {
-                        if (fit && canResize && state.connected && host.width > 1 && host.height > 1) {
-                            delay(220)
-                            target?.let { session.configure(it, host.constrained()) }
-                        }
+                RemoteScreen(state)
+            }
+        }
+    }
+
+    @Composable
+    private fun RemoteScreen(state: RemoteState) {
+        var direct by rememberSaveable { mutableStateOf(session.defaultDirect) }
+        var rate by rememberSaveable { mutableFloatStateOf(1f) }
+        var fit by rememberSaveable { mutableStateOf(false) }
+        var transform by remember(state.epoch, state.video) { mutableStateOf(ZoomState()) }
+        val canResize = state.current?.role !in listOf("desktop", "session")
+        VideoStage(session, state, Modifier.fillMaxSize().displayCutoutPadding().imePadding().onPreviewKeyEvent {
+            controls.hardware(it.nativeKeyEvent)
+        }, transform) { host, area ->
+            val target by rememberUpdatedState(state.video)
+            // Pinching only changes the local viewport. Only explicit fit follows host size changes.
+            LaunchedEffect(host, state.selected, fit, state.epoch, state.connected, canResize, state.video != null) {
+                if (fit && canResize && state.connected && host.width > 1 && host.height > 1) {
+                    delay(220)
+                    target?.let { session.configure(it, host.constrained()) }
+                }
+            }
+            AndroidView(factory = { controls }, modifier = Modifier.fillMaxSize()) { view ->
+                view.bind(state, area, direct, rate) { transform = it }
+            }
+            FloatingControls(state, transform.zoom > 1.05f, { transform = ZoomState() },
+                mode = { FilterChip(direct, { direct = !direct }, { Text(if (direct) "直触" else "触控板") }) },
+                preferences = {
+                    if (!direct) Sensitivity(rate) { rate = it }
+                    if (canResize) FilterChip(fit, { fit = !fit }, { Text("适配本机屏幕") })
+                })
+        }
+    }
+
+    @Composable
+    private fun BoxScope.FloatingControls(
+        state: RemoteState,
+        zoomed: Boolean,
+        resetZoom: () -> Unit,
+        mode: @Composable () -> Unit,
+        preferences: @Composable () -> Unit,
+    ) {
+        var expanded by rememberSaveable { mutableStateOf(false) }
+        var more by rememberSaveable { mutableStateOf(false) }
+        var landscape by remember { mutableStateOf(requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) }
+        Surface(Modifier.align(Alignment.BottomEnd).padding(8.dp).widthIn(max = 760.dp),
+            shape = RoundedCornerShape(24.dp), color = if (expanded) Color(0xEB17292F) else Color(0xB517292F),
+            contentColor = Color.White) {
+            if (!expanded) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton({ expanded = true }, contentPadding = PaddingValues(horizontal = 14.dp)) {
+                        val status = if (state.canInput) Color(0xFF69E1BE) else Color(0xFFFFC470)
+                        Box(Modifier.size(7.dp).background(status, CircleShape))
+                        Spacer(Modifier.width(7.dp))
+                        Text("操控", color = Color.White)
                     }
-                    AndroidView(factory = { controls }, modifier = Modifier.fillMaxSize()) {
-                        it.bind(state, area, direct, rate)
-                    }
-                    Surface(Modifier.align(Alignment.BottomEnd).padding(8.dp).widthIn(max = 760.dp),
-                        shape = RoundedCornerShape(22.dp), color = Color(0xEB17292F), contentColor = Color.White) {
-                        if (!expanded) {
-                            TextButton({ expanded = true }) { Text("操控") }
-                        } else {
-                            Column(Modifier.padding(horizontal = 4.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    TextButton({ expanded = false }) { Text("收起") }
-                                    Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                                        verticalAlignment = Alignment.CenterVertically) {
-                                        FilledTonalButton({ direct = !direct }) { Text(if (direct) "直触" else "触控板") }
-                                        TextButton(controls::keyboard, enabled = state.canInput) { Text("键盘") }
-                                        WindowPicker(state) { id ->
-                                            controls.releaseInput()
-                                            session.select(id)
-                                        }
-                                        if (!direct) Sensitivity(rate) { rate = it }
-                                        if (canResize) FilterChip(fit, { fit = !fit },
-                                            { Text(if (fit) "适配本机屏幕" else "保持源尺寸") })
-                                    }
-                                    TextButton(::leave) { Text("断开", color = MaterialTheme.colorScheme.error) }
-                                }
-                                Row(Modifier.horizontalScroll(rememberScrollState()),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    modifiers.forEach { (name, code) ->
-                                        FilterChip(code in controls.sticky, { controls.toggle(code) },
-                                            { Text(name) }, enabled = state.canInput)
-                                    }
-                                    shortcuts.forEach { (name, code) ->
-                                        TextButton({ controls.tap(code) }, enabled = state.canInput,
-                                            contentPadding = PaddingValues(horizontal = 10.dp)) { Text(name) }
-                                    }
-                                    ClipboardButtons(state)
-                                }
+                    if (zoomed) FilledTonalButton(resetZoom, Modifier.padding(end = 5.dp).width(48.dp),
+                        contentPadding = PaddingValues(0.dp)) { Text("1×") }
+                }
+            } else {
+                Column(Modifier.padding(horizontal = 4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton({ expanded = false; more = false }) { Text("收起") }
+                        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            mode()
+                            TextButton({
+                                landscape = !landscape
+                                requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                    else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                            }) { Text(if (landscape) "竖屏" else "横屏") }
+                            TextButton(controls::keyboard, enabled = state.canInput) { Text("键盘") }
+                            if (zoomed) TextButton(resetZoom) { Text("复位缩放") }
+                            WindowPicker(state) { id ->
+                                controls.releaseInput()
+                                session.select(id)
                             }
+                            FilterChip(more, { more = !more }, { Text("键鼠/剪贴板") })
+                        }
+                        TextButton(::leave) { Text("断开", color = MaterialTheme.colorScheme.error) }
+                    }
+                    if (more) {
+                        Row(Modifier.horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            modifiers.forEach { (name, code) ->
+                                FilterChip(code in controls.sticky, { controls.toggle(code) },
+                                    { Text(name) }, enabled = state.canInput)
+                            }
+                            shortcuts.forEach { (name, code) ->
+                                TextButton({ controls.tap(code) }, enabled = state.canInput,
+                                    contentPadding = PaddingValues(horizontal = 10.dp)) { Text(name) }
+                            }
+                            preferences()
+                            ClipboardButtons(state)
                         }
                     }
                 }

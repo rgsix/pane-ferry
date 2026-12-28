@@ -6,6 +6,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 internal data class Pixel(val x: Float, val y: Float)
+internal data class ZoomState(val zoom: Float = 1f, val panX: Float = 0f, val panY: Float = 0f)
 
 internal data class Dimensions(val width: Int, val height: Int) {
     val encodedWidth get() = width + width % 2
@@ -24,14 +25,47 @@ internal data class Dimensions(val width: Int, val height: Int) {
 }
 
 /** Coordinates refer to visible pixels. Only the decoder's rectangle includes right/bottom padding. */
-internal class Viewport(val source: Dimensions, host: Dimensions) {
-    private val scale = min(host.width.toDouble() / source.width, host.height.toDouble() / source.height)
+internal class Viewport(
+    val source: Dimensions,
+    val host: Dimensions,
+    zoom: Float = 1f,
+    panX: Float = 0f,
+    panY: Float = 0f,
+) {
+    val zoom = zoom.coerceIn(1f, 4f)
+    private val scale = min(host.width.toDouble() / source.width, host.height.toDouble() / source.height) * this.zoom
     val width = (source.width * scale).roundToInt().coerceAtLeast(1)
     val height = (source.height * scale).roundToInt().coerceAtLeast(1)
-    val left = (host.width - width) / 2
-    val top = (host.height - height) / 2
-    val paddedWidth = (source.encodedWidth * scale).roundToInt().coerceAtLeast(width)
-    val paddedHeight = (source.encodedHeight * scale).roundToInt().coerceAtLeast(height)
+    val panX = boundedPan(panX, width - host.width)
+    val panY = boundedPan(panY, height - host.height)
+    val left = ((host.width - width) / 2f + this.panX).roundToInt()
+    val top = ((host.height - height) / 2f + this.panY).roundToInt()
+    val paddedWidth = (width.toDouble() * source.encodedWidth / source.width).roundToInt()
+    val paddedHeight = (height.toDouble() * source.encodedHeight / source.height).roundToInt()
+    val transform get() = ZoomState(zoom, panX, panY)
+
+    private fun boundedPan(pan: Float, overflow: Int) =
+        if (zoom <= 1.001f || overflow <= 0) 0f else pan.coerceIn(-overflow / 2f, overflow / 2f)
+
+    // Preserve the continuous position under the fingers, without quantizing to a source pixel.
+    fun zoomAt(zoom: Float, focus: Pixel, movedTo: Pixel = focus): Viewport {
+        val next = Viewport(source, host, zoom)
+        val x = movedTo.x - (focus.x - left) * next.width / width
+        val y = movedTo.y - (focus.y - top) * next.height / height
+        return Viewport(source, host, next.zoom,
+            x - (host.width - next.width) / 2f, y - (host.height - next.height) / 2f)
+    }
+
+    fun visibleCursor(point: Pixel): Pixel {
+        // A pan must not leave a trackpad tap targeting a hidden part of the window.
+        val start = sourceAt(0f, 0f, clamp = true)!!
+        val end = sourceAt(host.width - 0.001f, host.height - 0.001f, clamp = true)!!
+        return Pixel(point.x.coerceIn(start.x, end.x), point.y.coerceIn(start.y, end.y))
+    }
+
+    fun trackpadMove(from: Pixel, dx: Float, dy: Float, sensitivity: Float) = visibleCursor(
+        source.move(from, dx * source.width / width, dy * source.height / height, sensitivity)
+    )
 
     fun sourceAt(x: Float, y: Float, clamp: Boolean = false): Pixel? {
         if (!clamp && (x < left || y < top || x >= left + width || y >= top + height)) return null

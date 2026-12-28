@@ -7,18 +7,20 @@ internal data class RemoteKey(val keysym: Int, val logical: String)
 internal val shortcuts = listOf(
     "Esc" to KeyEvent.KEYCODE_ESCAPE,
     "Tab" to KeyEvent.KEYCODE_TAB,
+    "Enter" to KeyEvent.KEYCODE_ENTER,
+    "Del" to KeyEvent.KEYCODE_FORWARD_DEL,
     "←" to KeyEvent.KEYCODE_DPAD_LEFT,
     "↑" to KeyEvent.KEYCODE_DPAD_UP,
     "↓" to KeyEvent.KEYCODE_DPAD_DOWN,
     "→" to KeyEvent.KEYCODE_DPAD_RIGHT,
     "退格" to KeyEvent.KEYCODE_DEL,
-    "回车" to KeyEvent.KEYCODE_ENTER,
 )
 
 internal val modifiers = listOf(
     "Ctrl" to KeyEvent.KEYCODE_CTRL_LEFT,
     "Alt" to KeyEvent.KEYCODE_ALT_LEFT,
     "Meta" to KeyEvent.KEYCODE_META_LEFT,
+    "Shift" to KeyEvent.KEYCODE_SHIFT_LEFT,
 )
 
 // Physical key identity is independent of Shift. The source receives modifier transitions

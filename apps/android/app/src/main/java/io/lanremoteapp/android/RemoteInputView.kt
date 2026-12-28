@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.os.Build
+import android.os.SystemClock
 import android.text.InputType
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -29,8 +30,15 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
     private val held = mutableSetOf<Int>()
     var sticky by mutableStateOf(emptySet<Int>())
         private set
+    private var tap: Pixel? = null
+    private var tappedAt = 0L
     private val pointer = PointerController(this) { point, button, pressed ->
         target?.let {
+            if (pressed && button in 1..3) {
+                tap = point
+                tappedAt = SystemClock.uptimeMillis()
+                postInvalidateOnAnimation()
+            }
             session.input(it, epoch, op("send_pointer").put("x", point.x.roundToInt()).put("y", point.y.roundToInt())
                 .put("button", button).put("pressed", pressed))
         }
@@ -55,7 +63,7 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
         if (Build.VERSION.SDK_INT >= 30) importantForContentCapture = IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
     }
 
-    fun bind(state: RemoteState, area: Viewport?, direct: Boolean, rate: Float) {
+    fun bind(state: RemoteState, area: Viewport?, direct: Boolean, rate: Float, onZoom: (ZoomState) -> Unit) {
         val next = state.video?.takeIf { state.canInput }
         val reset = next != target || epoch != state.epoch
         if (reset) {
@@ -64,19 +72,44 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
             epoch = state.epoch
             if (hasFocus()) ime?.restartInput(this)
         }
-        pointer.update(area?.takeIf { next != null }, direct, rate, reset)
+        // Local magnification remains available while waiting for input authorization.
+        // Only a canInput target can send pointer events or show a remote cursor.
+        pointer.update(area?.takeIf { state.connected && state.picture == state.video }, direct, rate, reset, onZoom)
     }
 
     override fun onDraw(canvas: Canvas) {
+        if (target == null) return
+        val density = resources.displayMetrics.density
+        tap?.let { pointer.screenAt(it) }?.let { center ->
+            val progress = (SystemClock.uptimeMillis() - tappedAt) / 280f
+            if (progress < 1f) {
+                val radius = (7f + 22f * progress) * density
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = 3.5f * density
+                paint.color = Color.BLACK
+                paint.alpha = (140 * (1f - progress)).roundToInt()
+                canvas.drawCircle(center.x, center.y, radius, paint)
+                paint.strokeWidth = 2f * density
+                paint.color = accent
+                paint.alpha = (255 * (1f - progress)).roundToInt()
+                canvas.drawCircle(center.x, center.y, radius, paint)
+                postInvalidateOnAnimation()
+            } else tap = null
+        }
         val point = pointer.marker() ?: return
         canvas.withTranslation(point.x, point.y) {
-            scale(resources.displayMetrics.density, resources.displayMetrics.density)
+            scale(density, density)
+            paint.strokeWidth = 2.5f
             paint.color = Color.BLACK
             paint.style = Paint.Style.STROKE
             drawPath(arrow, paint)
             paint.style = Paint.Style.FILL
             paint.color = Color.WHITE
             drawPath(arrow, paint)
+            paint.color = Color.BLACK
+            drawCircle(0f, 0f, 3.5f, paint)
+            paint.color = accent
+            drawCircle(0f, 0f, 2.25f, paint)
         }
     }
 
@@ -126,11 +159,16 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
     }
 
     fun releaseInput() {
+        tap = null
         pointer.cancel()
         (held + sticky).forEach { key(it, false) }
         held.clear()
         sticky = emptySet()
         editorGeneration++
+    }
+
+    private companion object {
+        val accent = Color.rgb(87, 239, 223)
     }
 
     override fun onDetachedFromWindow() {

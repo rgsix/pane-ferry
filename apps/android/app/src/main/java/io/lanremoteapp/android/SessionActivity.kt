@@ -16,6 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -59,11 +60,14 @@ internal fun VideoStage(
     session: RemoteSession,
     state: RemoteState,
     modifier: Modifier,
+    transform: ZoomState = ZoomState(),
     overlay: @Composable BoxScope.(Dimensions, Viewport?) -> Unit,
 ) {
     var host by remember { mutableStateOf(Dimensions(1, 1)) }
-    val viewport = remember(state.video, host) { state.video?.let { Viewport(it.size, host) } }
-    Box(modifier.background(Color.Black).onSizeChanged {
+    val viewport = remember(state.video, host, transform) {
+        state.video?.let { Viewport(it.size, host, transform.zoom, transform.panX, transform.panY) }
+    }
+    Box(modifier.clipToBounds().background(Color.Black).onSizeChanged {
         if (it.width > 0 && it.height > 0) host = Dimensions(it.width, it.height)
     }) {
         Layout(
@@ -88,8 +92,8 @@ internal fun VideoStage(
             if (viewport == null || state.picture != state.video) {
                 drawRect(Color.Black)
             } else {
-                val right = (viewport.left + viewport.width).toFloat()
-                val bottom = (viewport.top + viewport.height).toFloat()
+                val right = (viewport.left + viewport.width).toFloat().coerceIn(0f, size.width)
+                val bottom = (viewport.top + viewport.height).toFloat().coerceIn(0f, size.height)
                 if (right < size.width) drawRect(Color.Black, Offset(right, 0f), Size(size.width - right, size.height))
                 if (bottom < size.height) drawRect(Color.Black, Offset(0f, bottom), Size(size.width, size.height - bottom))
             }

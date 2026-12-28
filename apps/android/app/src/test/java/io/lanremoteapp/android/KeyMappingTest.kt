@@ -9,6 +9,8 @@ class KeyMappingTest {
         assertEquals(RemoteKey(0xffe3, "Control_L"), remoteKey(KeyEvent.KEYCODE_CTRL_LEFT))
         assertEquals(RemoteKey(0xffe9, "Alt_L"), remoteKey(KeyEvent.KEYCODE_ALT_LEFT))
         assertEquals(RemoteKey(0xffeb, "Super_L"), remoteKey(KeyEvent.KEYCODE_META_LEFT))
+        assertEquals(RemoteKey(0xffe1, "Shift_L"), remoteKey(modifiers.toMap().getValue("Shift")))
+        assertEquals(RemoteKey(0xffff, "Delete"), remoteKey(shortcuts.toMap().getValue("Del")))
         assertEquals(RemoteKey(0xff0d, "Return"), remoteKey(KeyEvent.KEYCODE_ENTER))
         assertEquals(RemoteKey(0xff08, "BackSpace"), remoteKey(KeyEvent.KEYCODE_DEL))
         assertEquals(RemoteKey(0xff51, "Left"), remoteKey(KeyEvent.KEYCODE_DPAD_LEFT))
