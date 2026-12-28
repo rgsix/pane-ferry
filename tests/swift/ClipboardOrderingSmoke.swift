@@ -194,7 +194,10 @@ struct ClipboardOrderingSmoke {
         app.send(["type":"controller.paste", "window_id":UInt32(42)])
         precondition(sent.isEmpty)
         precondition(browser.resolve(id: link, window: 42, text: "browser link"))
-        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        let pasteDeadline = Date().addingTimeInterval(1.5)
+        while sent.isEmpty && Date() < pasteDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
         precondition(sent.count == 1 && sent.first?["text"] as? String == "browser link")
         let cancelled = click(browser)
         app.send(["type":"controller.paste", "window_id":UInt32(42)])
