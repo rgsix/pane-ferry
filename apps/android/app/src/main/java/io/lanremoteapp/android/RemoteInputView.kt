@@ -31,7 +31,7 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
         private set
     private val pointer = PointerController(this) { point, button, pressed ->
         target?.let {
-            session.input(it, op("send_pointer").put("x", point.x.roundToInt()).put("y", point.y.roundToInt())
+            session.input(it, epoch, op("send_pointer").put("x", point.x.roundToInt()).put("y", point.y.roundToInt())
                 .put("button", button).put("pressed", pressed))
         }
     }
@@ -93,7 +93,7 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
     private fun key(code: Int, pressed: Boolean): Boolean {
         val video = target ?: return false
         val key = remoteKey(code) ?: return false
-        session.input(video, op("send_key").put("keysym", key.keysym)
+        session.input(video, epoch, op("send_key").put("keysym", key.keysym)
             .put("logical_key", key.logical).put("pressed", pressed))
         return true
     }
@@ -170,7 +170,7 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
                     sticky.isNotEmpty() && value.length == 1 && value[0].lowercaseChar() in 'a'..'z' ->
                         tap(KeyEvent.KEYCODE_A + (value[0].lowercaseChar() - 'a'))
                     !validText(value) -> session.notice(messageFor("invalid_text"))
-                    else -> session.input(video, op("commit_text").put("text", value))
+                    else -> session.input(video, epoch, op("commit_text").put("text", value))
                 }
                 return true
             }

@@ -97,4 +97,16 @@ class VideoTest {
         assertEquals(2L, other.selected)
         assertFalse(other.canInput)
     }
+
+    @Test fun lateClipboardReplyCannotWriteAfterSwitchOrReconnectEvenWhenIdsRepeat() {
+        val main = RemoteWindow(target, "editor", true, "toplevel")
+        val source = RemoteState(epoch = 1, connected = true, windows = listOf(main), selected = 1,
+            picture = target, remoteOnly = false, presentation = 3)
+        assertTrue(source.sameClipboardOwner(source))
+        assertFalse(source.copy(remoteOnly = true).sameClipboardOwner(source))
+        assertFalse(source.copy(connected = false).sameClipboardOwner(source))
+        assertFalse(source.copy(presentation = 4).sameClipboardOwner(source))
+        assertFalse(source.copy(epoch = 2).sameClipboardOwner(source))
+        assertFalse(source.copy(authorization = authorization("paused")).sameClipboardOwner(source))
+    }
 }

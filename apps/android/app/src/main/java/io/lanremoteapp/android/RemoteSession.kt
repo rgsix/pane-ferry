@@ -40,6 +40,7 @@ internal data class RemoteState(
     val windows: List<RemoteWindow> = emptyList(),
     val selected: Long? = null,
     val picture: VideoTarget? = null,
+    val presentation: Long = 0,
     val authorization: String? = null,
     val remoteOnly: Boolean = true,
 ) {
@@ -47,6 +48,8 @@ internal data class RemoteState(
     val video get() = current?.takeIf { it.visible }?.video
     val canInput get() = connected && authorization == null && picture != null && picture == video
     val canCopy get() = canInput && !remoteOnly
+    fun sameClipboardOwner(origin: RemoteState) = canCopy && origin.canCopy && epoch == origin.epoch &&
+        video == origin.video && presentation == origin.presentation
     val message get() = status ?: when {
         current == null -> "等待远端窗口…"
         !current!!.visible -> "窗口已隐藏，可在窗口列表恢复"
@@ -91,6 +94,7 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
         val launch = pending ?: return
         pending = null
         viewModelScope.launch(Dispatchers.IO) {
+            if (closed.get()) return@launch
             var id = 0L
             try {
                 id = PaneFerryClient.openOnIo(app, launch, this@RemoteSession)
@@ -181,7 +185,8 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
             }
             "input.authorization" -> {
                 val reason = authorization(data.getString("state"))
-                state.update { it.copy(epoch = epoch.incrementAndGet(), authorization = reason) }
+                val next = epoch.incrementAndGet()
+                state.update { it.copy(epoch = next, authorization = reason) }
             }
             "error" -> notice(messageFor(data.text("code")))
         }
@@ -189,9 +194,11 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
 
     fun select(id: Long) {
         if (display) return
+        val expected = epoch.get()
         decoder.post {
             val current = state.value
-            if (current.connected && current.authorization == null && current.windows.any { it.id == id }) {
+            if (expected == current.epoch && current.connected && current.authorization == null &&
+                current.windows.any { it.id == id }) {
                 send(current, op("focus_window").put("window_id", id))
                 val next = current.copy(selected = id, picture = null)
                 state.value = next
@@ -208,9 +215,9 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
         }
     }
 
-    fun input(target: VideoTarget, body: JSONObject) {
+    fun input(target: VideoTarget, expectedEpoch: Long, body: JSONObject) {
         val snapshot = state.value
-        if (display || target != snapshot.video || !snapshot.canInput) return
+        if (display || expectedEpoch != snapshot.epoch || target != snapshot.video || !snapshot.canInput) return
         send(snapshot, body.put("window_id", target.windowId))
     }
 
@@ -233,22 +240,24 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
         send(snapshot, op("paste_clipboard").put("window_id", snapshot.selected).put("text", text))
     }
 
-    suspend fun copy(write: (String) -> Unit) {
+    suspend fun copy(localVersion: () -> Long?, write: (String) -> Unit) {
         val snapshot = state.value
         val id = handle.get()
-        if (display || !snapshot.canCopy || snapshot.epoch != epoch.get() || closed.get() || id == 0L) return
+        fun allowed() = !display && !closed.get() && snapshot.epoch == epoch.get() &&
+            id != 0L && id == handle.get() && state.value.sameClipboardOwner(snapshot)
+        if (!allowed()) return
         try {
+            val before = localVersion()
             // A copy may wait up to 3 seconds. Never hold up input, video acknowledgements or close.
             val text = withContext(Dispatchers.IO) {
+                if (!allowed()) return@withContext null
                 val body = op("copy_clipboard").put("window_id", snapshot.selected)
                 JSONObject(PaneFerryClient.commandOnIo(id, body)).getString("text")
-            }
-            val now = state.value
-            if (now.canCopy && now.video == snapshot.video && snapshot.epoch == epoch.get() &&
-                !closed.get() && validText(text)) write(text)
+            } ?: return
+            if (allowed() && validText(text) && before == localVersion()) write(text)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            notice(messageFor(e.message))
+            if (allowed()) notice(messageFor(e.message))
         }
     }
 
@@ -261,7 +270,7 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
     }
 
     override fun picture(target: VideoTarget?) {
-        state.update { it.copy(picture = target) }
+        state.update { it.copy(picture = target, presentation = it.presentation + 1) }
     }
 
     fun notice(text: String?) {

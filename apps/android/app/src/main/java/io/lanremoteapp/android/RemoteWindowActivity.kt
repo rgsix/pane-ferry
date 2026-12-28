@@ -110,9 +110,8 @@ internal class RemoteWindowActivity : SessionActivity() {
                 copying = true
                 try {
                     val clipboard = getSystemService(ClipboardManager::class.java) ?: return@launch
-                    val before = clipboard.primaryClipDescription?.timestamp
-                    session.copy { text ->
-                        if (!hasWindowFocus() || before != clipboard.primaryClipDescription?.timestamp) return@copy
+                    session.copy({ clipboard.primaryClipDescription?.timestamp }) { text ->
+                        if (!hasWindowFocus()) return@copy
                         val clip = ClipData.newPlainText("窗渡 PaneFerry", text)
                         if (Build.VERSION.SDK_INT >= 33) {
                             clip.description.extras = PersistableBundle().apply {
