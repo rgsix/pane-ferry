@@ -80,6 +80,8 @@ pub enum Request {
     Sharing { enabled: bool },
     #[serde(rename = "hello")]
     Hello { version: u32 },
+    #[serde(rename = "local.binary_frame.enable")]
+    LocalBinaryFrameEnable,
     #[serde(rename = "video.enable")]
     EnableVideo {
         codec: VideoCodec,
@@ -190,6 +192,22 @@ pub fn validate_scale(scale: u8) -> Result<()> {
 }
 pub fn parse_request(data: &[u8]) -> Result<Request> {
     let mut v: serde_json::Value = serde_json::from_slice(data)?;
+    if v["type"] == LOCAL_BINARY_FRAME_ENABLE {
+        // Internally tagged unit variants ignore extra fields. Check the
+        // original bytes here so duplicate keys cannot hide in a Value either.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Enable {
+            version: u32,
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        let enable: Enable = serde_json::from_slice(data)?;
+        if enable.version != 1 || enable.kind != LOCAL_BINARY_FRAME_ENABLE {
+            bail!("invalid local binary frame enable")
+        }
+        return Ok(Request::LocalBinaryFrameEnable);
+    }
     if v.get("version").and_then(|v| v.as_u64()) != Some(1) {
         bail!("protocol version 1 required")
     }
@@ -343,6 +361,26 @@ pub fn read_line_limit<R: BufRead>(reader: &mut R, max: usize) -> Result<Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_binary_enable_requires_exact_version_and_fields() {
+        assert!(matches!(
+            parse_request(br#"{"type":"local.binary_frame.enable","version":1}"#).unwrap(),
+            Request::LocalBinaryFrameEnable
+        ));
+        for invalid in [
+            r#"{"type":"local.binary_frame.enable"}"#,
+            r#"{"type":"local.binary_frame.enable","version":true}"#,
+            r#"{"type":"local.binary_frame.enable","version":1.0}"#,
+            r#"{"type":"local.binary_frame.enable","version":2}"#,
+            r#"{"type":"local.binary_frame.enable","version":2,"version":1}"#,
+            r#"{"type":"local.binary_frame.enable","version":1,"seq":0}"#,
+            r#"{"type":"local.binary_frame.enable","version":1,"session_id":null}"#,
+            r#"{"type":"local.binary_frame.ready","version":1}"#,
+        ] {
+            assert!(parse_request(invalid.as_bytes()).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn only_primary_release_can_request_a_click_copy() {

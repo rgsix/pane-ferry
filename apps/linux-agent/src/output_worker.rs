@@ -6,7 +6,6 @@ mod choice;
 #[path = "output_refinement.rs"]
 mod refinement;
 use anyhow::{bail, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use paneferry_protocol::Window;
 use serde_json::{json, Value};
 use std::{
@@ -32,10 +31,11 @@ pub(super) struct Encoded {
     pub window: u32,
     pub generation: u64,
     pub value: Value,
+    pub payload: Vec<u8>,
     pub session: String,
 }
 pub(super) trait Codec {
-    fn encode(&mut self, job: &Job) -> Result<Option<Value>>;
+    fn encode(&mut self, job: &Job) -> Result<Option<(Value, Vec<u8>)>>;
     fn forget(&mut self, id: u32);
     fn reset(&mut self);
     fn keyframe(&mut self, id: u32) {
@@ -74,7 +74,7 @@ pub(super) fn factory() -> Factory {
     })
 }
 impl Codec for RuntimeCodec {
-    fn encode(&mut self, job: &Job) -> Result<Option<Value>> {
+    fn encode(&mut self, job: &Job) -> Result<Option<(Value, Vec<u8>)>> {
         let id = job.window.window_id;
         if self.windows.get(&id).is_some_and(|old| {
             old.generation != job.generation
@@ -219,7 +219,7 @@ impl Codec for RuntimeCodec {
             state.context = None;
             state.refinement.cancel();
         }
-        Ok(Some(frame_value(
+        Ok(Some(frame_parts(
             &job.window,
             &job.image,
             job.color,
@@ -289,34 +289,37 @@ impl Codec for RuntimeCodec {
                 return Ok(None);
             }
         };
+        let (value, payload) = frame_parts(
+            window,
+            image,
+            state.encoder.color,
+            state.encoder.stream,
+            packet,
+        )?;
         Ok(Some(Encoded {
             window: id,
             generation: state.generation,
             session: session.clone(),
-            value: frame_value(
-                window,
-                image,
-                state.encoder.color,
-                state.encoder.stream,
-                packet,
-            )?,
+            value,
+            payload,
         }))
     }
 }
-fn frame_value(
+fn frame_parts(
     window: &Window,
     image: &crate::video::Frame,
     color: paneferry_protocol::ColorMode,
     stream: u64,
     packet: crate::video::Packet,
-) -> Result<Value> {
+) -> Result<(Value, Vec<u8>)> {
     let encoded = color.dimensions(image.width, image.height)?;
-    Ok(
+    Ok((
         json!({"type":"frame", "window_id":window.window_id,"geometry_revision":window.geometry_revision,
-        "width":window.width,"height":window.height,"codec":"h264","data":STANDARD.encode(packet.bytes),
+        "width":window.width,"height":window.height,"codec":"h264",
         "stream_id":stream,"key_frame":packet.keyframe,"color":color,
         "encoded_width":encoded.0,"encoded_height":encoded.1}),
-    )
+        packet.bytes,
+    ))
 }
 enum Work {
     Frame(Job),
@@ -456,10 +459,11 @@ impl Pool {
                             job.bitrate_percent = qos.lock().unwrap().bitrate_percent();
                             let result = codec.encode(&job);
                             match result {
-                                Ok(Some(value)) => Pending::Encoded(Encoded {
+                                Ok(Some((value, payload))) => Pending::Encoded(Encoded {
                                     window: job.window.window_id,
                                     generation: job.generation,
                                     value,
+                                    payload,
                                     session: job.session,
                                 }),
                                 Ok(None) => continue,
@@ -538,6 +542,30 @@ impl Drop for Pool {
 mod tests {
     use super::*;
     #[test]
+    fn frame_metadata_leaves_annex_b_bytes_in_the_original_buffer() {
+        let job = job(7);
+        let bytes = b"\0\0\0\x01\x65\n\xff".to_vec();
+        let address = bytes.as_ptr();
+        let (meta, payload) = frame_parts(
+            &job.window,
+            &job.image,
+            job.color,
+            9,
+            crate::video::Packet {
+                bytes,
+                keyframe: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(payload.as_ptr(), address);
+        assert_eq!(payload, b"\0\0\0\x01\x65\n\xff");
+        assert!(meta.get("data").is_none() && meta.get("png").is_none());
+        assert_eq!(meta["window_id"], 7);
+        assert_eq!(meta["stream_id"], 9);
+        assert_eq!(meta["key_frame"], true);
+    }
+
+    #[test]
     #[ignore = "requires Linux GStreamer x264/OpenH264"]
     fn gpu_failure_after_publication_restarts_software_with_new_stream_and_idr() {
         let mut job = job(1);
@@ -559,11 +587,11 @@ mod tests {
             windows: HashMap::new(),
             gpu_failed: false,
         };
-        let first = codec.encode(&job).unwrap().unwrap();
+        let (first, _) = codec.encode(&job).unwrap().unwrap();
         let state = codec.windows.get_mut(&1).unwrap();
         state.image = None;
         state.encoder.reject_gpu_input_for_test();
-        let next = codec.encode(&job).unwrap().unwrap();
+        let (next, _) = codec.encode(&job).unwrap().unwrap();
         assert_ne!(first["stream_id"], next["stream_id"]);
         assert_eq!(next["key_frame"], true);
         assert!(!codec.windows[&1].encoder.uses_gpu());

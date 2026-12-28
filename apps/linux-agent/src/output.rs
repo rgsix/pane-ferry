@@ -1,9 +1,10 @@
 //! Bounded H.264 output worker: a slow reader must not stall input.
 use crate::video_qos::VideoQos;
 use anyhow::{bail, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 #[cfg(test)]
 use paneferry_backend_x11::CapturedImage;
-use paneferry_protocol::{VideoActivity, Window};
+use paneferry_protocol::{local_frame, VideoActivity, Window, LOCAL_BINARY_FRAME_READY};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -20,6 +21,7 @@ mod worker;
 const PIXEL_BUDGET: usize = 16_000_000;
 const EVENT_LIMIT: usize = 256;
 enum Pending {
+    EnableBinaryFrames,
     EnableVideo(u8, bool, paneferry_protocol::ColorMode),
     ConfigureVideo(u8),
     Activity(VideoActivity),
@@ -32,7 +34,7 @@ enum Pending {
 impl Pending {
     fn encoded_bytes(&self) -> usize {
         match self {
-            Self::Encoded(packet) => packet.value["data"].as_str().map_or(0, str::len),
+            Self::Encoded(packet) => packet.payload.len(),
             _ => 0,
         }
     }
@@ -151,6 +153,9 @@ impl Output {
     pub fn message(&self, value: Value, session: &str) -> Result<()> {
         self.push(Pending::Message(value, session.into()))
     }
+    pub fn enable_binary_frames(&self) -> Result<()> {
+        self.push(Pending::EnableBinaryFrames)
+    }
     pub fn frame(
         &self,
         window: &Window,
@@ -219,6 +224,7 @@ fn write_loop(
     let mut generations: HashMap<u32, u64> = HashMap::new();
     let mut geometry: HashMap<u32, Value> = HashMap::new();
     let mut video = false;
+    let mut binary_frames = false;
     let mut suspended = false;
     let mut color = paneferry_protocol::ColorMode::Compatible;
     loop {
@@ -234,7 +240,19 @@ fn write_loop(
                 queue = shared.1.wait(queue).unwrap();
             }
         };
+        let mut payload = None;
         let (mut value, session) = match event {
+            Pending::EnableBinaryFrames => {
+                // Only this writer selects the format. An in-flight encoder
+                // result may cross this boundary, but a wire record cannot.
+                writeln!(
+                    socket,
+                    r#"{{"version":1,"type":"{LOCAL_BINARY_FRAME_READY}"}}"#
+                )?;
+                socket.flush()?;
+                binary_frames = true;
+                continue;
+            }
             Pending::EnableVideo(max_fps, feedback, selected_color) => {
                 color = selected_color;
                 video = true;
@@ -355,6 +373,7 @@ fn write_loop(
                 if let Some(id) = qos.lock().unwrap().sent(Instant::now()) {
                     encoded.value["frame_id"] = json!(id);
                 }
+                payload = Some(encoded.payload);
                 (encoded.value, encoded.session)
             }
             Pending::EncoderFailed { window, generation } => {
@@ -368,6 +387,13 @@ fn write_loop(
         value["version"] = json!(1);
         value["seq"] = json!(sequence);
         value["session_id"] = json!(session);
+        if let Some(payload) = payload {
+            if binary_frames {
+                local_frame::write_local_binary_frame(socket, &value, &payload)?;
+                continue;
+            }
+            value["data"] = Value::String(STANDARD.encode(&payload));
+        }
         let mut bytes = serde_json::to_vec(&value)?;
         if bytes.len() + 1 > paneferry_protocol::MAX_LINE {
             bail!("outgoing frame too large")
@@ -380,6 +406,70 @@ fn write_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordered_upgrade_keeps_legacy_frames_and_switches_without_consuming_sequence() -> Result<()> {
+        use std::io::{BufReader, Read};
+        fn line(reader: &mut BufReader<UnixStream>) -> Result<Value> {
+            let line = paneferry_protocol::read_line(reader)?.unwrap();
+            Ok(serde_json::from_slice(&line)?)
+        }
+        let (writer, socket) = UnixStream::pair()?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut reader = BufReader::new(socket);
+        let output = Output::new(writer)?;
+        let payload = b"\0\n\xff{\0PFB";
+        let encoded = || {
+            Pending::Encoded(worker::Encoded {
+                window: 7,
+                generation: 1,
+                session: "fixture".into(),
+                value: json!({"type":"frame","codec":"h264","window_id":7,"geometry_revision":1,
+                "width":32,"height":24,"encoded_width":32,"encoded_height":24,"stream_id":4,
+                "key_frame":true,"color":"420"}),
+                payload: payload.to_vec(),
+            })
+        };
+        let mut queue = Queue::default();
+        queue.push(encoded())?;
+        assert_eq!(queue.encoded_bytes, payload.len());
+        queue.remove(0);
+        assert_eq!(queue.encoded_bytes, 0);
+
+        output.enable_video(60, true)?;
+        output.message(json!({"type":"window.created","window_id":7}), "fixture")?;
+        output.push(encoded())?;
+        output.enable_binary_frames()?;
+        output.push(encoded())?;
+        output.enable_binary_frames()?;
+        output.message(json!({"type":"window.destroyed","window_id":7}), "fixture")?;
+
+        assert_eq!(line(&mut reader)?["seq"], 1);
+        let mut legacy = line(&mut reader)?;
+        assert_eq!(legacy["seq"], 2);
+        assert_eq!(legacy["frame_id"], 1);
+        assert_eq!(legacy["data"], STANDARD.encode(payload));
+        let ready = json!({"version":1, "type":LOCAL_BINARY_FRAME_READY});
+        assert_eq!(line(&mut reader)?, ready);
+        let mut header = [0; local_frame::LOCAL_BINARY_FRAME_HEADER_LEN];
+        reader.read_exact(&mut header)?;
+        let (meta_len, payload_len) = local_frame::decode_header(&header)?;
+        assert_eq!(payload_len, payload.len());
+        let mut metadata = vec![0; meta_len];
+        reader.read_exact(&mut metadata)?;
+        legacy.as_object_mut().unwrap().remove("data");
+        legacy["seq"] = json!(3);
+        legacy["frame_id"] = json!(2);
+        assert_eq!(local_frame::parse_metadata(&metadata)?, legacy);
+        let mut raw = vec![0; payload_len];
+        reader.read_exact(&mut raw)?;
+        assert_eq!(raw, payload);
+        assert_eq!(line(&mut reader)?, ready);
+        let last = line(&mut reader)?;
+        assert_eq!(last["type"], "window.destroyed");
+        assert_eq!(last["seq"], 4);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires Linux GStreamer; real idle worker, feedback and reference ordering"]
     fn stable_pixels_are_refined_without_recapture_or_periodic_idrs() {
@@ -483,9 +573,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Count(Arc<AtomicUsize>);
         impl worker::Codec for Count {
-            fn encode(&mut self, _: &worker::Job) -> Result<Option<Value>> {
+            fn encode(&mut self, _: &worker::Job) -> Result<Option<(Value, Vec<u8>)>> {
                 self.0.fetch_add(1, Ordering::Relaxed);
-                Ok(Some(json!({"type":"frame","data":"AA=="})))
+                Ok(Some((json!({"type":"frame"}), vec![0])))
             }
             fn forget(&mut self, _: u32) {}
             fn reset(&mut self) {}
@@ -590,7 +680,7 @@ mod tests {
             release: Arc<(Mutex<bool>, Condvar)>,
         }
         impl worker::Codec for Slow {
-            fn encode(&mut self, job: &worker::Job) -> Result<Option<Value>> {
+            fn encode(&mut self, job: &worker::Job) -> Result<Option<(Value, Vec<u8>)>> {
                 if self.first {
                     self.first = false;
                     self.entered.send(()).unwrap();
@@ -602,9 +692,10 @@ mod tests {
                         .unwrap();
                     assert!(*ready);
                 }
-                Ok(Some(
-                    json!({"type":"frame", "data":"AA==", "generation":job.generation}),
-                ))
+                Ok(Some((
+                    json!({"type":"frame", "generation":job.generation}),
+                    vec![0],
+                )))
             }
             fn forget(&mut self, _: u32) {}
             fn reset(&mut self) {}
@@ -709,7 +800,7 @@ mod tests {
             first: bool,
         }
         impl worker::Codec for Slow {
-            fn encode(&mut self, job: &worker::Job) -> Result<Option<Value>> {
+            fn encode(&mut self, job: &worker::Job) -> Result<Option<(Value, Vec<u8>)>> {
                 if job.window.window_id == 7 && self.first {
                     self.first = false;
                     self.entered.send(()).unwrap();
@@ -720,9 +811,10 @@ mod tests {
                         .unwrap();
                     assert!(*released, "test did not release encoder");
                 }
-                Ok(Some(
-                    json!({"type":"frame", "window_id":job.window.window_id, "data":"AA==", "generation":job.generation}),
-                ))
+                Ok(Some((
+                    json!({"type":"frame", "window_id":job.window.window_id, "generation":job.generation}),
+                    vec![0],
+                )))
             }
             fn forget(&mut self, _: u32) {}
             fn reset(&mut self) {}

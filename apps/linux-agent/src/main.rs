@@ -3,12 +3,15 @@ compile_error!("Linux agent requires Unix");
 use anyhow::{bail, Context, Result};
 use paneferry_backend_x11::Backend;
 use paneferry_core::{load_catalog, App, SessionBus};
-use paneferry_protocol::{identifier, read_line_limit, LaunchMode, Request, VideoActivity, Window};
+use paneferry_protocol::{
+    identifier, read_line_limit, LaunchMode, Request, VideoActivity, Window,
+    LOCAL_BINARY_FRAME_CAPABILITY,
+};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, OpenOptions},
-    io::{BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::fd::AsRawFd,
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
@@ -1438,6 +1441,27 @@ fn win_value(w: &Window, kind: &str, existing: bool, desktop: bool) -> Value {
     }
     v
 }
+/// Leave idle reads unbounded. Only a fragmented request needs a socket
+/// timeout, recomputed against its original deadline on each buffer refill.
+struct RequestStream {
+    socket: UnixStream,
+    deadline: Option<Instant>,
+}
+impl Read for RequestStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(deadline) = self.deadline else {
+            return self.socket.read(buf);
+        };
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(std::io::ErrorKind::TimedOut)?;
+        self.socket.set_read_timeout(Some(remaining))?;
+        let result = self.socket.read(buf);
+        self.socket.set_read_timeout(None)?;
+        result
+    }
+}
+
 /// Presentation acknowledgements describe the client/network, not time spent
 /// behind capture or window maintenance. Apply them on arrival; input and all
 /// other control requests retain their original bounded FIFO and wake socket.
@@ -1447,9 +1471,19 @@ fn read_requests(
     mut notify: UnixStream,
     mut acknowledge: impl FnMut(u64),
 ) {
-    let mut input = BufReader::new(input);
+    let mut input = BufReader::new(RequestStream {
+        socket: input,
+        deadline: None,
+    });
     let mut first = true;
     loop {
+        // Binary frames only travel to the receiver. Reject a NUL request
+        // immediately, even if the peer never sends the rest of a header.
+        input.get_mut().deadline = None;
+        if !matches!(input.fill_buf(), Ok([first_byte, ..]) if *first_byte != 0) {
+            break;
+        }
+        input.get_mut().deadline = Some(Instant::now() + Duration::from_secs(15));
         match read_line_limit(&mut input, 65536) {
             Ok(Some(line)) if line.len() <= 65536 => {
                 match paneferry_protocol::parse_request(&line) {
@@ -1501,6 +1535,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
         _ => bail!("hello version 1 required"),
     }
     let mut capabilities = vec![
+        LOCAL_BINARY_FRAME_CAPABILITY,
         "application.scene",
         "catalog",
         "app.launch_mode",
@@ -1740,6 +1775,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
             };
             let result: Result<()> = (|| {
                 match req {
+                    Request::LocalBinaryFrameEnable => out.enable_binary_frames()?,
                     Request::AudioSubscribe {} => {
                         bail!("audio requires a dedicated stream");
                     }
@@ -2579,6 +2615,37 @@ mod tests {
             }
             assert!(Arc::ptr_eq(&current.inventory, &new_windows));
         }
+    }
+
+    #[test]
+    fn local_frame_upgrade_is_connection_scoped_and_request_side_stays_json() -> Result<()> {
+        use paneferry_protocol::{LOCAL_BINARY_FRAME_ENABLE, LOCAL_BINARY_FRAME_READY};
+        let (server, controller) = UnixStream::pair()?;
+        controller.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut controller = BufReader::new(controller);
+        let state = Arc::new(Mutex::new(test_catalog()));
+        let worker = thread::spawn(move || client(server, state));
+        let mut request = |kind: &str| -> Result<Value> {
+            writeln!(controller.get_mut(), "{}", json!({"type":kind,"version":1}))?;
+            let line = read_line_limit(&mut controller, 65536)?.context("missing agent reply")?;
+            Ok(serde_json::from_slice(&line)?)
+        };
+        let hello = request("hello")?;
+        assert_eq!(hello["seq"], 1);
+        assert!(hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(LOCAL_BINARY_FRAME_CAPABILITY)));
+        for _ in 0..2 {
+            assert_eq!(
+                request(LOCAL_BINARY_FRAME_ENABLE)?,
+                json!({"version":1,"type":LOCAL_BINARY_FRAME_READY})
+            );
+        }
+        assert_eq!(request("session.list")?["seq"], 2);
+        controller.get_mut().write_all(&[0])?;
+        assert!(read_line_limit(&mut controller, 65536)?.is_none());
+        worker.join().unwrap()
     }
 
     #[test]
