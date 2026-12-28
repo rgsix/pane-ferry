@@ -305,15 +305,17 @@ import Darwin
         rate.configure(cap:90,feedback:true,now:0)
         precondition(rate.maximum()==90 && rate.desiredFPS(now:0)==90)
         let firstFrame=rate.sent(now:0.1)!
-        precondition(!rate.acknowledge(firstFrame,now:0.15))
+        precondition(!rate.acknowledge(firstFrame,now:0.15).changed)
         let slowFrame=rate.sent(now:0.2)!
-        precondition(!rate.acknowledge(slowFrame,now:0.5))
+        precondition(!rate.acknowledge(slowFrame,now:0.5).changed)
         let slowerFrame=rate.sent(now:0.55)!
-        precondition(rate.acknowledge(slowerFrame,now:0.9) && rate.desiredFPS(now:0.9)==67)
+        precondition(rate.acknowledge(slowerFrame,now:0.9).changed && rate.desiredFPS(now:0.9)==67)
         _=rate.sent(now:1.0)
         precondition(rate.desiredFPS(now:2.1)==33, "feedback stall must reduce capture rate")
         rate.configure(cap:60,feedback:false,now:3)
         precondition(rate.sent(now:3.1)==nil && rate.desiredFPS(now:3.1)==60)
+        precondition(abs(rate.windowSchedule(since:3.1,now:3.1) - 1.0/60) < 1e-9)
+        checkWindowPacing()
         // 120 Hz capture should tolerate a skipped source refresh and late
         // wakeups without accumulating drift or sending duplicate frames.
         var slot = rate.displaySchedule(since: 0, now: 3.2, sourceFPS: 120)
@@ -331,7 +333,7 @@ import Darwin
         rate.configure(cap:60,feedback:true,now:4)
         let afterIdle = rate.sent(now:25)!
         precondition(rate.desiredFPS(now:25.02)==60, "idle desktop must not trigger a stall")
-        precondition(!rate.acknowledge(afterIdle,now:25.03))
+        precondition(!rate.acknowledge(afterIdle,now:25.03).changed)
         let outstanding = (0..<5).map { rate.sent(now:25.1+Double($0)/60)! }
         precondition(rate.displaySchedule(since:25.18,now:25.19,sourceFPS:60).delay == 0,
                      "a native refresh arriving early must not arm another 60 Hz timer")
@@ -374,5 +376,32 @@ import Darwin
         print("PASS: display pacing, feedback after idle and stale IDs")
         print("PASS: Mac publisher exclusion, identifiers, frame and image budgets")
         try await nodeManagementBoundaries()
+    }
+
+    static func checkWindowPacing() {
+        let rate = VideoRateController()
+        rate.configure(cap: 60, feedback: true, now: 0)
+        precondition(rate.windowSchedule(since: 0, now: 1) == 0)
+        let frames = (0..<3).map { rate.sent(now: 1 + Double($0) / 60)! }
+        let wait = rate.windowSchedule(since: 1.035, now: 1.055)
+        precondition(wait > 0 && wait < 0.02, "three outstanding frames must slow the next encode")
+        precondition(!rate.acknowledge(frames.last! + 1, now: 1.055).accepted)
+        precondition(rate.windowSchedule(since: 1.035, now: 1.055) == wait)
+        let feedback = rate.acknowledge(frames.last!, now: 1.055)
+        precondition(feedback.accepted && !feedback.changed)
+        precondition(rate.windowSchedule(since: 1.035, now: 1.055) == 0)
+        precondition(!rate.acknowledge(frames.first!, now: 1.056).accepted)
+        _ = rate.sent(now: 2)
+        let overdue = rate.windowSchedule(since: 2.15, now: 2.17)
+        precondition(overdue > 0 && overdue < 0.23)
+        precondition(rate.windowSchedule(since: 2.15, now: 2.171 + overdue) == 0,
+                     "a timer must not keep moving its own deadline")
+        precondition(rate.windowSchedule(since: 2.5, now: 2.5) == 0.25)
+        precondition(rate.windowSchedule(since: 2.5, now: 2.75) == 0)
+        precondition(rate.windowSchedule(since: 3, now: 3.1) == 0 && rate.desiredFPS(now: 3.1) == 30)
+        rate.configure(cap: 2, feedback: true, now: 4)
+        for _ in 0..<4 { _ = rate.sent(now: 4) }
+        precondition(rate.windowSchedule(since: 4, now: 4) == 0.5, "respect caps below 4 fps")
+        print("PASS: window pacing, cumulative feedback, bounded deadlines and stall recovery")
     }
 }

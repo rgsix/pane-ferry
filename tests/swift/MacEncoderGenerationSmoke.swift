@@ -47,6 +47,55 @@ import Darwin
             precondition(annexB == Data([0,0,0,1,0x65,0x42,0,0,0,1,0x41]))
         }
     }
+    static func checkWindowBurst(_ image: CVPixelBuffer) throws {
+        var sockets = [Int32](repeating: 0, count: 2)
+        precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        let source = Wire(sockets[0]), sink = Wire(sockets[1])
+        let rate = VideoRateController()
+        rate.configure(cap: 60, feedback: true)
+        let window = WindowCapture(wire: source, session: "window", windowID: 1, width: 640, height: 480,
+                                   revision: 1, token: UUID(), rate: rate) { fatalError("window failure") }
+        defer { window.stop(); source.finish(); sink.finish() }
+        func readable(_ milliseconds: Int32) -> Bool {
+            var fd = pollfd(fd: sink.fd, events: Int16(POLLIN), revents: 0)
+            return poll(&fd, 1, milliseconds) == 1
+        }
+        window.enqueue(image, revision: 1)
+        let first = try sink.read()!
+        let stream = first["stream_id"] as! NSNumber
+        // Other windows share the same feedback window. Fill it to the
+        // 250 ms ceiling, then leave just one valid image at the end.
+        let backlog = (0..<15).map { _ in rate.sent()! }
+        for _ in 0..<8 { window.enqueue(image, revision: 0) }
+        window.enqueue(image, revision: 1)
+        precondition(!readable(50), "backpressure must apply before encoding")
+        let feedback = rate.acknowledge(backlog.last!)
+        precondition(feedback.accepted && !feedback.changed)
+        window.wakeAfterFeedback()
+        precondition(readable(140), "valid feedback must wake the frame before the timer")
+        let second = try sink.read()!
+        precondition(second["frame_id"] as? UInt64 == backlog.last! + 1)
+        precondition(second["stream_id"] as? NSNumber == stream)
+
+        // Without feedback or another callback the timer must still deliver
+        // the resting frame, even when every earlier sample was superseded.
+        for _ in 0..<15 { _ = rate.sent() }
+        for _ in 0..<8 { window.enqueue(image, revision: 0) }
+        window.enqueue(image, revision: 1)
+        precondition(readable(1000), "missing final window update")
+        let last = try sink.read()!
+        precondition(last["stream_id"] as? NSNumber == stream && last["key_frame"] as? Bool == false)
+        window.enqueue(image, revision: 1)
+        window.requestKeyframe()
+        let refresh = try sink.read()!
+        precondition(refresh["stream_id"] as? NSNumber == stream && refresh["key_frame"] as? Bool == true)
+        let bytes = [UInt8](Data(base64Encoded: refresh["data"] as! String)!)
+        precondition(bytes.indices.dropLast(4).contains { i in
+            bytes[i...i+3].elementsEqual([0, 0, 0, 1]) && bytes[i+4] & 0x1f == 5
+        }, "refresh must contain an IDR slice")
+        precondition(!readable(300), "a delayed frame already sent as an IDR must not be sent twice")
+        print("PASS: NV12 window, feedback wakeup, final update without feedback and in-place IDR")
+    }
     static func main() async throws {
         checkBlockLayout()
         precondition(WindowCapture.displayFPS(reported: 0, configured: 120) == 120)
@@ -115,6 +164,7 @@ import Darwin
         var nv12: CVPixelBuffer?
         precondition(CVPixelBufferCreate(nil,640,480,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             [kCVPixelBufferIOSurfacePropertiesKey:[:]] as CFDictionary,&nv12)==kCVReturnSuccess)
+        try checkWindowBurst(nv12!)
         display.enqueue(nv12!, revision:1, pts:CMTime(value:1,timescale:60))
         let initial = try sink.read()!
         precondition(initial["frame_id"] as? Int == 1)

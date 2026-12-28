@@ -74,10 +74,9 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let result=SCStreamConfiguration(); result.width=w+w%2; result.height=h+h%2
         let fps = rate.desiredFPS()
         result.minimumFrameInterval = Self.captureInterval(fps: fps, nativeFPS: nativeFPS)
-        // NV12 goes directly to the H.264 encoder. Five such surfaces still
-        // need less memory than the three BGRA surfaces used for windows.
+        // Capture NV12 directly for the H.264 encoder on both paths.
         result.queueDepth = displayID == nil ? 3 : 5
-        result.pixelFormat = displayID == nil ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        result.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         result.showsCursor=displayID != nil; result.capturesAudio=false
         if #available(macOS 14.0, *) { result.ignoreShadowsSingleWindow=true }
         return result
@@ -98,7 +97,15 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func requestKeyframe() {
         queue.async { [self] in
             forceKeyframe = true
-            if let image=rawLock.withLock({ stopped ? nil : latest }) { encode(image.0, expectedRevision:image.1) }
+            let image = rawLock.withLock {
+                // An immediate IDR also consumes any copy waiting for its slot.
+                newest = nil
+                return stopped ? nil : latest
+            }
+            if let image {
+                lastCaptureAt = ProcessInfo.processInfo.systemUptime
+                encode(image.0, expectedRevision: image.1)
+            }
         }
     }
     func stop() {
@@ -128,11 +135,7 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func enqueue(_ image: CVPixelBuffer, revision capturedRevision: UInt64, pts: CMTime = .invalid) {
         rawLock.lock()
         guard !stopped && !reconfiguring else { rawLock.unlock(); return }
-        if displayID == nil {
-            let now=ProcessInfo.processInfo.systemUptime
-            if lastCaptureAt > 0 && now-lastCaptureAt < rate.interval(now:now)*0.9 { rawLock.unlock(); return }
-            lastCaptureAt=now
-        } else if pts.isNumeric {
+        if displayID != nil, pts.isNumeric {
             // A stale or duplicate source timestamp cannot replace a newer picture.
             if let lastDisplayPTS, pts <= lastDisplayPTS { rawLock.unlock(); return }
             lastDisplayPTS = pts
@@ -143,6 +146,9 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     func acknowledgeDisplay(_ frame: UInt64) {
         guard displayID != nil, rate.acknowledgeDisplay(frame) else { return }
+        wakeAfterFeedback()
+    }
+    func wakeAfterFeedback() {
         queue.async { [self] in
             guard let wait = delayedDrain else { return }
             wait.cancel(); delayedDrain = nil
@@ -154,22 +160,22 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             rawLock.lock()
             guard let image = newest, !stopped else { scheduled=false; rawLock.unlock(); return }
             let began = ProcessInfo.processInfo.systemUptime
-            if displayID != nil {
-                let slot = rate.displaySchedule(since: lastCaptureAt, now: began, sourceFPS: nativeFPS)
-                if slot.delay > 0 {
-                    // Keep exactly one pending image, including the last update
-                    // before an idle period. Callbacks can replace it while we wait.
-                    rawLock.unlock()
-                    let wait = DispatchWorkItem { [weak self] in
-                        self?.delayedDrain = nil
-                        self?.drain()
-                    }
-                    delayedDrain = wait
-                    queue.asyncAfter(deadline: .now() + slot.delay, execute: wait)
-                    return
+            let slot = displayID == nil
+                ? (delay: rate.windowSchedule(since: lastCaptureAt, now: began), anchor: began)
+                : rate.displaySchedule(since: lastCaptureAt, now: began, sourceFPS: nativeFPS)
+            if slot.delay > 0 {
+                // Keep exactly one pending image, including the last update
+                // before an idle period. Callbacks can replace it while we wait.
+                rawLock.unlock()
+                let wait = DispatchWorkItem { [weak self] in
+                    self?.delayedDrain = nil
+                    self?.drain()
                 }
-                lastCaptureAt = slot.anchor
+                delayedDrain = wait
+                queue.asyncAfter(deadline: .now() + slot.delay, execute: wait)
+                return
             }
+            lastCaptureAt = slot.anchor
             newest = nil
             rawLock.unlock()
             encode(image.0, expectedRevision:image.1)
@@ -194,13 +200,22 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                     capture.output(sample)
                 },refcon:Unmanaged.passUnretained(self).toOpaque(),compressionSessionOut:&encoder)
             guard result == noErr, let encoder=encoder else { reportFailure(); return }
+            let avgBitRate = min(12_000_000, max(3_000_000, w * h * 2 * cap / 60))
             for (key,value) in [(kVTCompressionPropertyKey_RealTime,kCFBooleanTrue as Any),
                                 (kVTCompressionPropertyKey_AllowFrameReordering,kCFBooleanFalse as Any),
                                 (kVTCompressionPropertyKey_ProfileLevel,kVTProfileLevel_H264_Main_AutoLevel as Any),
-                                (kVTCompressionPropertyKey_AverageBitRate,NSNumber(value:min(18_000_000,max(4_000_000,w*h*3*cap/60))) as Any),
+                                (kVTCompressionPropertyKey_AverageBitRate,NSNumber(value:avgBitRate) as Any),
                                 (kVTCompressionPropertyKey_MaxKeyFrameInterval,NSNumber(value:cap) as Any),
                                 (kVTCompressionPropertyKey_ExpectedFrameRate,NSNumber(value:cap) as Any)] {
                 guard VTSessionSetProperty(encoder,key:key,value:value as CFTypeRef) == noErr else { reportFailure(); return }
+            }
+            let optional: [(CFString, CFTypeRef)] = [
+                (kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: 0)),
+                (kVTCompressionPropertyKey_DataRateLimits, [avgBitRate * 3 / 2 / 8, 1] as CFArray)
+            ]
+            for (key, value) in optional {
+                let status = VTSessionSetProperty(encoder, key: key, value: value)
+                guard status == noErr || status == kVTPropertyNotSupportedErr else { reportFailure(); return }
             }
             guard VTCompressionSessionPrepareToEncodeFrames(encoder) == noErr else { reportFailure(); return }
             encodedSize=CGSize(width:w,height:h)

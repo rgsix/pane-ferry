@@ -353,7 +353,11 @@ final class Client {
             for capture in client.captures.values { try? await capture.updateRate() }
         case "video.feedback":
             guard client.video,let frame=validFrameID(request["frame_id"]) else { throw NodeError.invalid_request }
-            if let session=client.session,owns(session,client),client.rate.acknowledge(frame) {
+            guard let session=client.session,owns(session,client) else { return }
+            let feedback = client.rate.acknowledge(frame)
+            guard feedback.accepted else { return }
+            for capture in client.captures.values { capture.wakeAfterFeedback() }
+            if feedback.changed {
                 for capture in client.captures.values { try? await capture.updateRate() }
             }
         case "app.launch":

@@ -1,7 +1,6 @@
 import Foundation
 
-/// One rate controller per remote client. Acknowledgements refer to frames
-/// painted by the receiver, including encoder, network and decoder delay.
+/// One rate controller per remote client. Feedback is cumulative across its windows.
 final class VideoRateController {
     private let lock = NSLock()
     private var cap = 60
@@ -33,10 +32,23 @@ final class VideoRateController {
     func desiredFPS(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Int {
         lock.withLock { checkStall(now); return target }
     }
-    func interval(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval {
+    /// Allow two frames in flight at full speed. For each additional frame
+    /// wait one more slot, or longer if even the oldest frame is overdue.
+    func windowSchedule(since last: TimeInterval, now: TimeInterval) -> TimeInterval {
         lock.withLock {
             checkStall(now)
-            return 1.0 / Double(target)
+            guard last != 0 else { return 0 }
+            let interval = 1.0 / Double(target)
+            var spacing = interval
+            if feedback, let oldest = pending.first, interval < 0.25 {
+                let budget = min(0.10, max(0.05, (delays.min() ?? 0) + 0.02))
+                // Measure age at the nominal deadline. Rechecking a timer must
+                // never push that same deadline further into the future.
+                let overdue = last + interval - oldest.sent - budget
+                let backlog = Double(max(0, pending.count - 2)) * interval
+                spacing = min(0.25, interval + max(backlog, overdue))
+            }
+            return max(0, last + spacing - now)
         }
     }
     /// Pause before encoding, never after generating a dependent H.264 frame.
@@ -85,15 +97,13 @@ final class VideoRateController {
             return id
         }
     }
-    @discardableResult func acknowledge(_ id: UInt64, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        record(id, now: now, display: false).changed
-    }
-    /// A valid cumulative acknowledgement can release a delayed display frame
-    /// without changing the long-term target or reconfiguring ScreenCaptureKit.
     func acknowledgeDisplay(_ id: UInt64, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        record(id, now: now, display: true).accepted
+        acknowledge(id, now: now, display: true).accepted
     }
-    private func record(_ id: UInt64, now: TimeInterval, display: Bool) -> (accepted: Bool, changed: Bool) {
+    /// Accepted feedback can release a delayed frame even when the long-term
+    /// target hasn't changed and ScreenCaptureKit needs no reconfiguration.
+    func acknowledge(_ id: UInt64, now: TimeInterval = ProcessInfo.processInfo.systemUptime, display: Bool = false)
+        -> (accepted: Bool, changed: Bool) {
         lock.withLock {
             guard feedback, let index = pending.firstIndex(where: { $0.id == id }) else { return (false, false) }
             lastFeedback = now
