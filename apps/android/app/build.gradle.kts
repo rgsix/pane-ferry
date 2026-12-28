@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -11,6 +13,13 @@ kotlin {
 android {
     namespace = "io.lanremoteapp.android"
     compileSdk = 35
+    // Use the same side-by-side NDK for packaging as cargo-ndk uses for linking.
+    providers.environmentVariable("ANDROID_NDK_HOME").orNull?.let { path ->
+        val metadata = Properties()
+        file("$path/source.properties").inputStream().use { metadata.load(it) }
+        ndkPath = path
+        ndkVersion = metadata.getProperty("Pkg.Revision")
+    }
     defaultConfig {
         applicationId = "io.lanremoteapp.android"
         minSdk = 26
