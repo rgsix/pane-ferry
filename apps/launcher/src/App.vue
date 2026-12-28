@@ -433,6 +433,7 @@ async function revokePeer(peer:NativePeer) {
   } catch {nativeWarning.value="撤销未完成，请重试。";} finally {pairing.value=false;}
 }
 let localRevision = 0;
+let permissionRefreshPending = false, permissionRefreshAfter = 0;
 async function readLocal() {
   // Polls can finish out of order, including after a sharing/permission change.
   // Never let an old observation overwrite a confirmed user action.
@@ -475,11 +476,29 @@ async function toggleSharing() {
 }
 async function requestPermissions() {
   if (localBusy.value) return;
+  permissionRefreshPending = true;
   ++localRevision;
-  localBusy.value=true;
-  try {localNode.value=await invoke<LocalNode>("request_local_permissions");}
-  catch {localWarning.value="请在 macOS 系统设置中允许 窗渡 PaneFerry 的录屏与辅助功能。";}
-  finally {localBusy.value=false;}
+  localBusy.value = true;
+  try {
+    localNode.value = await invoke<LocalNode>("request_local_permissions");
+    localWarning.value = "";
+  } catch { localWarning.value = "请在 macOS 系统设置中允许 窗渡 PaneFerry 的录屏与辅助功能。"; }
+  finally { localBusy.value = false; }
+}
+async function refreshPermissions() {
+  if (disposed || localBusy.value) return;
+  // Consume the request before IPC. Relaunching the helper can itself change focus.
+  permissionRefreshPending = false;
+  ++localRevision;
+  localBusy.value = true;
+  try {
+    localNode.value = await invoke<LocalNode>("refresh_local_permissions");
+    localWarning.value = "";
+  } catch { localWarning.value = "未能重新检测权限，请稍后重试。"; }
+  finally {
+    permissionRefreshAfter = Date.now() + 1500;
+    localBusy.value = false;
+  }
 }
 async function showLocalComponent() {
   try {await invoke("reveal_local_component");}
@@ -941,6 +960,11 @@ function syncVisibility() {
 }
 function onWindowFocus() {
   expireInvite();
+  const permissions = localNode.value?.permissions;
+  if (permissionRefreshPending && permissions && !document.hidden && !localBusy.value) {
+    if (permissions.screen_recording) permissionRefreshPending = false;
+    else if (Date.now() >= permissionRefreshAfter) void refreshPermissions();
+  }
   if (localTimer === undefined) syncVisibility();
   else if (!runtimeLoading.value) onFocus();
 }
@@ -1287,8 +1311,12 @@ onUnmounted(() => {
           <div class="setting-row"><div><h3>屏幕录制</h3><p class="hint">用于传输本机应用窗口的画面。</p></div><span class="permission-state" :class="{ granted: localNode.permissions.screen_recording }">{{ localNode.permissions.screen_recording ? "已允许" : "待允许" }}</span></div>
           <div class="setting-row"><div><h3>辅助功能</h3><p class="hint">用于接收远程键盘和鼠标操作。</p></div><span class="permission-state" :class="{ granted: localNode.permissions.accessibility }">{{ localNode.permissions.accessibility ? "已允许" : "待允许" }}</span></div>
           <template v-if="!localNode.permissions.screen_recording || !localNode.permissions.accessibility">
-            <div class="button-row"><button class="primary-action" :disabled="localBusy" @click="requestPermissions">允许共享所需权限</button><button :disabled="localBusy" @click="showLocalComponent">显示共享组件</button></div>
-            <p class="hint">系统列表已开启仍不生效时，点“显示共享组件”，移除权限列表中的旧条目，再添加访达选中的当前程序。</p>
+            <div class="button-row">
+              <button class="primary-action" :disabled="localBusy" @click="requestPermissions">允许共享所需权限</button>
+              <button :disabled="localBusy" @click="refreshPermissions">重新检测权限</button>
+              <button :disabled="localBusy" @click="showLocalComponent">显示共享组件</button>
+            </div>
+            <p class="hint">在系统设置中开启权限后，可点“重新检测权限”。若仍未生效，点“显示共享组件”，用访达选中的程序替换权限列表中的旧条目。</p>
           </template>
         </section>
       </div>

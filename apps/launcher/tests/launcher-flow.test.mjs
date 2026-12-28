@@ -1173,6 +1173,122 @@ test("device actions return to the workspace and keep catalogs and connection re
   } finally { mounted.unmount(); }
 });
 
+const macNode = (screen_recording, accessibility) => ({
+  device_id: "local", platform: "macos", name: "Mac", sharing_enabled: true,
+  permissions: { screen_recording, accessibility },
+});
+
+test("returning from a permission request refreshes once, never from a five-second poll", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+  const request = Promise.withResolvers(), refresh = Promise.withResolvers();
+  const mounted = mount(storage(), {
+    local_node_info: () => macNode(false, false),
+    request_local_permissions: () => request.promise,
+    refresh_local_permissions: () => refresh.promise,
+  });
+  const { state, calls, listeners } = mounted;
+  const focus = listeners.get("focus");
+  const count = name => calls.filter(call => call.command === name).length;
+  try {
+    await settled(state);
+    focus();
+    const requesting = state.requestPermissions();
+    focus();
+    assert.equal(count("request_local_permissions"), 1);
+    assert.equal(count("refresh_local_permissions"), 0, "ordinary focus and a busy prompt must not restart the node");
+    request.resolve(macNode(false, true));
+    await requesting;
+    t.mock.timers.tick(5000);
+    await settled(state);
+    assert.equal(count("local_node_info"), 2);
+    assert.equal(count("refresh_local_permissions"), 0, "polling must neither refresh nor consume the pending request");
+    focus();
+    focus();
+    assert.equal(state.localBusy, true);
+    assert.equal(count("refresh_local_permissions"), 1);
+    t.mock.timers.tick(5000);
+    assert.equal(count("local_node_info"), 2, "the poll cannot race the restart");
+    refresh.resolve(macNode(true, true));
+    await settled(state);
+    assert.equal(state.localNode.permissions.screen_recording, true);
+    assert.equal(state.localBusy, false);
+    t.mock.timers.tick(5000);
+    await settled(state);
+    focus();
+    assert.equal(count("refresh_local_permissions"), 1, "a later negative poll cannot re-arm a consumed request");
+  } finally { mounted.unmount(); }
+});
+
+test("negative permission checks do not loop on focus bounce, and a new request respects the cooldown", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const denied = () => macNode(false, true);
+  const mounted = mount(storage(), {
+    local_node_info: denied, request_local_permissions: denied, refresh_local_permissions: denied,
+  });
+  const { state, calls, listeners } = mounted;
+  const focus = listeners.get("focus");
+  const refreshes = () => calls.filter(call => call.command === "refresh_local_permissions").length;
+  try {
+    await settled(state);
+    await state.requestPermissions();
+    focus();
+    await settled(state);
+    focus();
+    assert.equal(refreshes(), 1);
+    await state.requestPermissions();
+    focus();
+    assert.equal(refreshes(), 1, "focus immediately after a refresh is ignored");
+    t.mock.timers.tick(2000);
+    focus();
+    await settled(state);
+    assert.equal(refreshes(), 2);
+    t.mock.timers.tick(2000);
+    focus();
+    assert.equal(refreshes(), 2);
+  } finally { mounted.unmount(); }
+});
+
+test("the manual permission button checks Accessibility alone and a stale poll cannot undo it", async () => {
+  const old = Promise.withResolvers();
+  let delayed = false;
+  const mounted = mount(storage(), {
+    local_node_info: () => delayed ? old.promise : macNode(true, false),
+    request_local_permissions: () => macNode(true, false),
+    refresh_local_permissions: () => macNode(true, true),
+  });
+  const { state, calls, listeners } = mounted;
+  const refreshes = () => calls.filter(call => call.command === "refresh_local_permissions").length;
+  try {
+    await settled(state);
+    state.activePage = "sharing";
+    await state.requestPermissions();
+    listeners.get("focus")();
+    await settled(state);
+    assert.equal(refreshes(), 0, "Screen Recording is already granted");
+    const html = await markup(state);
+    assert.match(html, /允许共享所需权限<\/button>.*重新检测权限<\/button>.*显示共享组件<\/button>/s);
+    // Invoke the handler bound to the actual button in the compiled template.
+    let check;
+    function findButton(node) {
+      if (node?.type === "button" && node.children === "重新检测权限") check = node.props.onClick;
+      if (Array.isArray(node?.children)) node.children.forEach(findButton);
+    }
+    await renderToString(h({ setup: () => state, render(...args) {
+      const tree = render(...args);
+      findButton(tree);
+      return tree;
+    }}));
+    delayed = true;
+    const poll = state.readLocal();
+    await check();
+    old.resolve(macNode(true, false));
+    await poll;
+    assert.equal(refreshes(), 1);
+    assert.equal(state.localNode.permissions.accessibility, true);
+    assert.doesNotMatch(await markup(state), /重新检测权限|允许共享所需权限/);
+  } finally { mounted.unmount(); }
+});
+
 test("a late sharing-status poll cannot undo a completed stop-sharing result", async () => {
   const node = { device_id: "local", name: "Mac", sharing_enabled: true,
     permissions: { screen_recording: true, accessibility: true } };
