@@ -28,6 +28,39 @@ pub fn options() -> fs::OpenOptions {
     options
 }
 
+// Rust 1.91's std file locks return Unsupported on Android, which has flock.
+#[cfg(unix)]
+fn flock(file: &fs::File, operation: libc::c_int) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    loop {
+        // SAFETY: the borrowed file keeps its descriptor open for the call.
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Acquire an exclusive file lock or return WouldBlock on contention.
+pub fn try_lock_exclusive(file: &fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    return flock(file, libc::LOCK_EX | libc::LOCK_NB);
+    #[cfg(not(unix))]
+    file.try_lock().map_err(io::Error::from)
+}
+
+/// Wait for an exclusive lock held until the file is closed.
+pub fn lock_exclusive(file: &fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    return flock(file, libc::LOCK_EX);
+    #[cfg(not(unix))]
+    file.lock()
+}
+
 pub fn check_private_file(path: &Path) -> io::Result<()> {
     let info = fs::symlink_metadata(path)?;
     if !info.is_file() || is_reparse(&info) || info.len() >= 1024 * 1024 {
@@ -87,6 +120,33 @@ pub fn replace(source: &Path, destination: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusive_lock_reports_contention_and_releases_on_drop() -> io::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let owner = file.reopen()?;
+        try_lock_exclusive(&owner)?;
+        assert_eq!(
+            try_lock_exclusive(file.as_file()).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(owner);
+        try_lock_exclusive(file.as_file())
+    }
+
+    #[test]
+    fn blocking_lock_excludes_other_handles() -> io::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let owner = file.reopen()?;
+        lock_exclusive(&owner)?;
+        assert_eq!(
+            try_lock_exclusive(file.as_file()).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(owner);
+        lock_exclusive(file.as_file())
+    }
+
     #[test]
     fn private_file_can_be_atomically_replaced() {
         use std::io::Write;

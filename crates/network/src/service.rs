@@ -177,7 +177,14 @@ impl Service {
             .create(true)
             .truncate(false)
             .open(lock_path)?;
-        lock.try_lock().context("network service already running")?;
+        if let Err(error) = paneferry_platform::storage::try_lock_exclusive(&lock) {
+            let context = if error.kind() == std::io::ErrorKind::WouldBlock {
+                "network service already running"
+            } else {
+                "failed to lock network service"
+            };
+            return Err(error).context(context);
+        }
         let identity = Identity::load(&config.state, config.device_id.as_deref())?;
         let peers: HashMap<String, Peer> = if config.state.join("peers.json").exists() {
             identity::read(&config.state.join("peers.json"))?

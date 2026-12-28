@@ -51,7 +51,7 @@ pub fn device_id(directory: &Path) -> Result<String> {
         .create(true)
         .truncate(false)
         .open(lock_path)?;
-    lock.lock()?;
+    paneferry_platform::storage::lock_exclusive(&lock)?;
     let path = directory.join("device-id");
     // create_new avoids different identities when GUI and service start together.
     match paneferry_platform::storage::options()

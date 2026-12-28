@@ -12,7 +12,7 @@ mod android_jni;
 use anyhow::{ensure, Context, Result};
 use paneferry_network::{lan::resolve_ipv4, service::Service};
 use serde::{Deserialize, Serialize};
-use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
+use std::{future::Future, io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::runtime::{Builder, Handle, Runtime};
 
 pub use control::{DisplayExtensionSession, WindowSession};
@@ -79,10 +79,20 @@ impl MobileClient {
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
-            .build()?;
+            .build()
+            .map_err(|_| anyhow::anyhow!("client_init_failed"))?;
         let service = {
             let _guard = runtime.enter();
-            Service::new_client_only(state_dir, device_name, None)?
+            Service::new_client_only(state_dir, device_name, None).map_err(|error| {
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+                {
+                    anyhow::anyhow!("service_locked")
+                } else {
+                    anyhow::anyhow!("client_init_failed")
+                }
+            })?
         };
         Ok(Self {
             runtime: Arc::new(Executor(Some(runtime))),
@@ -129,10 +139,10 @@ impl MobileClient {
         })
     }
 
-    /// Each scan uses a temporary socket. This client never advertises its
+    /// Each scan uses temporary sockets. This client never advertises its
     /// identity or keeps a LAN discovery listener running between scans.
     pub fn discover_lan(&self) -> Result<Vec<DiscoveredPeer>> {
-        self.run(async { Ok(self.service.discover(Duration::from_millis(800)).await) })
+        self.run(async { Ok(self.service.discover(Duration::from_millis(1500)).await) })
     }
 
     pub fn update_peer_address(&self, peer_id: String, address: String) -> Result<()> {
@@ -189,6 +199,40 @@ impl MobileClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialization_exposes_only_stable_error_codes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("private-client");
+        let create = || MobileClient::new(state.clone(), "phone".into());
+        let client = create()?;
+        let locked = create().err().expect("second client must be excluded");
+        assert_eq!(format!("{locked:#}"), "service_locked");
+        drop(client);
+        drop(create()?);
+
+        let invalid = tempfile::NamedTempFile::new_in(root.path())?;
+        let failed = MobileClient::new(invalid.path().into(), "phone".into())
+            .err()
+            .expect("a file cannot be a state directory");
+        assert_eq!(format!("{failed:#}"), "client_init_failed");
+        assert_eq!(
+            MobileClient::new(state, " ".into())
+                .err()
+                .unwrap()
+                .to_string(),
+            "invalid_name"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn initialization_rejects_runtime_worker() {
+        let error = MobileClient::new(PathBuf::new(), "phone".into())
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "io_thread_required");
+    }
 
     #[tokio::test]
     async fn only_accept_concrete_ipv4_endpoints_or_host_names() {

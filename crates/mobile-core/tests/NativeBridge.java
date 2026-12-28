@@ -34,6 +34,12 @@ public final class NativeBridge {
         System.load(args[0]);
         NativeBridge b = new NativeBridge();
         long client = b.nativeCreate(args[1], "JVM 测试");
+        try {
+            b.nativeCreate(args[1], "second client");
+            throw new AssertionError("duplicate client");
+        } catch (IllegalStateException e) {
+            if (!"service_locked".equals(e.getMessage())) throw e;
+        }
         String pair = new BufferedReader(new InputStreamReader(System.in)).readLine();
         if (pair.contains("\"address\"") || !b.nativeClient(client, pair).contains(args[2]))
             throw new AssertionError("pair without address");

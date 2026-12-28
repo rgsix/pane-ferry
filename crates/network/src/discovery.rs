@@ -3,7 +3,7 @@
 use crate::{identity, lan};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
@@ -20,6 +20,7 @@ pub const MAX_PACKET: usize = 512;
 const FINGERPRINT_LEN: usize = 16;
 const MAX_ENTRIES: usize = 64;
 const TTL: Duration = Duration::from_secs(20);
+const PROBE_INTERVAL: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct DiscoveredPeer {
@@ -181,11 +182,21 @@ fn socket(port: u16) -> io::Result<UdpSocket> {
 }
 
 async fn broadcast(socket: &UdpSocket, links: &[if_addrs::Ifv4Addr], bytes: &[u8]) {
-    let mut destinations = HashSet::from([GROUP, Ipv4Addr::BROADCAST]);
+    let mut destinations = HashSet::from([Ipv4Addr::BROADCAST]);
     destinations.extend(links.iter().filter_map(|link| link.broadcast));
     for ip in destinations {
-        // A missing multicast route must not prevent subnet broadcasts.
         let _ = socket.send_to(bytes, (ip, PORT)).await;
+    }
+    // The system's default multicast route may point to a VPN or bridge.
+    let options = SockRef::from(socket);
+    if links.is_empty() {
+        let _ = options.set_multicast_if_v4(&Ipv4Addr::UNSPECIFIED);
+        let _ = socket.send_to(bytes, (GROUP, PORT)).await;
+    } else {
+        for link in links {
+            let _ = options.set_multicast_if_v4(&link.ip);
+            let _ = socket.send_to(bytes, (GROUP, PORT)).await;
+        }
     }
 }
 
@@ -201,20 +212,44 @@ async fn receive(socket: &UdpSocket, cache: &Cache, local: &str) -> io::Result<O
     }
 }
 
-/// A fresh source port also directs unicast responses to the right instance
-/// when several desktop services share PORT. Cancellation drops the socket.
+// Replies are rate-limited per source address and port for a second. Give
+// each burst a fresh port and keep earlier sockets open for late replies.
+async fn probe_bursts<F>(exchange: impl Fn(UdpSocket) -> F) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    let burst = async |delay: Duration| {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        exchange(socket(0)?).await
+    };
+    tokio::select! {
+        result = burst(Duration::ZERO) => result,
+        result = burst(PROBE_INTERVAL) => result,
+        result = burst(PROBE_INTERVAL * 2) => result,
+    }
+}
+
+async fn collect_replies(socket: UdpSocket, cache: &Cache, local: &str) -> Result<()> {
+    loop {
+        receive(&socket, cache, local).await?;
+    }
+}
+
+/// Cancellation drops all temporary sockets, including on a short scan.
 pub(crate) async fn probe(cache: &Cache, local: &str, wait: Duration) -> Result<()> {
-    let socket = socket(0)?;
     let probe = Message::Probe {
         magic: MAGIC.into(),
     }
     .encode()?;
     let scan = async {
         let links = tokio::task::spawn_blocking(lan::interfaces).await?;
-        broadcast(&socket, &links, &probe).await;
-        loop {
-            receive(&socket, cache, local).await?;
-        }
+        probe_bursts(async |socket| {
+            broadcast(&socket, &links, &probe).await;
+            collect_replies(socket, cache, local).await
+        })
+        .await
     };
     tokio::time::timeout(wait, scan).await.unwrap_or(Ok(()))
 }
@@ -395,6 +430,49 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .await??;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_bursts_are_staggered_bounded_and_use_distinct_ports() {
+        let cache = Cache::default();
+        for (wait, expected) in [(600, vec![0, 350]), (1500, vec![0, 350, 700])] {
+            let start = Instant::now();
+            let sent = std::cell::RefCell::new(Vec::new());
+            let scan = probe_bursts(|socket| {
+                let port = socket.local_addr().unwrap().port();
+                sent.borrow_mut().push((start.elapsed().as_millis(), port));
+                collect_replies(socket, &cache, "local")
+            });
+            assert!(tokio::time::timeout(Duration::from_millis(wait), scan)
+                .await
+                .is_err());
+            let sent = sent.into_inner();
+            assert_eq!(sent.iter().map(|&(ms, _)| ms).collect::<Vec<_>>(), expected);
+            let ports: HashSet<_> = sent.iter().map(|&(_, port)| port).collect();
+            assert_eq!(ports.len(), sent.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn earlier_probe_still_receives_replies_after_retry() -> Result<()> {
+        let cache = Cache::default();
+        let first = std::cell::OnceCell::new();
+        let reply = announce().encode()?;
+        let scan = probe_bursts(async |socket: UdpSocket| {
+            let port = socket.local_addr()?.port();
+            let target = *first.get_or_init(|| port);
+            if port != target {
+                socket
+                    .send_to(&reply, (Ipv4Addr::LOCALHOST, target))
+                    .await?;
+            }
+            collect_replies(socket, &cache, "local").await
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(1500), scan)
+            .await
+            .is_err());
+        assert_eq!(cache.recent()[0].device_id, REMOTE);
         Ok(())
     }
 
