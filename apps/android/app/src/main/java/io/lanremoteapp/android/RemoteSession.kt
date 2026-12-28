@@ -1,6 +1,8 @@
 package io.lanremoteapp.android
 
 import android.app.Application
+import android.net.wifi.WifiManager
+import android.os.Build
 import androidx.annotation.Keep
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -73,6 +75,35 @@ internal fun authorization(state: String) = when (state) {
     else -> messageFor("input_unavailable")
 }
 
+@Suppress("DEPRECATION") // HIGH_PERF is the pre-Android 10 fallback.
+private fun acquireStreamingWifiLock(app: Application): WifiManager.WifiLock? {
+    val wifi = app.applicationContext.getSystemService(WifiManager::class.java) ?: return null
+    val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+    return wifi.createWifiLock(mode, "PaneFerry:low_latency").apply {
+        setReferenceCounted(false)
+        acquire()
+    }
+}
+
+internal inline fun <L : Any> withStreamingWifiLock(acquire: () -> L?, release: (L) -> Unit, stream: () -> Unit) {
+    val lock = try {
+        acquire()
+    } catch (_: RuntimeException) {
+        // Wi-Fi service or permission unavailable. The session can still run.
+        null
+    }
+    try {
+        stream()
+    } finally {
+        try {
+            if (lock != null) release(lock)
+        } catch (_: RuntimeException) {
+            // Losing the Wi-Fi service must not interrupt native session cleanup.
+        }
+    }
+}
+
 @Keep
 internal class RemoteSession(private val app: Application, launch: Launch?) :
     ViewModel(), NativeBridge.Callbacks, H264SurfaceDecoder.Listener {
@@ -98,21 +129,10 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
             var id = 0L
             try {
                 id = PaneFerryClient.openOnIo(app, launch, this@RemoteSession)
+                if (closed.get()) return@launch
                 handle.set(id)
-                for (command in commands) {
-                    if (closed.get()) break
-                    if (command.epoch != epoch.get()) continue
-                    if (command.videoGeneration != null && !decoder.current(command.videoGeneration)) continue
-                    try {
-                        PaneFerryClient.commandOnIo(id, command.body)
-                    } catch (e: Exception) {
-                        if (e is CancellationException) throw e
-                        if (command.epoch == epoch.get() && !closed.get()) {
-                            if (command.body.optString("op") == "request_keyframe" && e.message == "unsupported_capability") {
-                                failed("unsupported_capability")
-                            } else notice(messageFor(e.message))
-                        }
-                    }
+                withStreamingWifiLock({ acquireStreamingWifiLock(app) }, WifiManager.WifiLock::release) {
+                    processCommands(id)
                 }
             } catch (e: Exception) {
                 if (e !is CancellationException) failed(e.message ?: "operation_failed")
@@ -124,6 +144,24 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
                     } catch (_: Exception) {
                         notice(messageFor("close_failed"))
                     }
+                }
+            }
+        }
+    }
+
+    private suspend fun processCommands(id: Long) {
+        for (command in commands) {
+            if (closed.get()) break
+            if (command.epoch != epoch.get()) continue
+            if (command.videoGeneration != null && !decoder.current(command.videoGeneration)) continue
+            try {
+                PaneFerryClient.commandOnIo(id, command.body)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (command.epoch == epoch.get() && !closed.get()) {
+                    if (command.body.optString("op") == "request_keyframe" && e.message == "unsupported_capability") {
+                        failed("unsupported_capability")
+                    } else notice(messageFor(e.message))
                 }
             }
         }

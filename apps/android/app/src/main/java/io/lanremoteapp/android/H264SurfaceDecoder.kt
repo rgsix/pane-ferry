@@ -22,36 +22,35 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
         fun ready()
     }
 
-    private val inbox = FrameQueue()
+    private val inbox = FrameQueue(capacity = 12)
     private val stopped = AtomicBoolean()
     private val attached = AtomicReference<Surface?>(null)
     private var surface: Surface? = null
     private var target: VideoTarget? = null
     private var gate: FrameGate? = null
     private var codec: MediaCodec? = null
-    @Volatile private var codecGeneration: CodecGeneration? = null
     private val output = MediaCodec.BufferInfo()
-    private val pending = mutableMapOf<Long, Long?>()
+    private val outputs = CodecOutputs()
     private var pts = 0L
     private var visible = false
     private var failures = 0
-    private var lowLatency = Build.VERSION.SDK_INT >= 30
+    private var lowLatency = true
     private var requestSent = false
 
     fun current(generation: CodecGeneration) =
-        codecGeneration === generation && generation.queueEpoch == inbox.generation
+        outputs.generation === generation && generation.queueEpoch == inbox.generation
 
     init {
         thread(name = "PaneFerry-AVC") {
             try {
                 while (!stopped.get()) {
-                    when (val item = inbox.poll(if (pending.isEmpty()) 250 else 3)) {
+                    when (val item = inbox.poll(if (outputs.pendingCount == 0) 250 else 3)) {
                         is FrameQueue.Control -> item.action()
                         is FrameQueue.Frame -> if (item.generation == inbox.generation) decode(item)
                         FrameQueue.Loss -> recover()
                         null -> Unit
                     }
-                    if (pending.isNotEmpty()) {
+                    if (outputs.pendingCount > 0) {
                         try {
                             drain()
                         } catch (_: RuntimeException) {
@@ -135,7 +134,9 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
 
     private fun recover() {
         gate?.lost()
-        pending.clear()
+        // A same-stream IDR can reuse the flushed codec, but must start a
+        // fresh feedback generation after the queue invalidated its backlog.
+        outputs.reset()
         val active = codec
         if (active != null) {
             try {
@@ -157,10 +158,9 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
     }
 
     private fun release() {
-        codecGeneration = null
+        outputs.reset()
         val old = codec
         codec = null
-        pending.clear()
         try {
             old?.release()
         } catch (_: IllegalStateException) {
@@ -171,7 +171,11 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
     private fun create(size: Dimensions, destination: Surface, packet: ByteArray, fast: Boolean): MediaCodec {
         val format = MediaFormat.createVideoFormat("video/avc", size.encodedWidth, size.encodedHeight)
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(1024 * 1024, packet.size))
-        if (fast && Build.VERSION.SDK_INT >= 30) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        if (fast) {
+            if (Build.VERSION.SDK_INT >= 30) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+        }
         parameterSets(packet).forEach { (key, data) -> format.setByteBuffer(key, data) }
         val decoder = MediaCodec.createDecoderByType("video/avc")
         try {
@@ -213,14 +217,11 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
         if (changed) release()
         if (key) requestSent = false
         try {
-            val decoder = codec ?: start(size, destination, frame.bytes).also {
-                codec = it
-                codecGeneration = CodecGeneration(frame.generation)
-            }
+            val decoder = codec ?: start(size, destination, frame.bytes).also { codec = it }
             drain()
             val slot = decoder.dequeueInputBuffer(10_000)
             val buffer = if (slot >= 0) decoder.getInputBuffer(slot) else null
-            if (buffer == null || buffer.capacity() < frame.bytes.size || pending.size >= 32) {
+            if (buffer == null || buffer.capacity() < frame.bytes.size || outputs.pendingCount >= 32) {
                 recover()
                 return
             }
@@ -231,8 +232,8 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
             buffer.clear()
             buffer.put(frame.bytes)
             pts += 16_667
-            pending[pts] = meta.frameId
             decoder.queueInputBuffer(slot, 0, frame.bytes.size, pts, if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+            outputs.submitted(pts, meta.frameId, frame.generation)
             drain()
         } catch (_: Exception) {
             brokenCodec()
@@ -241,23 +242,73 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
 
     private fun drain() {
         val decoder = codec ?: return
-        val token = codecGeneration ?: return
+        val token = outputs.generation ?: return
         while (true) {
             val index = decoder.dequeueOutputBuffer(output, 0)
-            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
-            if (index < 0) return
-            val render = output.size > 0 && output.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 &&
-                current(token) && attached.get() === surface && surface?.isValid == true &&
-                pending.containsKey(output.presentationTimeUs)
-            val id = pending.remove(output.presentationTimeUs)
-            decoder.releaseOutputBuffer(index, render)
-            if (render && current(token)) {
-                if (id != null) listener.acknowledge(id, token)
-                if (!visible) listener.picture(target)
-                failures = 0
-                visible = true
-            }
+            if (index == MediaCodec.INFO_TRY_AGAIN_LATER) break
+            if (index < 0) continue // Format or buffer set changed.
+            outputs.dequeued(index, output.presentationTimeUs, output.size, output.flags)
         }
+        if (!outputs.hasReady) return
+        val rendered = outputs.releaseBatch(
+            current = { current(token) && attached.get() === surface && surface?.isValid == true },
+            release = decoder::releaseOutputBuffer,
+            acknowledge = { listener.acknowledge(it, token) },
+        )
+        if (rendered) {
+            if (!visible) listener.picture(target)
+            failures = 0
+            visible = true
+        }
+    }
+}
+
+/**
+ * Match decoder output by PTS, even for streams without feedback IDs.
+ * Only the codec thread mutates the batch. The command loop checks generation.
+ */
+internal class CodecOutputs {
+    private class Buffer(val index: Int, val picture: Boolean, val frameId: Long?)
+    private val pending = mutableMapOf<Long, Long?>()
+    private val ready = ArrayList<Buffer>(4)
+    val pendingCount get() = pending.size
+    val hasReady get() = ready.isNotEmpty()
+    @Volatile var generation: CodecGeneration? = null
+        private set
+
+    fun reset() {
+        generation = null
+        pending.clear()
+        ready.clear()
+    }
+
+    fun submitted(pts: Long, frameId: Long?, epoch: Long) {
+        if (generation == null) generation = CodecGeneration(epoch)
+        pending[pts] = frameId
+    }
+
+    fun dequeued(index: Int, pts: Long, size: Int, flags: Int) {
+        // Config buffers can share a PTS with a later picture. An empty
+        // output for an actual input retires it without claiming a picture.
+        val matched = flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && pending.containsKey(pts)
+        val id = if (matched) pending.remove(pts) else null
+        ready.add(Buffer(index, matched && size > 0, if (size > 0) id else null))
+    }
+
+    fun releaseBatch(current: () -> Boolean, release: (Int, Boolean) -> Unit, acknowledge: (Long) -> Unit): Boolean {
+        val newest = ready.lastOrNull { it.picture }
+        var rendered = false
+        for (buffer in ready) {
+            val render = buffer === newest && current()
+            release(buffer.index, render)
+            if (render) rendered = true
+        }
+        // Release to the Surface before sending feedback for the whole batch.
+        // Surface destruction or reconnection can invalidate it during release.
+        val presented = rendered && current()
+        if (presented) for (buffer in ready) buffer.frameId?.let(acknowledge)
+        ready.clear()
+        return presented
     }
 }
 

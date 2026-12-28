@@ -1,5 +1,6 @@
 package io.lanremoteapp.android
 
+import android.media.MediaCodec
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -57,6 +58,76 @@ class VideoTest {
         assertFalse(gate.accept(stream, false))
         assertTrue(gate.accept(stream, true))
         assertTrue(gate.accept(stream, false))
+    }
+
+    @Test fun burstRendersOnlyNewestPictureAndAcknowledgesAllDecodedFrames() {
+        val outputs = CodecOutputs()
+        val released = mutableListOf<Pair<Int, Boolean>>()
+        val acks = mutableListOf<Long>()
+        for (id in 1L..3L) outputs.submitted(id * 100, id, 0)
+        outputs.dequeued(4, 100, 1, 0)
+        outputs.dequeued(6, 200, 1, 0)
+        outputs.dequeued(2, 300, 1, 0)
+        outputs.dequeued(1, 999, 1, 0) // unknown PTS
+        assertTrue(outputs.releaseBatch({ true }, { index, render -> released.add(index to render) }, acks::add))
+        assertEquals(listOf(4 to false, 6 to false, 2 to true, 1 to false), released)
+        assertEquals(listOf(1L, 2L, 3L), acks)
+        assertEquals(0, outputs.pendingCount)
+        assertFalse(outputs.releaseBatch({ true }, { _, _ -> fail("released twice") }, { fail("ACK twice") }))
+    }
+
+    @Test fun configPreservesThePictureAndEmptyOutputRetiresOnlyItsInput() {
+        val outputs = CodecOutputs()
+        outputs.submitted(100, 1, 0)
+        outputs.submitted(200, 2, 0)
+        outputs.dequeued(5, 100, 1, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+        outputs.dequeued(6, 100, 1, 0)
+        outputs.dequeued(7, 200, 0, 0)
+        val acks = mutableListOf<Long>()
+        assertTrue(outputs.releaseBatch({ true }, { index, render -> assertEquals(index == 6, render) }, acks::add))
+        assertEquals(listOf(1L), acks)
+        assertEquals(0, outputs.pendingCount)
+    }
+
+    @Test fun latestPictureWithoutFeedbackStillRenders() {
+        val outputs = CodecOutputs()
+        outputs.submitted(100, 42, 0)
+        outputs.submitted(200, null, 0)
+        outputs.dequeued(1, 100, 1, 0)
+        outputs.dequeued(2, 200, 1, 0)
+        val acks = mutableListOf<Long>()
+        assertTrue(outputs.releaseBatch({ true }, { index, render -> assertEquals(index == 2, render) }, acks::add))
+        assertEquals(listOf(42L), acks)
+    }
+
+    @Test fun staleSurfaceOrGenerationReleasesBuffersWithoutFeedback() {
+        val outputs = CodecOutputs()
+        for (initiallyValid in listOf(false, true)) {
+            outputs.submitted(100, 1, 0)
+            outputs.dequeued(4, 100, 1, 0)
+            var valid = initiallyValid
+            assertFalse(outputs.releaseBatch({ valid }, { index, render ->
+                assertEquals(4, index)
+                assertEquals(initiallyValid, render)
+                valid = false
+            }, { fail("stale feedback") }))
+        }
+    }
+
+    @Test fun flushAndSameStreamKeyframeRenewFeedbackGeneration() {
+        val outputs = CodecOutputs()
+        outputs.submitted(100, 1, 0)
+        val old = outputs.generation!!
+        outputs.reset()
+        assertNull(outputs.generation)
+        outputs.submitted(200, 2, 1)
+        assertNotSame(old, outputs.generation)
+        assertEquals(1L, outputs.generation!!.queueEpoch)
+        outputs.dequeued(3, 100, 1, 0)
+        outputs.dequeued(4, 200, 1, 0)
+        val acks = mutableListOf<Long>()
+        assertTrue(outputs.releaseBatch({ true }, { index, render -> assertEquals(index == 4, render) }, acks::add))
+        assertEquals(listOf(2L), acks)
     }
 
     @Test fun streamSwitchAndReconnectRejectOldFrames() {
