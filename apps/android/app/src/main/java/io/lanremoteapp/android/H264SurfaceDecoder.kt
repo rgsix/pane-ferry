@@ -135,7 +135,15 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
 
     private fun recover() {
         gate?.lost()
-        release()
+        pending.clear()
+        val active = codec
+        if (active != null) {
+            try {
+                active.flush()
+            } catch (_: RuntimeException) {
+                release()
+            }
+        }
         // The frame lost during congestion may itself have been the requested IDR.
         requestSent = false
         refresh()
@@ -143,6 +151,7 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
 
     private fun brokenCodec() {
         lowLatency = false
+        release()
         recover()
         if (surface?.isValid == true && ++failures >= 3) listener.failed("decoder_failed")
     }
@@ -224,6 +233,7 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
             pts += 16_667
             pending[pts] = meta.frameId
             decoder.queueInputBuffer(slot, 0, frame.bytes.size, pts, if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+            drain()
         } catch (_: Exception) {
             brokenCodec()
         }

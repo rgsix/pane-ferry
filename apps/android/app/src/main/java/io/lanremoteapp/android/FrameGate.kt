@@ -48,7 +48,7 @@ internal class FrameGate(private val target: VideoTarget) {
  * Keep control events ordered with the frames they describe, but reserve space for them
  * even at video saturation. Never block a JNI producer or keep an unbounded byte array list.
  */
-internal class FrameQueue(capacity: Int = 4) {
+internal class FrameQueue(capacity: Int = 16) {
     sealed interface Item
     class Frame(val meta: String, val bytes: ByteArray, val generation: Long) : Item
     class Control(val action: () -> Unit) : Item
