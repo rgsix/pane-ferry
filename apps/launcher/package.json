@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",
+    "qrcode-generator": "2.0.4",
     "vue": "^3.5.0"
   },
   "devDependencies": {

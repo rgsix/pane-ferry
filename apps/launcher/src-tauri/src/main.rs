@@ -9,6 +9,7 @@ use std::{path::PathBuf, process::Command};
 use tauri::Manager;
 mod audio;
 mod display_settings;
+mod lan;
 mod legacy_settings;
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 mod linux;
@@ -786,6 +787,7 @@ fn main() {
                 auto_connect::set_device_window_takeover,
                 auto_connect::disconnect_device_windows,
                 local_node_info,
+                lan::local_lan_addresses,
                 set_local_sharing,
                 request_local_permissions,
                 reveal_local_component,

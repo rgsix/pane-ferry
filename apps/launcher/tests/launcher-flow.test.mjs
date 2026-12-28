@@ -4,15 +4,20 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { parse, compileScript } from "@vue/compiler-sfc";
+import { parse, compileScript, compileTemplate } from "@vue/compiler-sfc";
 import ts from "typescript";
-import { createRenderer, nextTick, watch } from "vue";
+import { createRenderer, h, nextTick, watch } from "vue";
+import { renderToString } from "vue/server-renderer";
 
 // Run the actual App.vue setup and mount/unmount hooks with Vue's non-DOM
 // renderer. Only Tauri IPC and browser storage/focus are replaced by fixtures.
 const source = new URL("../src/App.vue", import.meta.url);
 const { descriptor } = parse(await readFile(source, "utf8"));
-const script = compileScript(descriptor, { id: "launcher-flow" }).content
+const setup = compileScript(descriptor, { id: "launcher-flow" });
+const template = compileTemplate({ source: descriptor.template.content, id: "launcher-flow", filename: "App.vue",
+  compilerOptions: { bindingMetadata: setup.bindings, isTS: true } });
+assert.deepEqual(template.errors, []);
+const script = (setup.content + "\n" + template.code)
   .replace(/import \{ invoke \} from "@tauri-apps\/api\/core";/, "const invoke = (...args) => globalThis.launcherTestInvoke(...args);")
   .replace(/import AppIcon from "\.\/AppIcon.vue";/, "const AppIcon = {};")
   .replace(/import ScreenExtension from "\.\/ScreenExtension.vue";/, "const ScreenExtension = {};")
@@ -21,7 +26,8 @@ const script = compileScript(descriptor, { id: "launcher-flow" }).content
 const scratch = await mkdtemp(join(tmpdir(), "paneferry-launcher-flow-"));
 const modulePath = join(scratch, "App.mjs");
 await writeFile(modulePath, ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText);
-const Component = (await import(pathToFileURL(modulePath).href)).default;
+const { default: Component, render } = await import(pathToFileURL(modulePath).href);
+const markup = state => renderToString(h({ setup: () => state, render }));
 after(() => rm(scratch, { recursive: true, force: true }));
 
 const renderer = createRenderer({
@@ -76,6 +82,65 @@ async function waitUntil(predicate, timeoutMs = 5000) {
   assert.ok(predicate(), "launcher did not update after automatic startup polling");
 }
 const actions = mounted => mounted.calls.filter(c => c.command === "launch_app" || c.command === "resume_session");
+
+test("local invitation renders only in the device panel, changes with the address and expires together", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const disk = storage();
+  const writes = t.mock.method(disk, "setItem");
+  const invitation = "synthetic_invitation-".repeat(50);
+  const mounted = mount(disk, {
+    local_lan_addresses: () => ["192.168.1.87:43100", "10.1.1.2:43100"],
+    network_action: ({ body }) => body.op === "invite" ? { invitation } : { peers: [] },
+  });
+  try {
+    const { state } = mounted;
+    await settled(state);
+    state.activePage = "devices";
+    assert.ok(!(await markup(state)).includes("invite-box"));
+    await state.inviteDevice();
+    const html = await markup(state);
+    assert.equal(state.inviteAddress, "192.168.1.87:43100");
+    assert.ok(html.includes('class="invite-qr"') && html.includes(state.inviteQr.path));
+    assert.ok(html.includes('fill="#fff"') && html.includes('fill="#000"'));
+    assert.ok(html.includes("10.1.1.2:43100") && html.includes("复制邀请码"));
+    assert.ok(html.includes(invitation) && !html.includes("paneferry://"));
+    const firstPath = state.inviteQr.path;
+    state.inviteAddress = "workstation.local";
+    await nextTick();
+    assert.ok(state.inviteQr.path !== firstPath && (await markup(state)).includes(state.inviteQr.path));
+    state.inviteAddress = "bad:0";
+    await nextTick();
+    assert.ok(!(await markup(state)).includes("invite-qr"));
+    state.inviteAddress = "";
+    await nextTick();
+    assert.ok((await markup(state)).includes("二维码仅包含邀请"));
+    t.mock.timers.tick(300000);
+    await nextTick();
+    assert.equal(state.ownInvite, "");
+    assert.equal(state.inviteQr, null);
+    assert.ok(!(await markup(state)).includes("invite-box"));
+    assert.ok(!writes.mock.calls.some(call => JSON.stringify(call.arguments).includes(invitation)));
+    assert.ok(!JSON.stringify(mounted.calls).includes(invitation));
+  } finally { mounted.unmount(); }
+});
+
+test("failed interface discovery still allows an invitation-only QR and manual clearing", async () => {
+  const mounted = mount(storage(), {
+    network_action: ({ body }) => body.op === "invite" ? { invitation: "fixture" } : { peers: [] },
+  });
+  try {
+    const { state } = mounted;
+    await settled(state);
+    state.activePage = "devices";
+    await state.inviteDevice();
+    assert.equal(state.inviteAddress, "");
+    assert.ok((await markup(state)).includes("invite-qr"));
+    state.clearInvite();
+    assert.equal(state.ownInvite, "");
+    assert.equal(state.inviteQr, null);
+    assert.ok(!(await markup(state)).includes("invite-box"));
+  } finally { mounted.unmount(); }
+});
 
 test("saved device selection restores after restart and applies its address before reading its apps", async () => {
   const disk = storage();

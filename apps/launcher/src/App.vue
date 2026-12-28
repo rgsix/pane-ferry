@@ -13,6 +13,7 @@ import AppIcon from "./AppIcon.vue";
 import ScreenExtension from "./ScreenExtension.vue";
 import { retireLegacyPreferences } from "./connection-preferences";
 import { SavedConnections } from "./saved-connections";
+import { pairingQr, validPairingAddress } from "./pairing-qr";
 import { AppShortcutStore } from "./app-shortcuts";
 import type { SavedConnection } from "./saved-connections";
 import { automaticApplications, emptyAutomaticStatus } from "./automatic-windows";
@@ -228,7 +229,39 @@ async function setAudio(id: string, event: Event) {
   catch (error) { audioErrors.value[id] = typeof error === "string" ? error : "声音设置保存失败，请重试。"; }
   finally { input.checked = deviceAudio.value[id]?.enabled ?? false; audioSaving.value[id] = false; audioRevision++; }
 }
-let inviteTimer:ReturnType<typeof setTimeout>|undefined;
+const inviteAddresses = ref<string[]>([]);
+const inviteAddress = ref("");
+const inviteText = ref<HTMLTextAreaElement>();
+const copyNotice = ref("");
+const inviteQr = ref<ReturnType<typeof pairingQr>>(null);
+const invalidInviteAddress = computed(() => !!inviteAddress.value.trim() && !validPairingAddress(inviteAddress.value.trim()));
+watch([ownInvite, inviteAddress], ([code, address]) => {
+  inviteQr.value = code ? pairingQr(code, address) : null;
+});
+let inviteTimer: ReturnType<typeof setTimeout> | undefined;
+let inviteDeadline = 0;
+function clearInvite() {
+  clearTimeout(inviteTimer);
+  ownInvite.value = "";
+  inviteQr.value = null;
+  inviteAddresses.value = [];
+  inviteAddress.value = "";
+  copyNotice.value = "";
+}
+function expireInvite() {
+  if (ownInvite.value && Date.now() >= inviteDeadline) clearInvite();
+}
+async function copyInvite() {
+  expireInvite();
+  if (!ownInvite.value) return;
+  try {
+    await navigator.clipboard.writeText(ownInvite.value);
+    copyNotice.value = "邀请码已复制";
+  } catch {
+    inviteText.value?.select();
+    copyNotice.value = "请手动复制已选中的邀请码。";
+  }
+}
 async function networkAction(body:Record<string,unknown>) { return invoke<any>("network_action",{body}); }
 async function readNetwork() {
   void readAudio();
@@ -246,12 +279,27 @@ async function readNetwork() {
   catch { if (!disposed && revision === networkRevision) nativeWarning.value="直接连接组件尚未就绪。"; }
 }
 async function inviteDevice() {
-  pairing.value=true;
-  try { const response = await networkAction({op:"invite"});
+  if (pairing.value) return;
+  pairing.value = true;
+  clearInvite();
+  try {
+    const addresses = await invoke<string[]>("local_lan_addresses").catch(() => []);
     if (disposed) return;
-    ownInvite.value=response.invitation;
-    if(inviteTimer) clearTimeout(inviteTimer); inviteTimer=setTimeout(()=>ownInvite.value="",300000);
-  } catch { nativeWarning.value="邀请生成失败，请重试。"; } finally {pairing.value=false;}
+    inviteDeadline = Date.now() + 300_000;
+    const response = await networkAction({ op: "invite" });
+    if (disposed) return;
+    if (!response.invitation || Date.now() >= inviteDeadline) throw new Error();
+    inviteAddresses.value = addresses;
+    inviteAddress.value = addresses[0] ?? "";
+    ownInvite.value = response.invitation;
+    inviteTimer = setTimeout(clearInvite, inviteDeadline - Date.now());
+    await nextTick();
+    inviteText.value?.closest(".invite-box")?.scrollIntoView({ block: "nearest" });
+  } catch {
+    nativeWarning.value = "邀请生成失败，请重试。";
+  } finally {
+    pairing.value = false;
+  }
 }
 async function pairDevice() {
   pairing.value=true;
@@ -816,6 +864,7 @@ function pollLocalStatus() {
 }
 function syncVisibility() {
   if (disposed) return;
+  expireInvite();
   if (document.hidden) {
     clearInterval(localTimer);
     localTimer = undefined;
@@ -836,6 +885,7 @@ function syncVisibility() {
   }
 }
 function onWindowFocus() {
+  expireInvite();
   if (localTimer === undefined) syncVisibility();
   else if (!runtimeLoading.value) onFocus();
 }
@@ -851,7 +901,7 @@ onMounted(() => {
 onUnmounted(() => {
   disposed = true; runtimeRevision++; stopRetry(); stopStartupPoll();
   clearInterval(localTimer);
-  clearTimeout(inviteTimer);
+  clearInvite();
   document.removeEventListener("visibilitychange", syncVisibility);
   window.removeEventListener("focus", onWindowFocus);
   window.removeEventListener("online", onOnline);
@@ -1096,11 +1146,34 @@ onUnmounted(() => {
             <button class="primary-action" :disabled="pairing || !pairAddress.trim() || !pairCode.trim()" type="submit">配对设备</button>
           </form>
           <div v-if="ownInvite" class="invite-box">
-            <label for="own-invite">本机配对邀请</label>
-            <textarea id="own-invite" :value="ownInvite" readonly rows="3" spellcheck="false" />
-            <p class="hint">将这段邀请填写到对方设备，并使用本机的局域网地址连接。</p>
+            <svg v-if="inviteQr" class="invite-qr" role="img" aria-label="本机配对二维码"
+              :viewBox="`0 0 ${inviteQr.size} ${inviteQr.size}`" :width="inviteQr.size * 3" shape-rendering="crispEdges">
+              <rect width="100%" height="100%" fill="#fff" />
+              <path :d="inviteQr.path" fill="#000" />
+            </svg>
+            <div class="invite-details">
+              <strong>使用手机/平板端窗渡扫码配对（五分钟内有效，仅可使用一次）</strong>
+              <label for="invite-address">本机局域网地址
+                <input id="invite-address" v-model="inviteAddress" list="invite-addresses" autocomplete="off"
+                  maxlength="259" spellcheck="false" :aria-invalid="invalidInviteAddress" placeholder="可留空，扫码后填写" />
+              </label>
+              <datalist id="invite-addresses">
+                <option v-for="address in inviteAddresses" :key="address" :value="address" />
+              </datalist>
+              <p v-if="invalidInviteAddress" class="hint" role="alert">请填写有效的 IPv4 地址或主机名和可选端口，或留空。</p>
+              <p v-else-if="!inviteQr" class="hint" role="alert">邀请过长，无法生成二维码，请手动复制。</p>
+              <p v-else class="hint">{{ inviteAddress.trim() ? "请选择或输入手机能访问的本机地址。" : "二维码仅包含邀请，请在手机上补填本机地址。" }}</p>
+              <label for="own-invite">本机配对邀请</label>
+              <textarea id="own-invite" ref="inviteText" :value="ownInvite" readonly rows="3" autocomplete="off" spellcheck="false" />
+              <div class="invite-actions">
+                <button @click="copyInvite">复制邀请码</button>
+                <button @click="clearInvite">清空邀请</button>
+                <span role="status">{{ copyNotice }}</span>
+              </div>
+              <p class="hint">请仅向可信设备展示二维码或传递邀请码。</p>
+            </div>
           </div>
-          <p class="hint">邀请五分钟内有效、仅可使用一次，请通过可信方式传递。</p>
+          <p v-else class="hint">邀请五分钟内有效、仅可使用一次，请通过可信方式传递。</p>
         </section>
       </div>
 
