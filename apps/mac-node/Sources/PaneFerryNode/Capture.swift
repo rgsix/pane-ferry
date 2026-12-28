@@ -4,7 +4,7 @@ import VideoToolbox
 import CoreMedia
 import OSLog
 
-/// SCK delivers only the approved window. Coalesce raw frames before encoding;
+/// SCK delivers the approved window or display. Coalesce raw frames before encoding;
 /// encoded access units remain ordered, with a fresh IDR on every attachment.
 final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
@@ -34,9 +34,15 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var revision: UInt64
     private var width: Int, height: Int
     private let displayID: CGDirectDisplayID?
-    init(wire: Wire, session: String, windowID: UInt32, width: Int, height: Int, revision: UInt64, token: UUID, rate: VideoRateController, displayID: CGDirectDisplayID? = nil, failed: @escaping () -> Void) {
+    private let displayAvailable: (CGDirectDisplayID) -> Bool
+    init(wire: Wire, session: String, windowID: UInt32, width: Int, height: Int, revision: UInt64, token: UUID,
+         rate: VideoRateController, displayID: CGDirectDisplayID? = nil,
+         displayAvailable: @escaping (CGDirectDisplayID) -> Bool = {
+             CGDisplayIsActive($0) != 0 && CGDisplayIsInMirrorSet($0) == 0
+         }, failed: @escaping () -> Void) {
         self.wire=wire; self.session=session; self.windowID=windowID; self.width=width; self.height=height; self.revision=revision
         self.token=token; self.rate=rate; self.failed=failed; self.displayID=displayID
+        self.displayAvailable = displayAvailable
         timing = displayID == nil ? nil : DisplayTiming()
     }
     deinit {
@@ -46,7 +52,7 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         try await start(filter: SCContentFilter(desktopIndependentWindow: window))
     }
     func start(_ display: SCDisplay, configuredRefreshRate: Double) async throws {
-        guard display.displayID == displayID, independentDisplay() else { throw NodeError.capture_failed }
+        guard display.displayID == displayID, displayAvailable(display.displayID) else { throw NodeError.capture_failed }
         nativeFPS = Self.displayFPS(reported: CGDisplayCopyDisplayMode(display.displayID)?.refreshRate,
                                     configured: configuredRefreshRate)
         try await start(filter: SCContentFilter(display: display, excludingWindows: []))
@@ -56,10 +62,6 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         // still reports 0 Hz. Only the mode we successfully applied is known.
         let hz = reported.flatMap { $0 > 0 && $0 <= 240 ? $0 : nil } ?? configured
         return hz > 0 && hz <= 240 ? Int(hz.rounded(.up)) : nil
-    }
-    private func independentDisplay() -> Bool {
-        guard let displayID else { return true }
-        return CGDisplayIsActive(displayID) != 0 && CGDisplayIsInMirrorSet(displayID) == 0
     }
     private func start(filter: SCContentFilter) async throws {
         let configuration = config()
@@ -128,7 +130,7 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
               let attachments=CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo:Any]],
               attachments.first?[.status] as? Int == SCFrameStatus.complete.rawValue else { return }
         let received = ProcessInfo.processInfo.systemUptime
-        guard independentDisplay() else { reportFailure(); return }
+        if let displayID, !displayAvailable(displayID) { reportFailure(); return }
         timing?.captured(since: received)
         enqueue(image, revision: metadataLock.withLock { revision }, pts: sampleBuffer.presentationTimeStamp)
     }

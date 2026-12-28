@@ -36,18 +36,20 @@ final class Client {
 @MainActor final class Node: NSObject, NSApplicationDelegate {
     let publisher:Publisher
     private let icons = AppIconCache()
-    let screenExtension = ScreenExtension()
+    let desktopSystem: DesktopSystem
+    var screenExtension: ScreenExtension { desktopSystem.screenExtension }
     let instanceLock:Int32
     private var listeners = [String: Int32]()
     private var stopping = false
     private let terminate: @MainActor () -> Void
     var clients=[UUID:Client](),timer:Timer?,discovering=false
-    init(_ directory: URL, terminate: @escaping @MainActor () -> Void = {
+    init(_ directory: URL, desktopSystem: DesktopSystem? = nil, terminate: @escaping @MainActor () -> Void = {
         // AppKit may not complete termination in a headless login session.
         DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(300)) { _exit(0) }
         NSApplication.shared.terminate(nil)
     }) throws {
         self.terminate = terminate
+        self.desktopSystem = desktopSystem ?? DesktopSystem()
         try privateDirectory(directory)
         instanceLock=open(directory.appendingPathComponent(".service.lock").path,O_RDWR|O_CREAT|O_NOFOLLOW,0o600)
         guard instanceLock>=0,flock(instanceLock,LOCK_EX|LOCK_NB)==0 else { throw NodeError.invalid_request }
@@ -81,7 +83,7 @@ final class Client {
                 DispatchQueue.global().async {
                     do {
                         guard let hello=try wire.read(),hello["type"] as? String == "hello",hello.count==2 else { throw NodeError.invalid_request }
-                        var capabilities = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos","input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list","app.discovery","window.list"]
+                        var capabilities = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos","input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list","app.discovery","window.list","desktop.list","desktop.start"]
                         if ScreenExtension.available {
                             capabilities += ["display.extension.source.v1", "display.extension.feedback.v1",
                                              "display.extension.resume.v1"]
@@ -146,11 +148,16 @@ final class Client {
         screenExtension.maintain()
         for client in clients.values {
             guard let session=client.session else { continue }
-            if !publisher.sharing || !session.valid() || desktopLocked() || !CGPreflightScreenCaptureAccess() {
-                client.wire.send(["type":"error","code":!publisher.sharing ? "sharing_disabled" : desktopLocked() ? "desktop_locked" : "session_exited"],session:session.id)
-                client.detach();client.wire.finish()
-            }
+            let failure: NodeError
+            if !publisher.sharing { failure = .sharing_disabled }
+            else if desktopSystem.locked { failure = .desktop_locked }
+            else if !desktopSystem.recording { failure = .screen_recording_required }
+            else if !session.valid() { failure = .session_exited }
+            else { continue }
+            client.wire.send(["type":"error","code":failure.rawValue],session:session.id)
+            client.detach();client.wire.finish()
         }
+        publisher.retireMissingDisplays()
         guard !discovering,publisher.sharing,clients.values.contains(where:{$0.session is PublishedApplication && !$0.attaching}) else { return }
         discovering=true
         Task { @MainActor in
@@ -204,15 +211,20 @@ final class Client {
             guard owns(session,client),session.member(id)===member,client.captures[id]===capture else { capture.stop();throw NodeError.window_unavailable }
         } catch { capture.stop();throw error }
     }
-    func attach(_ session:PublishedApplication,_ client:Client,snapshot:Bool) async throws {
+    func attach(_ session:PublishedSession,_ client:Client,snapshot:Bool) async throws {
         guard publisher.sharing else { throw NodeError.sharing_disabled }
         guard session.valid() else { throw NodeError.session_exited }
         guard session.controller==nil else { throw NodeError.session_controlled }
         guard client.session==nil,client.video else { throw NodeError.invalid_request }
-        guard CGPreflightScreenCaptureAccess() else { throw NodeError.screen_recording_required }
+        guard desktopSystem.recording else { throw NodeError.screen_recording_required }
         session.controller=client.id;client.session=session
         client.attaching=true;defer { client.attaching=false }
         do {
+            if let desktop = session as? PublishedDesktop {
+                try await startDesktopCapture(desktop, client)
+                return
+            }
+            guard let session = session as? PublishedApplication else { throw NodeError.session_exited }
             let list=try await publisher.scan()
             guard owns(session,client) else { throw NodeError.session_exited }
             _ = publisher.refresh(session,from:list)
@@ -250,6 +262,7 @@ final class Client {
             "display.extension.attach":["peer_id","offer","receiver_id","attempt"],
             "display.extension.release":["peer_id","offer","receiver_id"],
             "node.info":[],"node.shutdown":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":[],"session.list":[],
+            "desktop.list":[], "desktop.start":["monitor_id","request_id"],
             "video.enable":["codec","max_fps","feedback"],"video.configure":["max_fps"],"video.feedback":["frame_id"],"video.keyframe":["window_id"],
             "app.launch":["app_id","request_id","backend","attach","scale_factor"],"session.resume":["session_id"],"session.detach":[],
             "window.focus":["window_id"],"window.close.request":["window_id"],"window.configure":["window_id","width","height"],
@@ -342,8 +355,21 @@ final class Client {
             }
             let windows = filterDisplayableWindows(entries).prefix(128).map { $0.publicValue(icons: icons) }
             client.wire.send(["type":"window.list","windows":windows,"unavailable_reason":NSNull()])
+        case "desktop.list":
+            let monitors = try desktopMonitors().map(\.publicValue)
+            client.wire.send(["type":"desktop.list", "monitors":monitors, "unavailable_reason":NSNull()])
+        case "desktop.start":
+            guard let monitor = request["monitor_id"] as? String, let id = request["request_id"] as? String else {
+                throw NodeError.invalid_request
+            }
+            let session = try startDesktop(monitor, request: id)
+            client.wire.send(["type":"session.started", "backend":"native", "display":0, "scale_factor":1,
+                              "mode":"desktop", "monitor_id":monitor], session: session.id)
         case "session.list":
-            let sessions=publisher.sessions.values.filter{$0.valid()}.map(\.listEntry)
+            let sessions = publisher.sessions.values.filter {
+                if let desktop = $0 as? PublishedDesktop { return (try? desktop.ensureView()) != nil }
+                return $0.valid()
+            }.map(\.listEntry)
             client.wire.send(["type":"session.list","sessions":sessions])
         case "video.enable":
             guard client.session==nil,request["codec"] as? String == "h264" else { throw NodeError.invalid_request }
@@ -362,6 +388,10 @@ final class Client {
         case "video.feedback":
             guard client.video,let frame=validFrameID(request["frame_id"]) else { throw NodeError.invalid_request }
             guard let session=client.session,owns(session,client) else { return }
+            if let desktop = session as? PublishedDesktop {
+                client.captures[desktop.displayID]?.acknowledgeDisplay(frame)
+                return
+            }
             let feedback = client.rate.acknowledge(frame)
             guard feedback.accepted else { return }
             for capture in client.captures.values { capture.wakeAfterFeedback() }
@@ -374,12 +404,31 @@ final class Client {
             client.wire.send(["type":"session.started","backend":"native","display":0,"scale_factor":2],session:session.id)
             if request["attach"] as? Bool != false { try await attach(session,client,snapshot:false) }
         case "session.resume":
-            guard let id=request["session_id"] as? String,identifier(id),let session=publisher.sessions[id] as? PublishedApplication else { throw NodeError.session_expired }
+            guard let id=request["session_id"] as? String,identifier(id),let session=publisher.sessions[id] else { throw NodeError.session_expired }
             try await attach(session,client,snapshot:true)
         case "session.detach":client.detach();client.wire.finish()
         default:
             guard publisher.sharing else { throw NodeError.sharing_disabled }
-            guard let session=client.session as? PublishedApplication,session.controller==client.id,let window=request["window_id"] as? UInt32,let member=session.member(window) else { throw NodeError.window_unavailable }
+            guard let session = client.session, session.controller == client.id,
+                  let window = request["window_id"] as? UInt32 else { throw NodeError.window_unavailable }
+            // Only the concrete session acquired by session.resume can select
+            // global delivery. Display IDs and CGWindowIDs may overlap.
+            if let desktop = session as? PublishedDesktop {
+                guard desktop.hasWindow(window) else { throw NodeError.window_unavailable }
+                switch type {
+                case "window.focus": try desktop.ensureView()
+                case "window.configure", "window.close.request": throw NodeError.input_unsupported
+                default:
+                    if type.hasPrefix("clipboard.") { try desktop.ensureInput() }
+                    try await handleInput(type, request, client, desktop, window, desktop) {
+                        desktop.hasWindow(window)
+                    }
+                }
+                return
+            }
+            guard let session = session as? PublishedApplication, let member = session.member(window) else {
+                throw NodeError.window_unavailable
+            }
             try member.ensureInput()
             let pointerButton = request["button"] as? Int ?? 0
             let isScroll = type == "input.pointer" && (4...7).contains(pointerButton)

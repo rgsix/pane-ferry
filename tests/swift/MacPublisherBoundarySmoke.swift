@@ -1,6 +1,233 @@
 import AppKit
 import Darwin
+
+@MainActor private final class DesktopFixture: DesktopSystem {
+    var canRecord = true, isLocked = false, canControl = true
+    var inactive: Set<UInt32> = [6]
+    var inventory = [
+        DesktopMonitor(displayID: 17, name: "Right", width: 1920, height: 1080, primary: false),
+        DesktopMonitor(displayID: 6, name: "Inactive", width: 800, height: 600, primary: false),
+        DesktopMonitor(displayID: 42, name: "Main", width: 3840, height: 2160, primary: true),
+        DesktopMonitor(displayID: 9, name: nil, width: 2560, height: 1440, primary: false),
+        DesktopMonitor(displayID: 33, name: "Virtual", width: 1920, height: 1080, primary: false)
+    ]
+    var events = [CGEvent]()
+    var resolving: (() -> Void)?
+    var virtualID: CGDirectDisplayID? = 33
+    override var extensionID: CGDirectDisplayID? { virtualID }
+    override var recording: Bool { canRecord }
+    override var locked: Bool { isLocked }
+    override var trusted: Bool { canControl }
+    override func active(_ id: CGDirectDisplayID) -> Bool { !inactive.contains(id) }
+    override func bounds(_ id: CGDirectDisplayID) -> CGRect {
+        CGRect(x: -1280, y: 100, width: 1280, height: 720)
+    }
+    override func displays() throws -> [DesktopMonitor] { inventory }
+    override func post(_ event: CGEvent) { events.append(event) }
+    override func start(_ capture: WindowCapture, beforeStart: () throws -> Void) async throws {
+        resolving?()
+        try beforeStart()
+    }
+}
+
 @main struct MacPublisherBoundarySmoke {
+    static func desktopGeometry() {
+        let main = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let secondary = CGRect(x: -1280, y: 130, width: 1280, height: 720)
+        let above = CGRect(x: 340, y: -1080, width: 1920, height: 1080)
+        for bounds in [main, secondary, above] {
+            func point(_ x: Int, _ y: Int) -> CGPoint {
+                desktopScreenPoint(x: x, y: y, width: 2560, height: 1440, displayBounds: bounds)
+            }
+            precondition(point(0, 0) == bounds.origin && point(-1, -100) == bounds.origin)
+            precondition(point(1280, 720) == CGPoint(x: bounds.midX, y: bounds.midY))
+            precondition(point(2559, 1439) == CGPoint(x: bounds.maxX - 1, y: bounds.maxY - 1))
+            precondition(point(Int.max, Int.min) == CGPoint(x: bounds.maxX - 1, y: bounds.minY))
+        }
+        for (w, h) in [(1920,1080), (3840,2160), (2160,3840), (8192,2048), (3455,2233)] {
+            let canvas = DesktopMonitor(displayID: 1, name: "Display", width: w, height: h, primary: true).canvas
+            precondition(dimensions(canvas.width, canvas.height))
+            precondition(canvas.width % 2 == 0 && canvas.height % 2 == 0)
+            precondition(abs(canvas.width * h - canvas.height * w) < 2 * max(w, h))
+            if w == 1920 { precondition(canvas == (1920, 1080)) }
+        }
+        print("PASS: desktop pixel budget, even canvas and clamped multi-display coordinates")
+    }
+
+    @MainActor static func desktopBoundaries() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let system = DesktopFixture()
+        let node = try Node(directory, desktopSystem: system)
+        defer { close(node.instanceLock) }
+        func pair() -> (Client, Wire) {
+            var fds = [Int32](repeating: -1, count: 2)
+            precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+            var timeout = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(fds[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
+            return (Client(Wire(fds[0]), local: false), Wire(fds[1]))
+        }
+        let (client, reader) = pair(), (other, secondReader) = pair()
+        node.clients = [client.id:client, other.id:other]
+        defer { client.detach(); other.detach() }
+        func reject(_ expected: NodeError, _ body: [String: Any], on connection: Client? = nil) async throws {
+            do {
+                try await node.handle(body, connection ?? client)
+                fatalError("accepted \(body["type"]!)")
+            } catch let error as NodeError { precondition(error == expected, "expected \(expected), got \(error)") }
+        }
+        func start(_ monitor: String, _ request: String) -> [String: Any] {
+            ["type":"desktop.start", "monitor_id":monitor, "request_id":request]
+        }
+        let list = ["type":"desktop.list"], first = start("display-9", "first")
+        try await reject(.sharing_disabled, list)
+        try await reject(.sharing_disabled, first)
+        node.publisher.sharing = true
+        system.canRecord = false
+        try await reject(.screen_recording_required, list)
+        try await reject(.screen_recording_required, first)
+        system.canRecord = true
+        system.isLocked = true
+        try await reject(.desktop_locked, list)
+        try await reject(.desktop_locked, first)
+        system.isLocked = false
+        let filtered = try system.monitors()
+        precondition(filtered.map(\.id) == ["display-42", "display-9", "display-17"])
+        precondition(filtered[0].primary && filtered[1].name == "显示器 9")
+        precondition(system.active(33) && !system.eligible(33))
+        try await node.handle(list, client)
+        let directoryReply = try reader.read()!
+        let entries = directoryReply["monitors"] as! [[String: Any]]
+        precondition(directoryReply["type"] as? String == "desktop.list" && directoryReply["unavailable_reason"] is NSNull)
+        precondition(entries.compactMap { $0["id"] as? String } == filtered.map(\.id))
+        precondition(entries[0]["width"] as? Int == 3840 && entries[0]["height"] as? Int == 2160)
+        for bad in ["", "../1", "x!", String(repeating: "x", count: 101)] {
+            try await reject(.invalid_request, start(bad, "ok"))
+            try await reject(.invalid_request, start("display-9", bad))
+        }
+        try await reject(.invalid_request, ["type":"desktop.list", "window_id":9])
+        try await reject(.invalid_request, first.merging(["command":"run"]) { $1 })
+        for unavailable in ["display-0", "display-6", "display-33", "display-999", "window-9"] {
+            try await reject(.desktop_monitor_unavailable, start(unavailable, "missing"))
+        }
+        other.extensionOnly = true
+        try await reject(.invalid_request, first, on: other)
+        other.extensionOnly = false
+        let video: [String: Any] = ["type":"video.enable", "codec":"h264", "feedback":true]
+        try await node.handle(video, client)
+        _ = try reader.read()
+        try await node.handle(first, client)
+        let started = try reader.read()!, id = started["session_id"] as! String
+        precondition(started["type"] as? String == "session.started" && started["mode"] as? String == "desktop")
+        precondition(started["monitor_id"] as? String == "display-9" && client.session == nil)
+        for retry in [first, start("display-9", "second")] {
+            try await node.handle(retry, client)
+            let reply = try reader.read()!
+            precondition(reply["session_id"] as? String == id && node.publisher.sessions.count == 1)
+        }
+        try await reject(.request_id_conflict, start("display-42", "first"))
+        try await reject(.request_id_conflict, ["type":"app.launch", "app_id":"desktop-display-9",
+                                               "request_id":"first", "backend":"native"])
+        let resume = ["type":"session.resume", "session_id":id]
+        system.resolving = { system.isLocked = true }
+        try await reject(.desktop_locked, resume)
+        precondition(client.session == nil && client.captures.isEmpty)
+        system.isLocked = false
+        system.resolving = { system.virtualID = 9 }
+        try await reject(.session_exited, resume)
+        precondition(client.session == nil && client.captures.isEmpty)
+        system.virtualID = 33
+        system.resolving = nil
+        try await node.handle(resume, client)
+        let snapshot = try reader.read()!, windows = snapshot["windows"] as! [[String: Any]]
+        precondition(snapshot["type"] as? String == "session.snapshot" && snapshot["mode"] as? String == "desktop")
+        precondition(windows.count == 1 && windows[0]["window_id"] as? UInt32 == 9)
+        precondition(windows[0]["role"] as? String == "desktop" && windows[0]["surface_type"] as? String == "desktop")
+        precondition(windows[0]["scale_mode"] as? String == "source" && windows[0]["visible"] as? Bool == true)
+        try await node.handle(["type":"session.list"], client)
+        let sessions = try reader.read()!["sessions"] as! [[String: Any]]
+        precondition(sessions.count == 1 && sessions[0]["controlled"] as? Bool == true)
+        precondition(sessions[0]["app_id"] as? String == "desktop-display-9" && sessions[0]["mode"] as? String == "desktop")
+        precondition(sessions[0]["monitor_id"] as? String == "display-9" && sessions[0]["display"] as? Int == 0)
+        try await node.handle(video, other)
+        _ = try secondReader.read()
+        try await reject(.session_controlled, resume, on: other)
+        let frame = client.rate.sent()!
+        try await node.handle(["type":"video.feedback", "frame_id":frame], client)
+        precondition(!client.rate.acknowledgeDisplay(frame), "desktop feedback must reach the display pacer")
+        node.checkSessions()
+        precondition(!node.discovering && client.captures[9] != nil)
+        print("PASS: desktop discovery, permissions, strict IDs, request replay, exclusive resume and feedback")
+
+        let window: UInt32 = 9
+        try await node.handle(["type":"window.focus", "window_id":window], client)
+        try await reject(.input_unsupported, ["type":"window.configure", "window_id":window, "width":800, "height":600])
+        try await reject(.input_unsupported, ["type":"window.close.request", "window_id":window])
+        try await reject(.window_unavailable, ["type":"window.focus", "window_id":UInt32(42)])
+        let ctrl: [String: Any] = ["type":"input.key.logical", "window_id":window, "key":"Control_L", "pressed":true]
+        system.canControl = false
+        try await reject(.accessibility_required, ctrl)
+        try await reject(.accessibility_required, ["type":"clipboard.paste", "window_id":window, "text":"ignored"])
+        system.canControl = true
+        precondition(system.events.isEmpty)
+        let desktop = client.session as! PublishedDesktop
+        for code: CGKeyCode in [9, 8, 7] {
+            try desktop.shortcut(code)
+            let pair = system.events.suffix(2)
+            precondition(pair.map(\.type) == [.keyDown, .keyUp])
+            precondition(pair.allSatisfy {
+                $0.flags.contains(.maskCommand) && $0.getIntegerValueField(.keyboardEventKeycode) == Int64(code)
+            })
+        }
+        try await reject(.invalid_request, ["type":"input.pointer", "window_id":window,
+                                           "x":2560, "y":720, "button":1, "pressed":true])
+        try await node.handle(ctrl, client)
+        func pointer(_ button: Int, _ pressed: Bool) async throws {
+            try await node.handle(["type":"input.pointer", "window_id":window, "x":1280, "y":720,
+                                   "button":button, "pressed":pressed], client)
+        }
+        for (button, drag) in [(1, CGEventType.leftMouseDragged), (2, .otherMouseDragged), (3, .rightMouseDragged)] {
+            try await pointer(button, true)
+            try await pointer(0, false)
+            let event = system.events.last!
+            precondition(event.type == drag && event.flags.contains(.maskCommand))
+            precondition(event.location == CGPoint(x: -640, y: 460))
+            try await pointer(button, false)
+        }
+        for button in 4...7 {
+            try await pointer(button, true)
+            let event = system.events.last!
+            precondition(event.type == .scrollWheel && event.location == CGPoint(x: -640, y: 460))
+            let axis: CGEventField = button < 6 ? .scrollWheelEventDeltaAxis1 : .scrollWheelEventDeltaAxis2
+            precondition(event.getIntegerValueField(axis) == (button.isMultiple(of: 2) ? 3 : -3))
+        }
+        let count = system.events.count
+        try await node.handle(["type":"input.text.commit", "window_id":window, "text":String(repeating:"a", count:15) + "😀"], client)
+        precondition(system.events.count == count + 4)
+        try await pointer(1, true)
+        try await node.handle(["type":"session.detach"], client)
+        precondition(client.session == nil && client.captures.isEmpty && node.publisher.sessions[id]?.controller == nil)
+        precondition(system.events.dropLast().last?.type == .leftMouseUp && !system.events.last!.flags.contains(.maskCommand))
+        try await node.handle(resume, other)
+        _ = try secondReader.read()
+        system.inactive.insert(window)
+        try await reject(.session_exited, ctrl, on: other)
+        node.checkSessions()
+        precondition(other.session == nil && other.captures.isEmpty && node.publisher.sessions[id] == nil)
+        system.inactive.remove(window)
+        try await reject(.session_exited, first)
+        print("PASS: desktop-only input, fixed geometry, drag, scroll, UTF-16, detach, reconnect and unplug")
+
+        system.inventory = (100...115).map {
+            DesktopMonitor(displayID: UInt32($0), name: nil, width: 1920, height: 1080, primary: false)
+        }
+        for monitor in system.inventory { _ = try node.startDesktop(monitor.id, request: monitor.id) }
+        let reused = try node.startDesktop("display-100", request: "at-limit")
+        precondition(reused.displayID == 100 && node.publisher.sessions.count == 16)
+        system.inventory.append(DesktopMonitor(displayID: 116, name: nil, width: 1024, height: 768, primary: true))
+        try await reject(.session_limit, start("display-116", "new"))
+        print("PASS: desktop session limit and reuse at capacity")
+    }
     @MainActor static func catalogBoundaries() {
         func allowed(_ path: String, _ info: [String: Any] = [:], id: String = "test.example") -> Bool {
             isPublishableAppBundle(url: URL(fileURLWithPath: path, isDirectory: true), info: info, bundleID: id)
@@ -147,6 +374,8 @@ import Darwin
             for wire in [publisher, manager] {
                 let hello = try request(wire, "hello")
                 precondition(hello["type"] as? String == "hello")
+                let capabilities = Set(hello["capabilities"] as! [String])
+                precondition(capabilities.isSuperset(of: ["desktop.list", "desktop.start", "window.list", "session.resume"]))
             }
             let denied = try request(publisher, "node.shutdown")
             precondition(denied["type"] as? String == "error" && denied["code"] as? String == "invalid_request")
@@ -245,6 +474,8 @@ import Darwin
     }
     @MainActor static func main() async throws {
         catalogBoundaries()
+        desktopGeometry()
+        try await desktopBoundaries()
         try wireBoundaries()
         let identity=ProcessIdentity.read(getpid())!.identity
         precondition(identity.current && identity.descends(from:identity))

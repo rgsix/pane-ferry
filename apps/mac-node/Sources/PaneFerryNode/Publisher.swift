@@ -666,6 +666,11 @@ final class PublishedApplication: PublishedSession {
         sessions[session.id] = session
         requests[request] = (appID, session.id)
     }
+    func retireMissingDisplays() {
+        for (id, session) in sessions where session.monitorID != nil && session.controller == nil && !session.valid() {
+            sessions.removeValue(forKey: id)
+        }
+    }
     func launch(_ appID:String, _ request:String) async throws -> PublishedApplication {
         if let session = try priorSession(request, appID: appID, as: PublishedApplication.self) { return session }
         guard sessions.count + pendingLaunches.count < 16 else { throw NodeError.session_limit }
