@@ -175,6 +175,10 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
             if (Build.VERSION.SDK_INT >= 30) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             format.setInteger(MediaFormat.KEY_PRIORITY, 0)
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+            // Qualcomm legacy OMX AVC decoders ignore KEY_LOW_LATENCY without these vendor hints
+            // and otherwise hold 8+ frames in the DPB reorder buffer.
+            format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+            format.setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
         }
         parameterSets(packet).forEach { (key, data) -> format.setByteBuffer(key, data) }
         val decoder = MediaCodec.createDecoderByType("video/avc")
