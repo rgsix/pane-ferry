@@ -120,7 +120,11 @@ const discovering = ref(false), nearbyWarning = ref("");
 let nearbyRevision = 0;
 const pairNotice = ref(""), pairError = ref("");
 const pairCodeInput = ref<HTMLInputElement>();
+const pairAddressOpen = ref(false);
 const invalidPairAddress = computed(() => !!pairAddress.value.trim() && !validPairingAddress(pairAddress.value.trim()));
+watch(pairAddress, address => {
+  if (address.trim()) pairAddressOpen.value = true;
+});
 const peersById = computed(() => new Map(nativePeers.value.map(peer => [peer.device_id, peer])));
 const savedByPeer = computed(() => new Map(savedConnections.value.map(row => [row.peerId, row])));
 const selectedPeer = computed(() => peersById.value.get(endpoint.value.peerId));
@@ -237,11 +241,14 @@ async function setAudio(id: string, event: Event) {
 }
 const inviteAddresses = ref<string[]>([]);
 const inviteAddress = ref("");
+const inviteAddressOpen = ref(false);
+const customInviteAddress = computed(() => inviteAddress.value.trim() !== inviteAddresses.value[0] ? inviteAddress.value.trim() : "");
 const inviteText = ref<HTMLTextAreaElement>();
 const copyNotice = ref("");
 const inviteQr = ref<ReturnType<typeof pairingQr>>(null);
 const invalidInviteAddress = computed(() => !!inviteAddress.value.trim() && !validPairingAddress(inviteAddress.value.trim()));
 watch([ownInvite, inviteAddress, inviteAddresses], ([code, address, addresses]) => {
+  if (invalidInviteAddress.value) inviteAddressOpen.value = true;
   inviteQr.value = code ? pairingQr(code, address, addresses) : null;
 });
 let inviteTimer: ReturnType<typeof setTimeout> | undefined;
@@ -252,6 +259,7 @@ function clearInvite() {
   inviteQr.value = null;
   inviteAddresses.value = [];
   inviteAddress.value = "";
+  inviteAddressOpen.value = false;
   copyNotice.value = "";
 }
 function expireInvite() {
@@ -289,6 +297,7 @@ async function refreshNearby() {
 function useNearby(peer: DiscoveredPeer) {
   if (peer.paired || pairing.value) return;
   pairAddress.value = peer.address;
+  pairAddressOpen.value = true;
   pairNotice.value = pairError.value = "";
   pairCodeInput.value?.focus();
 }
@@ -340,10 +349,12 @@ async function pairDevice() {
   try {
     await networkAction({ op: "pair", invitation, ...(address ? { address } : {}) });
     pairCode.value = pairAddress.value = "";
+    pairAddressOpen.value = false;
     nearbyRevision++;
     await readNetwork();
     pairNotice.value = "设备已双向配对，点击“查看应用”即可开始使用。";
   } catch {
+    pairAddressOpen.value = true;
     pairError.value = address
       ? "配对未完成，请核对对方的局域网地址、端口和五分钟内生成的邀请。"
       : "自动连接未成功，可填写对方局域网 IP:42424 后重试，并核对五分钟内的邀请。";
@@ -1205,8 +1216,16 @@ onUnmounted(() => {
           <p class="hint">两端打开窗渡 PaneFerry，粘贴对方生成的一次性邀请码即可配对。</p>
           <form class="fields" @submit.prevent="pairDevice">
             <label for="pair-code">一次性邀请码<input id="pair-code" ref="pairCodeInput" v-model="pairCode" type="password" autocomplete="off" placeholder="粘贴对方生成的邀请码" :disabled="pairing" /></label>
-            <label for="pair-address">对方局域网地址（可选，留空自动发现）<input id="pair-address" v-model="pairAddress" placeholder="192.168.1.20:42424" :disabled="pairing" :aria-invalid="invalidPairAddress" spellcheck="false" /></label>
             <button class="primary-action" :disabled="pairing || !pairCode.trim() || invalidPairAddress" type="submit">配对设备</button>
+            <details class="address-options" :open="pairAddressOpen" @toggle="pairAddressOpen = ($event.currentTarget as HTMLDetailsElement).open">
+              <summary>
+                <template v-if="pairAddress.trim() && !invalidPairAddress && !pairAddressOpen">优先尝试 {{ pairAddress.trim() }}，点击修改</template>
+                <template v-else>手动填写对方地址（跨网段或自动发现失败时）</template>
+              </summary>
+              <label for="pair-address">对方局域网地址（可选，留空自动发现）
+                <input id="pair-address" v-model="pairAddress" placeholder="192.168.1.20:42424" :disabled="pairing" :aria-invalid="invalidPairAddress" spellcheck="false" />
+              </label>
+            </details>
           </form>
           <p v-if="invalidPairAddress" class="hint" role="alert">请填写有效的 IPv4 地址或主机名和可选端口，或留空。</p>
           <p v-else-if="pairError" class="alert error" role="alert">{{ pairError }}</p>
@@ -1219,16 +1238,21 @@ onUnmounted(() => {
             </svg>
             <div class="invite-details">
               <strong>使用手机/平板端窗渡扫码配对（五分钟内有效，仅可使用一次）</strong>
-              <label for="invite-address">本机局域网地址
-                <input id="invite-address" v-model="inviteAddress" list="invite-addresses" autocomplete="off"
-                  maxlength="259" spellcheck="false" :aria-invalid="invalidInviteAddress" placeholder="可留空，扫码后自动发现" />
-              </label>
-              <datalist id="invite-addresses">
-                <option v-for="address in inviteAddresses" :key="address" :value="address" />
-              </datalist>
               <p v-if="invalidInviteAddress" class="hint" role="alert">请填写有效的 IPv4 地址或主机名和可选端口，或留空。</p>
               <p v-else-if="!inviteQr" class="hint" role="alert">邀请过长，无法生成二维码，请手动复制。</p>
-              <p v-else class="hint">{{ inviteAddress.trim() ? "扫码后会优先尝试此地址，也可选择其他本机地址。" : "二维码仅包含邀请，手机会自动查找本机。" }}</p>
+              <p v-else-if="customInviteAddress" class="hint">优先尝试 {{ customInviteAddress }}，清空后自动发现。</p>
+              <p v-else-if="!inviteAddress.trim()" class="hint">二维码仅包含邀请，手机会自动查找本机，无需填写地址。</p>
+              <p v-else class="hint">无需填写地址，在手机上扫码并确认配对即可。</p>
+              <details class="address-options" :open="inviteAddressOpen" @toggle="inviteAddressOpen = ($event.currentTarget as HTMLDetailsElement).open">
+                <summary>手动指定本机地址（跨网段或使用 VPN 时）</summary>
+                <label for="invite-address">本机局域网地址
+                  <input id="invite-address" v-model="inviteAddress" list="invite-addresses" autocomplete="off"
+                    maxlength="259" spellcheck="false" :aria-invalid="invalidInviteAddress" placeholder="可留空，扫码后自动发现" />
+                </label>
+                <datalist id="invite-addresses">
+                  <option v-for="address in inviteAddresses" :key="address" :value="address" />
+                </datalist>
+              </details>
               <label for="own-invite">本机配对邀请</label>
               <textarea id="own-invite" ref="inviteText" :value="ownInvite" readonly rows="3" autocomplete="off" spellcheck="false" />
               <div class="invite-actions">

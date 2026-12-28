@@ -84,6 +84,14 @@ async function waitUntil(predicate, timeoutMs = 5000) {
 }
 const actions = mounted => mounted.calls.filter(c => c.command === "launch_app" || c.command === "resume_session");
 
+function assertAddressOptions(html, field, open) {
+  const details = [...html.matchAll(/<details\b([^>]*)>([\s\S]*?)<\/details>/g)]
+    .find(([, , body]) => body.includes(`id="${field}"`));
+  assert.ok(details, `${field} must be inside a disclosure`);
+  assert.ok(details[2].includes("<summary>") && details[2].includes(`for="${field}"`));
+  assert.equal(/\sopen(?:\s|=|$)/.test(details[1]), open, `${field} disclosure`);
+}
+
 test("local invitation renders only in the device panel, changes with the address and expires together", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const disk = storage();
@@ -101,21 +109,33 @@ test("local invitation renders only in the device panel, changes with the addres
     await state.inviteDevice();
     const html = await markup(state);
     assert.equal(state.inviteAddress, "192.168.1.87:43100");
+    assertAddressOptions(html, "invite-address", false);
+    assert.ok(html.includes("无需填写地址") && !html.includes("优先尝试"));
     assert.ok(state.inviteQr.path === pairingQr(invitation, state.inviteAddress, ["10.1.1.2:43100"]).path);
     assert.ok(html.includes('class="invite-qr"') && html.includes(state.inviteQr.path));
     assert.ok(html.includes('fill="#fff"') && html.includes('fill="#000"'));
     assert.ok(html.includes("10.1.1.2:43100") && html.includes("复制邀请码"));
     assert.ok(html.includes(invitation) && !html.includes("paneferry://"));
     const firstPath = state.inviteQr.path;
+    state.inviteAddressOpen = true;
+    assertAddressOptions(await markup(state), "invite-address", true);
     state.inviteAddress = "workstation.local";
     await nextTick();
-    assert.ok(state.inviteQr.path !== firstPath && (await markup(state)).includes(state.inviteQr.path));
+    const custom = await markup(state);
+    assert.ok(state.inviteQr.path !== firstPath && custom.includes(state.inviteQr.path));
+    assert.ok(custom.includes("优先尝试 workstation.local"));
+    state.inviteAddressOpen = false;
     state.inviteAddress = "bad:0";
     await nextTick();
-    assert.ok(!(await markup(state)).includes("invite-qr"));
+    const invalid = await markup(state);
+    assertAddressOptions(invalid, "invite-address", true);
+    assert.ok(!invalid.includes("invite-qr") && invalid.includes("请填写有效的 IPv4"));
     state.inviteAddress = "";
     await nextTick();
     assert.ok((await markup(state)).includes("二维码仅包含邀请"));
+    await state.inviteDevice();
+    assertAddressOptions(await markup(state), "invite-address", false);
+    assert.equal(state.inviteQr.path, firstPath);
     t.mock.timers.tick(300000);
     await nextTick();
     assert.equal(state.ownInvite, "");
@@ -136,7 +156,9 @@ test("failed interface discovery still allows an invitation-only QR and manual c
     state.activePage = "devices";
     await state.inviteDevice();
     assert.equal(state.inviteAddress, "");
-    assert.ok((await markup(state)).includes("invite-qr"));
+    const html = await markup(state);
+    assertAddressOptions(html, "invite-address", false);
+    assert.ok(html.includes("invite-qr") && html.includes("无需填写地址"));
     state.clearInvite();
     assert.equal(state.ownInvite, "");
     assert.equal(state.inviteQr, null);
@@ -159,7 +181,10 @@ test("pairing with just an invitation omits the address, retains retry guidance 
     const { state } = mounted;
     state.activePage = "devices";
     await settled(state);
-    assert.match(await markup(state), /仍可直接使用邀请码/);
+    const initial = await markup(state);
+    assert.match(initial, /仍可直接使用邀请码/);
+    assertAddressOptions(initial, "pair-address", false);
+    assert.ok(initial.includes("手动填写对方地址"));
     await state.pairDevice();
     assert.equal(requests.length, 0);
     state.pairCode = "  synthetic_fixture  ";
@@ -169,6 +194,7 @@ test("pairing with just an invitation omits the address, retains retry guidance 
     assert.deepEqual(requests, [{ op: "pair", invitation: "synthetic_fixture" }]);
     await state.readNetwork();
     const html = await markup(state);
+    assertAddressOptions(html, "pair-address", true);
     assert.match(html, /自动连接未成功.*IP:42424.*五分钟/);
     assert.ok(!html.includes("untrusted details"));
     state.pairAddress = " 192.168.8.20:42424 ";
@@ -176,8 +202,34 @@ test("pairing with just an invitation omits the address, retains retry guidance 
     assert.deepEqual(requests[1], { op: "pair", invitation: "synthetic_fixture", address: "192.168.8.20:42424" });
     assert.equal(state.pairCode, "");
     assert.equal(state.pairAddress, "");
+    assertAddressOptions(await markup(state), "pair-address", false);
     assert.match(await markup(state), /已双向配对/);
     assert.ok(!writes.mock.calls.some(call => JSON.stringify(call.arguments).includes("synthetic_fixture")));
+  } finally { mounted.unmount(); }
+});
+
+test("manual address validation keeps the field visible until the user can correct or clear it", async () => {
+  const mounted = mount(storage());
+  try {
+    const { state } = mounted;
+    await settled(state);
+    state.activePage = "devices";
+    state.pairCode = "synthetic_fixture";
+    state.pairAddress = "office.local:0";
+    await nextTick();
+    const invalid = await markup(state);
+    assertAddressOptions(invalid, "pair-address", true);
+    assert.match(invalid, /请填写有效的 IPv4/);
+    await state.pairDevice();
+    assert.ok(!mounted.calls.some(call => call.args?.body?.op === "pair"));
+    state.pairAddress = "";
+    await nextTick();
+    assertAddressOptions(await markup(state), "pair-address", true);
+    state.pairAddressOpen = false;
+    state.pairAddress = "office.local:42424";
+    await nextTick();
+    assertAddressOptions(await markup(state), "pair-address", true);
+    assert.equal(state.invalidPairAddress, false);
   } finally { mounted.unmount(); }
 });
 
@@ -212,8 +264,10 @@ test("nearby hints use status and explicit discovery, never authorizing or updat
     assert.ok(!html.includes(nearby.fingerprint) && html.includes("未配对") && html.includes("刷新附近"));
     state.useNearby(paired);
     assert.equal(state.pairAddress, "");
+    assertAddressOptions(await markup(state), "pair-address", false);
     state.useNearby(nearby);
     assert.equal(state.pairAddress, nearby.address);
+    assertAddressOptions(await markup(state), "pair-address", true);
     assert.equal(state.pairCode, "");
     assert.equal(state.nativePeers.length, 0);
     await state.refreshNearby();

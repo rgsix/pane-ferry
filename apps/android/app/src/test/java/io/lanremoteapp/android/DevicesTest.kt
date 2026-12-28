@@ -82,6 +82,38 @@ class DevicesTest {
         assertThrows(IllegalArgumentException::class.java) { pairRequest(code, addresses = listOf("host.local")) }
     }
 
+    @Test fun addHidesManualAddressForAutomaticAndScannedRoutes() {
+        val code = fixtureCode()
+        val add = Edit.Add()
+        val automatic = PairFields("", code)
+        assertFalse(add.showsAddress(PairFields("", "")))
+        assertFalse(add.showsAddress(automatic))
+        assertTrue(automatic.canPair)
+        assertEquals("将自动查找对方设备。", automatic.routeHint(fromInvite = false))
+
+        val scanned = pastedFields("paneferry://pair?addr=192.168.1.20&addrs=10.0.0.2&invite=$code")!!
+        val confirm = Edit.Add(scanned)
+        assertFalse(confirm.showsAddress(scanned))
+        assertEquals("已自动识别地址 192.168.1.20。另有 1 个候选地址。", scanned.routeHint(fromInvite = true))
+        confirm.addressExpanded = true
+        assertTrue(confirm.showsAddress(scanned))
+        val manual = PairFields("studio.local", code, scanned.addresses)
+        assertEquals("优先尝试 studio.local。另有 1 个候选地址。", manual.routeHint(fromInvite = false))
+        assertTrue(manual.canPair)
+        assertFalse(Edit.Add().showsAddress(automatic))
+    }
+
+    @Test fun nearbySelectionInvalidInputAndAddressEditsExposeTheField() {
+        val fields = PairFields("10.0.0.8:42424", fixtureCode())
+        assertTrue(Edit.Add(initialAddress = fields.address).showsAddress(fields))
+        val invalid = PairFields("bad:0", fields.invitation)
+        assertTrue(Edit.Add().showsAddress(invalid))
+        assertFalse(invalid.canPair)
+        val peer = Peer(JSONObject("""{"device_id":"id","name":"Studio","address":"10.0.0.8:42424","connected":false}"""))
+        assertTrue(Edit.Address(peer).showsAddress(fields))
+        assertFalse(Edit.Revoke(peer).showsAddress(fields))
+    }
+
     @Test fun extraRoutesAreOrderedDeduplicatedAgainstThePrimaryAndCappedAtEight() {
         val code = fixtureCode()
         val raw = "192.168.1.20%3A42424,10.1.1.1,10.1.1.1%3A42424,10.1.1.1%3A5000," +
@@ -191,6 +223,9 @@ class DevicesTest {
     }
 
     @Test fun errorsAreLocalAndTextIsLimitedByUtf8Bytes() {
+        assertEquals("本地组件初始化失败，请重启应用后重试", messageFor("client_init_failed"))
+        assertEquals("本地服务正在占用，请稍后重试", messageFor("service_locked"))
+        assertTrue(messageFor("pair_failed").contains("IP:42424"))
         assertEquals("请检查设备地址和端口", messageFor("invalid_address"))
         assertEquals("此设备仅支持远端剪贴板", messageFor("clipboard_remote_only"))
         assertEquals(messageFor(null), messageFor("untrusted remote content"))

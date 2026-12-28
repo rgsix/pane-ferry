@@ -5,6 +5,8 @@ import java.net.URLDecoder
 import java.util.Base64
 
 internal fun messageFor(code: String?): String = when (code) {
+    "client_init_failed" -> "本地组件初始化失败，请重启应用后重试"
+    "service_locked" -> "本地服务正在占用，请稍后重试"
     "invalid_address" -> "请检查设备地址和端口"
     "invalid_invitation" -> "请粘贴完整的一次性邀请码"
     "pair_failed" -> "配对未成功，请核对五分钟内生成的邀请，或填写对方局域网 IP:42424 后重试。"
@@ -68,7 +70,18 @@ internal class PairFields(
     val addresses: List<String> = emptyList(),
 ) {
     val validCode by lazy { validInvitation(invitation) }
-    val canPair get() = validCode && (address.isEmpty() || validAddress(address))
+    val invalidAddress = address.isNotEmpty() && !validAddress(address)
+    val canPair get() = validCode && !invalidAddress
+
+    fun routeHint(fromInvite: Boolean): String {
+        val primary = when {
+            invalidAddress -> return "请检查对方地址和端口，或留空自动查找。"
+            address.isEmpty() -> "将自动查找对方设备。"
+            fromInvite -> "已自动识别地址 $address。"
+            else -> "优先尝试 $address。"
+        }
+        return if (addresses.isEmpty()) primary else "${primary}另有 ${addresses.size} 个候选地址。"
+    }
 }
 
 private const val MAX_EXTRA_ADDRESSES = 8

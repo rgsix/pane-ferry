@@ -141,9 +141,13 @@ internal fun PaneTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composab
 }
 
 internal sealed interface Edit {
-    class Add(var scan: PairFields? = null, val initialAddress: String = "") : Edit
+    class Add(var scan: PairFields? = null, val initialAddress: String = "") : Edit {
+        var addressExpanded by mutableStateOf(initialAddress.isNotEmpty())
+    }
     class Address(val peer: Peer) : Edit
     class Revoke(val peer: Peer) : Edit
+
+    fun showsAddress(fields: PairFields) = this is Address || (this is Add && (addressExpanded || fields.invalidAddress))
 }
 
 internal class HomeModel(app: Application) : AndroidViewModel(app) {
@@ -231,6 +235,7 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
                 reload(next)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                if (change is Edit.Add) change.addressExpanded = true
                 error = messageFor(e.message)
             } finally {
                 saving = false
@@ -469,6 +474,7 @@ private fun EditDialog(model: HomeModel, edit: Edit, scan: () -> Unit) {
         PairFields(address.trim(), code.trim(), imported?.addresses.orEmpty())
     }
     val busy = model.saving
+    val showAddress = edit.showsAddress(fields)
     val valid = when (edit) {
         is Edit.Add -> fields.canPair
         is Edit.Address -> validAddress(fields.address)
@@ -517,19 +523,22 @@ private fun EditDialog(model: HomeModel, edit: Edit, scan: () -> Unit) {
                             label = { Text("一次性邀请码") }, visualTransformation = PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                             isError = code.isNotBlank() && !fields.validCode)
-                        if (fields.canPair) {
-                            val primary = if (fields.address.isEmpty()) "将自动查找对方设备。" else "优先尝试 ${fields.address}。"
-                            val extras = if (fields.addresses.isEmpty()) "" else "另有 ${fields.addresses.size} 个候选地址。"
-                            Muted(primary + extras)
-                        } else {
-                            Muted("请粘贴可信设备生成的一次性邀请码，也可扫码。邀请五分钟内有效。")
+                        if (!fields.validCode) Muted("请粘贴可信设备生成的一次性邀请码，五分钟内有效。")
+                        Muted(fields.routeHint(fromInvite = manualAddress == null))
+                        TextButton(
+                            onClick = { edit.addressExpanded = !edit.addressExpanded },
+                            enabled = !busy && !fields.invalidAddress,
+                        ) {
+                            Text(if (showAddress) "收起对方地址" else "手动填写对方地址（跨网段时使用）")
                         }
                     }
-                    OutlinedTextField(address, { change(it, true) }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
-                        label = { Text(if (edit is Edit.Add) "对方地址（可选，留空自动发现）" else "局域网地址") },
-                        placeholder = { Text("192.168.1.20:42424") },
-                        isError = address.isNotBlank() && !validAddress(fields.address),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii))
+                    if (showAddress) {
+                        OutlinedTextField(address, { change(it, true) }, Modifier.fillMaxWidth(), enabled = !busy, singleLine = true,
+                            label = { Text(if (edit is Edit.Add) "对方地址（可选，留空自动发现）" else "局域网地址") },
+                            placeholder = { Text("192.168.1.20:42424") },
+                            isError = fields.invalidAddress,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii))
+                    }
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 model.error?.let { Warning(it) }
