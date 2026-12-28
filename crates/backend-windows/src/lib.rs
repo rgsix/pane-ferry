@@ -57,21 +57,6 @@ fn application_key(executable: &str) -> String {
     format!("exe-{:x}", Sha256::digest(path.as_bytes()))
 }
 
-#[cfg(test)]
-mod application_tests {
-    use super::application_key;
-
-    #[test]
-    fn preferences_follow_the_executable_not_its_spelling_or_basename() {
-        let key = application_key(r"C:\Apps\Editor.exe");
-        assert_eq!(key, application_key("c:/apps/editor.exe"));
-        assert_eq!(key, application_key(r"\\?\C:\Apps\Editor.exe"));
-        assert_ne!(key, application_key(r"D:\Other\Editor.exe"));
-        assert_eq!(key.len(), 68);
-        assert!(key.starts_with("exe-"));
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Geometry {
     #[serde(default)]
@@ -155,4 +140,19 @@ pub trait WindowSystem {
     }
     fn input(&mut self, target: &Target, input: Input) -> Result<()>;
     fn detach(&mut self);
+}
+
+#[cfg(test)]
+mod application_tests {
+    use super::application_key;
+
+    #[test]
+    fn preferences_follow_the_executable_not_its_spelling_or_basename() {
+        let key = application_key(r"C:\Apps\Editor.exe");
+        assert_eq!(key, application_key("c:/apps/editor.exe"));
+        assert_eq!(key, application_key(r"\\?\C:\Apps\Editor.exe"));
+        assert_ne!(key, application_key(r"D:\Other\Editor.exe"));
+        assert_eq!(key.len(), 68);
+        assert!(key.starts_with("exe-"));
+    }
 }
