@@ -13,13 +13,28 @@ test("pairing payload is one local URI with an optional, encoded address", () =>
     assert.equal(pairingUri(code, "pc"), null);
 });
 
-test("SVG runs reproduce every QR module and leave a white four-module border", () => {
+test("multi-interface payload keeps up to four distinct extra IPv4 routes in preference order", () => {
+  const primary = "192.168.1.87:42424";
+  const candidates = [
+    primary, "192.168.1.87", "office.local", "0.0.0.0", "224.0.0.1", "1.2.3.4:65536",
+    "10.0.0.2&invite=other", "10.0.\n0.2", " 10.0.0.2:42424 ", "10.0.0.2", "10.0.0.2:42424",
+    "10.0.0.2:5000", "172.16.0.3", "172.16.0.4", "172.16.0.5",
+  ];
+  assert.equal(pairingUri("fixture", primary, candidates),
+    "paneferry://pair?addr=192.168.1.87%3A42424&addrs=10.0.0.2%3A42424%2C10.0.0.2%3A5000%2C172.16.0.3%2C172.16.0.4&invite=fixture");
+  assert.equal(pairingUri("fixture", "", candidates), pairingUri("fixture", ""));
+  assert.equal(pairingUri("fixture", primary, [primary, "192.168.1.87", "bad:0"]), pairingUri("fixture", primary));
+  assert.equal(pairingUri("fixture", "bad:0", candidates), null);
+});
+
+test("SVG runs reproduce every multi-address QR module and leave a white four-module border", () => {
   const invitation = "fixture_only-".repeat(90);
   const address = "192.168.1.87:42424";
+  const extras = ["10.0.0.2:42424", "172.16.0.3"];
   const qr = qrcode(0, "M");
-  qr.addData(pairingUri(invitation, address), "Byte");
+  qr.addData(pairingUri(invitation, address, extras), "Byte");
   qr.make();
-  const { size, path } = pairingQr(invitation, address);
+  const { size, path } = pairingQr(invitation, address, extras);
   assert.equal(size, qr.getModuleCount() + 8);
   const output = Array.from({length: size}, () => new Uint8Array(size));
   const runs = [...path.matchAll(/M(\d+) (\d+)h(\d+)v1H\1z/g)];
@@ -30,5 +45,6 @@ test("SVG runs reproduce every QR module and leave a white four-module border", 
     assert.equal(Boolean(output[y][x]), inside && qr.isDark(y - 4, x - 4));
   }
   assert.ok(pairingQr("x".repeat(2400), ""));
+  assert.ok(pairingQr("x".repeat(2890), address, extras), "omit extras if only the original payload fits");
   assert.equal(pairingQr("x".repeat(3000), ""), null);
 });

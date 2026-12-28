@@ -52,27 +52,58 @@ async fn request_local_permissions(app: tauri::AppHandle) -> Result<serde_json::
 async fn reveal_local_component(app: tauri::AppHandle) -> Result<(), String> {
     blocking(move || local_node::reveal_component(&app)).await
 }
+fn checked_network_request(body: serde_json::Value) -> Result<serde_json::Value, String> {
+    match body["op"].as_str() {
+        Some("status" | "invite" | "discover" | "pair" | "revoke" | "address") => Ok(body),
+        _ => Err("操作无效。".into()),
+    }
+}
 #[tauri::command]
 async fn network_action(
     app: tauri::AppHandle,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    match body["op"].as_str() {
-        Some("status" | "invite" | "pair" | "revoke" | "address") => {
-            blocking(move || {
-                let revoked = (body["op"] == "revoke")
-                    .then(|| body["device_id"].as_str().unwrap_or_default().to_string());
-                let result = network::manage(&app, body)?;
-                if let Some(peer) = revoked {
-                    app.state::<auto_connect::Service>().forget(&peer);
-                    app.state::<audio::Service>().forget(&peer);
-                    screen_extension::forget(&app, &peer);
-                }
-                Ok(result)
-            })
-            .await
+    let body = checked_network_request(body)?;
+    blocking(move || {
+        let revoked = (body["op"] == "revoke")
+            .then(|| body["device_id"].as_str().unwrap_or_default().to_string());
+        let result = network::manage(&app, body)?;
+        if let Some(peer) = revoked {
+            app.state::<auto_connect::Service>().forget(&peer);
+            app.state::<audio::Service>().forget(&peer);
+            screen_extension::forget(&app, &peer);
         }
-        _ => Err("操作无效。".into()),
+        Ok(result)
+    })
+    .await
+}
+#[cfg(test)]
+mod network_action_tests {
+    use super::checked_network_request;
+    use serde_json::json;
+
+    #[test]
+    fn forwards_discovery_and_optional_pairing_routes_unchanged() {
+        for request in [
+            json!({"op":"discover"}),
+            json!({"op":"pair","invitation":"fixture"}),
+            json!({"op":"pair","invitation":"fixture","address":""}),
+            json!({"op":"pair","invitation":"fixture","addresses":["192.0.2.3:42424"]}),
+            json!({"op":"pair","invitation":"fixture","address":"pc.local","addresses":["192.0.2.4"]}),
+        ] {
+            assert_eq!(checked_network_request(request.clone()).unwrap(), request);
+        }
+    }
+
+    #[test]
+    fn discovery_does_not_expose_other_management_operations() {
+        for request in [
+            json!({}),
+            json!({"op":"bulk-upload"}),
+            json!({"op":"discover_lan"}),
+        ] {
+            assert!(checked_network_request(request).is_err());
+        }
     }
 }
 #[derive(Serialize)]

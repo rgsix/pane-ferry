@@ -113,8 +113,14 @@ type LocalNode = {device_id:string; name:string; platform?:string; sharing_enabl
 let platformDefaultsApplied = false;
 const localNode = ref<LocalNode|null>(null), localWarning=ref(""), localBusy=ref(false);
 type NativePeer = {device_id:string; name:string; address:string; fingerprint:string; connected:boolean};
+type DiscoveredPeer = Omit<NativePeer, "connected"> & { paired: boolean };
 const nativePeers = ref<NativePeer[]>([]), nativeWarning=ref(""), pairAddress=ref(""), pairCode=ref(""), ownInvite=ref(""), pairing=ref(false);
-const pairNotice = ref("");
+const nearbyPeers = ref<DiscoveredPeer[]>([]);
+const discovering = ref(false), nearbyWarning = ref("");
+let nearbyRevision = 0;
+const pairNotice = ref(""), pairError = ref("");
+const pairCodeInput = ref<HTMLInputElement>();
+const invalidPairAddress = computed(() => !!pairAddress.value.trim() && !validPairingAddress(pairAddress.value.trim()));
 const peersById = computed(() => new Map(nativePeers.value.map(peer => [peer.device_id, peer])));
 const savedByPeer = computed(() => new Map(savedConnections.value.map(row => [row.peerId, row])));
 const selectedPeer = computed(() => peersById.value.get(endpoint.value.peerId));
@@ -235,8 +241,8 @@ const inviteText = ref<HTMLTextAreaElement>();
 const copyNotice = ref("");
 const inviteQr = ref<ReturnType<typeof pairingQr>>(null);
 const invalidInviteAddress = computed(() => !!inviteAddress.value.trim() && !validPairingAddress(inviteAddress.value.trim()));
-watch([ownInvite, inviteAddress], ([code, address]) => {
-  inviteQr.value = code ? pairingQr(code, address) : null;
+watch([ownInvite, inviteAddress, inviteAddresses], ([code, address, addresses]) => {
+  inviteQr.value = code ? pairingQr(code, address, addresses) : null;
 });
 let inviteTimer: ReturnType<typeof setTimeout> | undefined;
 let inviteDeadline = 0;
@@ -263,13 +269,38 @@ async function copyInvite() {
   }
 }
 async function networkAction(body:Record<string,unknown>) { return invoke<any>("network_action",{body}); }
+async function refreshNearby() {
+  if (discovering.value || disposed) return;
+  discovering.value = true;
+  nearbyWarning.value = "";
+  const revision = ++nearbyRevision;
+  try {
+    const result = await networkAction({ op: "discover" });
+    if (disposed || revision !== nearbyRevision) return;
+    nearbyPeers.value = result.discovered ?? [];
+    // A status poll started before discovery finished may still have an older snapshot.
+    nearbyRevision++;
+  } catch {
+    if (!disposed && revision === nearbyRevision) nearbyWarning.value = "刷新附近设备失败，仍可直接使用邀请码配对。";
+  } finally {
+    discovering.value = false;
+  }
+}
+function useNearby(peer: DiscoveredPeer) {
+  if (peer.paired || pairing.value) return;
+  pairAddress.value = peer.address;
+  pairNotice.value = pairError.value = "";
+  pairCodeInput.value?.focus();
+}
 async function readNetwork() {
   void readAudio();
   if (switchingConnection.value) return;
   const revision = ++networkRevision;
+  const nearbyAtStart = nearbyRevision;
   try { const status=await networkAction({op:"status"});
     if (disposed || revision !== networkRevision) return;
     nativePeers.value=status.peers; networkReady.value = true;
+    if (nearbyAtStart === nearbyRevision) nearbyPeers.value = status.discovered ?? [];
     for(const peer of nativePeers.value) {
       const saved = savedByPeer.value.get(peer.device_id);
       addressEdits.value[peer.device_id] ??= saved?.address || peer.address;
@@ -302,11 +333,23 @@ async function inviteDevice() {
   }
 }
 async function pairDevice() {
-  pairing.value=true;
-  pairNotice.value="";
-  try { await networkAction({op:"pair",address:pairAddress.value.trim(),invitation:pairCode.value.trim()}); pairCode.value=""; await readNetwork(); pairNotice.value="设备已双向配对，点击“查看应用”即可开始使用。"; }
-  catch {nativeWarning.value="配对未完成，请检查设备 IP、端口和五分钟内生成的邀请。身份变更需先撤销旧配对。";}
-  finally {pairing.value=false;}
+  const invitation = pairCode.value.trim(), address = pairAddress.value.trim();
+  if (pairing.value || !invitation || invalidPairAddress.value) return;
+  pairing.value = true;
+  pairNotice.value = pairError.value = "";
+  try {
+    await networkAction({ op: "pair", invitation, ...(address ? { address } : {}) });
+    pairCode.value = pairAddress.value = "";
+    nearbyRevision++;
+    await readNetwork();
+    pairNotice.value = "设备已双向配对，点击“查看应用”即可开始使用。";
+  } catch {
+    pairError.value = address
+      ? "配对未完成，请核对对方的局域网地址、端口和五分钟内生成的邀请。"
+      : "自动连接未成功，可填写对方局域网 IP:42424 后重试，并核对五分钟内的邀请。";
+  } finally {
+    pairing.value = false;
+  }
 }
 async function selectPeer(peer:NativePeer) {
   if (busy.value || pairing.value) return;
@@ -374,7 +417,7 @@ async function updatePeerAddress(peer:NativePeer) {
 }
 async function revokePeer(peer:NativePeer) {
   pairing.value=true;
-  try { await networkAction({op:"revoke",device_id:peer.device_id}); await readNetwork();
+  try { await networkAction({op:"revoke",device_id:peer.device_id}); nearbyRevision++; await readNetwork();
     if(endpoint.value.peerId===peer.device_id) endpoint.value={peerId:""};
   } catch {nativeWarning.value="撤销未完成，请重试。";} finally {pairing.value=false;}
 }
@@ -855,6 +898,7 @@ watch(signature, restoreCatalog);
 watch(signature, () => { catalogView.value = "all"; catalogExpanded.value = false; shortcutWarning.value = ""; });
 watch(catalogView, () => { catalogExpanded.value = false; });
 watch(activePage, () => window.scrollTo?.(0, 0), { flush: "post" });
+watch(activePage, page => { if (page === "devices") void refreshNearby(); });
 let initialized = false;
 function pollLocalStatus() {
   if (disposed || document.hidden) return;
@@ -1111,7 +1155,6 @@ onUnmounted(() => {
 
       <div v-else-if="activePage === 'devices'" class="page-content">
         <p v-if="nativeWarning" class="alert error" role="alert">{{ nativeWarning }}</p>
-        <p v-if="pairNotice" class="alert notice" role="status">{{ pairNotice }}</p>
         <section class="panel">
           <div class="section-title"><h2>已配对设备 <span class="count">{{ nativePeers.length }}</span></h2></div>
           <p v-if="!nativePeers.length" class="hint">还没有配对设备。在下方添加设备，或生成邀请让另一台设备连接本机。</p>
@@ -1137,14 +1180,37 @@ onUnmounted(() => {
             <p v-if="audioErrors[peer.device_id] || deviceAudio[peer.device_id]?.message" class="hint" role="status">{{ audioErrors[peer.device_id] || deviceAudio[peer.device_id]?.message }}</p>
           </article>
         </section>
+        <section class="panel" aria-labelledby="nearby-title">
+          <div class="section-title">
+            <h2 id="nearby-title">附近发现的设备 <span class="count">{{ nearbyPeers.length }}</span></h2>
+            <button :disabled="discovering" @click="refreshNearby">{{ discovering ? "正在查找…" : "刷新附近" }}</button>
+          </div>
+          <p v-if="nearbyWarning" class="hint" role="alert">{{ nearbyWarning }}</p>
+          <p v-else-if="!nearbyPeers.length" class="hint" role="status">{{ discovering ? "正在查找同一局域网内的设备…" : "暂未发现附近设备。可直接粘贴邀请码配对。" }}</p>
+          <div v-if="nearbyPeers.length" class="nearby-list">
+            <button v-for="peer in nearbyPeers" :key="peer.device_id" class="nearby-device"
+              :class="{ paired: peer.paired }" :disabled="peer.paired || pairing" @click="useNearby(peer)">
+              <span class="window-label">
+                <strong><bdi>{{ peer.name }}</bdi></strong>
+                <span class="nearby-route">{{ peer.address }} · 指纹 <code>{{ peer.fingerprint.slice(0, 8) }}</code></span>
+              </span>
+              <span class="device-status" :class="{ online: peer.paired }"><span class="status-dot" />{{ peer.paired ? "已配对 · 附近在线" : "未配对" }}</span>
+              <span v-if="!peer.paired">填入地址</span>
+            </button>
+          </div>
+          <p v-if="nearbyPeers.length" class="hint">附近设备信息仅供参考。请选择可信设备，并用对方生成的一次性邀请码确认配对。</p>
+        </section>
         <section class="panel">
           <div class="section-title"><h2>添加设备</h2><button :disabled="pairing" @click="inviteDevice">生成本机邀请</button></div>
-          <p class="hint">两端打开 窗渡 PaneFerry，填写对方的局域网地址和配对邀请。</p>
+          <p class="hint">两端打开窗渡 PaneFerry，粘贴对方生成的一次性邀请码即可配对。</p>
           <form class="fields" @submit.prevent="pairDevice">
-            <label for="pair-address">对方地址<input id="pair-address" v-model="pairAddress" placeholder="192.168.1.20:42424" :disabled="pairing" spellcheck="false" /></label>
-            <label for="pair-code">对方邀请<input id="pair-code" v-model="pairCode" type="password" autocomplete="off" placeholder="粘贴对方生成的邀请" :disabled="pairing" /></label>
-            <button class="primary-action" :disabled="pairing || !pairAddress.trim() || !pairCode.trim()" type="submit">配对设备</button>
+            <label for="pair-code">一次性邀请码<input id="pair-code" ref="pairCodeInput" v-model="pairCode" type="password" autocomplete="off" placeholder="粘贴对方生成的邀请码" :disabled="pairing" /></label>
+            <label for="pair-address">对方局域网地址（可选，留空自动发现）<input id="pair-address" v-model="pairAddress" placeholder="192.168.1.20:42424" :disabled="pairing" :aria-invalid="invalidPairAddress" spellcheck="false" /></label>
+            <button class="primary-action" :disabled="pairing || !pairCode.trim() || invalidPairAddress" type="submit">配对设备</button>
           </form>
+          <p v-if="invalidPairAddress" class="hint" role="alert">请填写有效的 IPv4 地址或主机名和可选端口，或留空。</p>
+          <p v-else-if="pairError" class="alert error" role="alert">{{ pairError }}</p>
+          <p v-else-if="pairNotice" class="alert notice" role="status">{{ pairNotice }}</p>
           <div v-if="ownInvite" class="invite-box">
             <svg v-if="inviteQr" class="invite-qr" role="img" aria-label="本机配对二维码"
               :viewBox="`0 0 ${inviteQr.size} ${inviteQr.size}`" :width="inviteQr.size * 3" shape-rendering="crispEdges">
@@ -1155,14 +1221,14 @@ onUnmounted(() => {
               <strong>使用手机/平板端窗渡扫码配对（五分钟内有效，仅可使用一次）</strong>
               <label for="invite-address">本机局域网地址
                 <input id="invite-address" v-model="inviteAddress" list="invite-addresses" autocomplete="off"
-                  maxlength="259" spellcheck="false" :aria-invalid="invalidInviteAddress" placeholder="可留空，扫码后填写" />
+                  maxlength="259" spellcheck="false" :aria-invalid="invalidInviteAddress" placeholder="可留空，扫码后自动发现" />
               </label>
               <datalist id="invite-addresses">
                 <option v-for="address in inviteAddresses" :key="address" :value="address" />
               </datalist>
               <p v-if="invalidInviteAddress" class="hint" role="alert">请填写有效的 IPv4 地址或主机名和可选端口，或留空。</p>
               <p v-else-if="!inviteQr" class="hint" role="alert">邀请过长，无法生成二维码，请手动复制。</p>
-              <p v-else class="hint">{{ inviteAddress.trim() ? "请选择或输入手机能访问的本机地址。" : "二维码仅包含邀请，请在手机上补填本机地址。" }}</p>
+              <p v-else class="hint">{{ inviteAddress.trim() ? "扫码后会优先尝试此地址，也可选择其他本机地址。" : "二维码仅包含邀请，手机会自动查找本机。" }}</p>
               <label for="own-invite">本机配对邀请</label>
               <textarea id="own-invite" ref="inviteText" :value="ownInvite" readonly rows="3" autocomplete="off" spellcheck="false" />
               <div class="invite-actions">

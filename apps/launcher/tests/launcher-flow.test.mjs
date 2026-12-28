@@ -8,6 +8,7 @@ import { parse, compileScript, compileTemplate } from "@vue/compiler-sfc";
 import ts from "typescript";
 import { createRenderer, h, nextTick, watch } from "vue";
 import { renderToString } from "vue/server-renderer";
+import { pairingQr } from "../src/pairing-qr.ts";
 
 // Run the actual App.vue setup and mount/unmount hooks with Vue's non-DOM
 // renderer. Only Tauri IPC and browser storage/focus are replaced by fixtures.
@@ -100,6 +101,7 @@ test("local invitation renders only in the device panel, changes with the addres
     await state.inviteDevice();
     const html = await markup(state);
     assert.equal(state.inviteAddress, "192.168.1.87:43100");
+    assert.ok(state.inviteQr.path === pairingQr(invitation, state.inviteAddress, ["10.1.1.2:43100"]).path);
     assert.ok(html.includes('class="invite-qr"') && html.includes(state.inviteQr.path));
     assert.ok(html.includes('fill="#fff"') && html.includes('fill="#000"'));
     assert.ok(html.includes("10.1.1.2:43100") && html.includes("复制邀请码"));
@@ -139,6 +141,86 @@ test("failed interface discovery still allows an invitation-only QR and manual c
     assert.equal(state.ownInvite, "");
     assert.equal(state.inviteQr, null);
     assert.ok(!(await markup(state)).includes("invite-box"));
+  } finally { mounted.unmount(); }
+});
+
+test("pairing with just an invitation omits the address, retains retry guidance and never saves the code", async t => {
+  const disk = storage();
+  const writes = t.mock.method(disk, "setItem");
+  const requests = [];
+  const mounted = mount(disk, { network_action: ({ body }) => {
+    if (body.op === "status") return { peers: [], discovered: [] };
+    if (body.op === "discover") throw new Error("unsupported");
+    requests.push(body);
+    if (requests.length === 1) throw new Error("untrusted details");
+    return { device_id: endpoint.peerId };
+  } });
+  try {
+    const { state } = mounted;
+    state.activePage = "devices";
+    await settled(state);
+    assert.match(await markup(state), /仍可直接使用邀请码/);
+    await state.pairDevice();
+    assert.equal(requests.length, 0);
+    state.pairCode = "  synthetic_fixture  ";
+    state.pairAddress = " ";
+    assert.match(await markup(state), /<button class="primary-action" type="submit">配对设备<\/button>/);
+    await state.pairDevice();
+    assert.deepEqual(requests, [{ op: "pair", invitation: "synthetic_fixture" }]);
+    await state.readNetwork();
+    const html = await markup(state);
+    assert.match(html, /自动连接未成功.*IP:42424.*五分钟/);
+    assert.ok(!html.includes("untrusted details"));
+    state.pairAddress = " 192.168.8.20:42424 ";
+    await state.pairDevice();
+    assert.deepEqual(requests[1], { op: "pair", invitation: "synthetic_fixture", address: "192.168.8.20:42424" });
+    assert.equal(state.pairCode, "");
+    assert.equal(state.pairAddress, "");
+    assert.match(await markup(state), /已双向配对/);
+    assert.ok(!writes.mock.calls.some(call => JSON.stringify(call.arguments).includes("synthetic_fixture")));
+  } finally { mounted.unmount(); }
+});
+
+test("nearby hints use status and explicit discovery, never authorizing or updating a device on click", async () => {
+  const paired = { device_id: endpoint.peerId, name: "Office", address: "10.0.0.7:42424", fingerprint: "0123456789abcdef", paired: true };
+  const nearby = { device_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", name: "<Studio>", address: "10.0.0.8:42424", fingerprint: "ffeeddccbbaa9988", paired: false };
+  const scan = Promise.withResolvers(), stale = Promise.withResolvers();
+  let holdStatus = false, scans = 0;
+  const mounted = mount(storage(), { network_action: ({ body }) => {
+    if (body.op === "status") return holdStatus ? stale.promise : { peers: [], discovered: [paired] };
+    if (body.op === "discover") return ++scans === 1 ? scan.promise : { discovered: [] };
+    throw new Error("unexpected network operation");
+  } });
+  try {
+    const { state, calls } = mounted;
+    await settled(state);
+    assert.equal(scans, 0);
+    state.activePage = "devices";
+    await nextTick();
+    assert.equal(scans, 1);
+    await state.refreshNearby();
+    assert.equal(scans, 1, "no overlapping scans");
+    assert.match(await markup(state), /已配对 · 附近在线/);
+    holdStatus = true;
+    const poll = state.readNetwork();
+    scan.resolve({ discovered: [paired, nearby] });
+    await settled(state);
+    stale.resolve({ peers: [], discovered: [] });
+    await poll;
+    const html = await markup(state);
+    assert.ok(html.includes("&lt;Studio&gt;") && html.includes("10.0.0.8:42424") && html.includes("ffeeddcc"));
+    assert.ok(!html.includes(nearby.fingerprint) && html.includes("未配对") && html.includes("刷新附近"));
+    state.useNearby(paired);
+    assert.equal(state.pairAddress, "");
+    state.useNearby(nearby);
+    assert.equal(state.pairAddress, nearby.address);
+    assert.equal(state.pairCode, "");
+    assert.equal(state.nativePeers.length, 0);
+    await state.refreshNearby();
+    assert.equal(scans, 2);
+    assert.equal(state.nearbyPeers.length, 0);
+    assert.equal(state.pairAddress, nearby.address);
+    assert.ok(calls.filter(c => c.command === "network_action").every(c => ["status", "discover"].includes(c.args.body.op)));
   } finally { mounted.unmount(); }
 });
 
@@ -925,7 +1007,7 @@ test("legacy connection settings cannot become a paired device or trigger connec
 test("menu navigation preserves the active device, app search, display preference and live sessions", async () => {
   const peer = { device_id: endpoint.peerId, name: "Ubuntu", address: "10.0.1.66:42424", fingerprint: "test", connected: true };
   const mounted = mount(storage(), {
-    network_action: () => ({ peers: [peer] }),
+    network_action: ({ body }) => body.op === "discover" ? { discovered: [] } : { peers: [peer] },
     local_node_info: () => ({ name: "Mac", sharing_enabled: true, permissions: { screen_recording: true, accessibility: true } }),
   });
   try {
@@ -945,7 +1027,8 @@ test("menu navigation preserves the active device, app search, display preferenc
       assert.equal(state.pairAddress, "192.168.1.20:42424");
       assert.equal(state.runningConnections[0].sessionId, "remote");
     }
-    assert.equal(mounted.calls.length, calls, "changing pages must not reconnect, rescan apps or change sharing");
+    assert.deepEqual(mounted.calls.slice(calls), [{ command: "network_action", args: { body: { op: "discover" } } }],
+      "only the devices page probes the LAN, without reconnecting, rescanning apps or changing sharing");
     await state.launch(state.installed[0]);
     assert.equal(actions(mounted).at(-1).args.renderScale, 1);
     assert.equal(actions(mounted).at(-1).args.endpoint.peerId, endpoint.peerId);
