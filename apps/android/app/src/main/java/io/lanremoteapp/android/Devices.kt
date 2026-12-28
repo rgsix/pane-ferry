@@ -1,0 +1,137 @@
+package io.lanremoteapp.android
+
+import org.json.JSONObject
+import java.util.Base64
+
+internal fun messageFor(code: String?): String = when (code) {
+    "invalid_address" -> "请检查设备地址和端口"
+    "invalid_invitation" -> "请粘贴完整的一次性邀请码"
+    "pair_failed" -> "配对失败，请检查地址并重新生成邀请"
+    "unpaired_device", "invalid_peer" -> "设备未配对或已撤销"
+    "app_not_approved", "existing_process_unavailable" -> "应用或窗口已不可用，请刷新列表"
+    "window_unavailable", "desktop_monitor_unavailable" -> "窗口或显示器已不可用"
+    "session_expired", "session_exited" -> "远端会话已结束"
+    "session_controlled", "already_attached", "session_busy" -> "请先在其他设备断开会话"
+    "screen_recording_required" -> "请在源设备授予屏幕录制权限"
+    "sharing_disabled" -> "源设备已关闭共享"
+    "desktop_locked" -> "请先解锁源设备"
+    "display_extension_unavailable", "invalid_offer" -> "副屏邀请已失效，请重新发起"
+    "wayland_bridge_failed", "wayland_bridge_unavailable", "wayland_capture_unavailable" -> "请检查源设备的 GNOME 桌面桥接"
+    "connection_failed", "session_inactive", "operation_failed" -> "无法连接，请检查设备地址、网络和共享状态"
+    "unsupported_capability", "input_unsupported" -> "源设备暂不支持此操作"
+    "invalid_protocol", "invalid_video" -> "无法识别远端数据，请检查两端版本"
+    "decoder_failed" -> "无法解码画面，请断开后重试"
+    "input_queue_full" -> "操作过快，请稍后再试"
+    "desktop_authorization_pending" -> "等待源设备授权输入"
+    "desktop_input_paused" -> "源设备已暂停输入"
+    "desktop_authorization_denied" -> "源设备拒绝了输入授权"
+    "input_focus_required" -> "请先聚焦源窗口"
+    "desktop_input_unavailable", "input_unavailable", "read_only" -> "当前仅可查看画面"
+    "clipboard_remote_only" -> "此设备仅支持远端剪贴板"
+    "clipboard_timeout", "clipboard_copy_failed" -> "复制失败，请先在远端选中文字"
+    "copy_pending" -> "正在等待远端复制"
+    "invalid_text" -> "仅支持非空纯文本，最多 8192 字节"
+    "close_failed" -> "网络中断，源端将在超时后释放连接"
+    else -> "操作未完成，请稍后重试"
+}
+
+private val hostLabel = Regex("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+private val portNumber = Regex("[0-9]{1,5}")
+
+internal fun validAddress(address: String): Boolean {
+    val host = address.substringBefore(':')
+    val port = address.substringAfter(':', "42424")
+    if (host.length !in 1..253 || !portNumber.matches(port) || port.toInt() !in 1..65535) return false
+    val labels = host.split('.')
+    if (!labels.all(hostLabel::matches)) return false
+    if (host.any { it.isLetter() || it == '-' }) return true
+    if (labels.size != 4 || labels.any { it.length > 3 || it.toInt().toString() != it || it.toInt() > 255 }) return false
+    return host != "0.0.0.0" && host != "255.255.255.255" && labels.first().toInt() !in 224..239
+}
+
+// Only a format check. Rust verifies expiry, the certificate pin and the one-time secret.
+internal fun validInvitation(code: String): Boolean {
+    if (code.length !in 64..16383 || '=' in code) return false
+    return try {
+        val data = JSONObject(String(Base64.getUrlDecoder().decode(code), Charsets.UTF_8))
+        data.optInt("version") == 2 && data.optJSONObject("peer") != null &&
+            data.optString("token").isNotBlank() && data.optLong("expires") > 0
+    } catch (_: Exception) {
+        false
+    }
+}
+
+internal class PairFields(val address: String, val invitation: String)
+
+internal fun pastedFields(text: String): PairFields? {
+    if (text.length !in 64..32768) return null
+    val tokens = text.split(Regex("""[\s,，。；;："'<>]+"""))
+    val code = tokens.firstOrNull(::validInvitation) ?: return null
+    val host = tokens.asSequence().map { it.substringAfter("://").substringAfter("address:") }
+        .firstOrNull { ('.' in it || ':' in it) && validAddress(it) }
+    return PairFields(host.orEmpty(), code)
+}
+
+internal fun validText(text: String) = text.isNotEmpty() && text.length <= 8192 &&
+    '\u0000' !in text && text.toByteArray().size <= 8192
+
+internal fun JSONObject.text(key: String) = (opt(key) as? String)?.takeIf { it.isNotBlank() }
+
+internal fun <T> JSONObject.objects(key: String, parse: (JSONObject) -> T): List<T> {
+    val array = optJSONArray(key) ?: return emptyList()
+    return List(array.length()) { parse(array.getJSONObject(it)) }
+}
+
+internal class Peer(data: JSONObject) {
+    val id = data.getString("device_id")
+    val name = data.getString("name")
+    val address = data.getString("address")
+    val connected = data.getBoolean("connected")
+}
+
+internal class Devices(data: JSONObject) {
+    val name = data.getString("name")
+    val fingerprint = data.getString("fingerprint")
+    val peers = data.objects("peers", ::Peer)
+}
+
+internal class Entry(data: JSONObject) {
+    val session = data.text("session_id")
+    val id = data.text("id") ?: requireNotNull(session)
+    val name = data.text("title") ?: data.text("name") ?: data.text("app_id") ?: id
+    val detail = data.text("name")?.takeIf { it != name } ?: data.text("description")
+    val reason = data.text("unavailable_reason")?.let(::messageFor)
+        ?: if (data.optBoolean("controlled")) messageFor("session_busy") else null
+    private val modes = data.optJSONArray("launch_modes")
+    fun supports(mode: String) = modes != null && (0 until modes.length()).any { modes.optString(it) == mode }
+    val desktop = modes == null || modes.length() == 0 || supports("desktop")
+}
+
+internal class Overview(data: JSONObject) {
+    val apps = data.objects("apps", ::Entry)
+    val windows = data.objects("windows", ::Entry)
+    val sessions = data.objects("sessions", ::Entry)
+    val desktops = data.objects("desktops", ::Entry)
+    val offer = data.optJSONObject("extension")?.text("offer")
+}
+
+internal sealed class Launch(val peerId: String) {
+    class Display(peer: String, val offer: String) : Launch(peer)
+
+    class Window(peer: String, val fps: Int, val direct: Boolean, val target: JSONObject) : Launch(peer) {
+        fun request() = JSONObject().put("peer_id", peerId).put("max_fps", fps).put("target", target)
+    }
+}
+
+internal fun Entry.launchApp(isolated: Boolean = false): JSONObject {
+    require(if (isolated) supports("isolated") else desktop)
+    // Auto negotiates desktop with modern publishers and omits launch_mode on legacy ones.
+    return JSONObject().put("type", "launch_app").put("app_id", id)
+        .put("launch_mode", if (isolated) "isolated" else "auto")
+}
+
+internal fun Entry.connect() = if (session != null) {
+    JSONObject().put("type", "resume_session").put("session_id", session)
+} else launchApp()
+
+internal fun Entry.monitor() = JSONObject().put("type", "launch_desktop").put("monitor_id", id)
