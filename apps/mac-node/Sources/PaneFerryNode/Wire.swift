@@ -39,7 +39,13 @@ final class Wire {
     private var ended = false, sequence: UInt64 = 0
     private var buffer = Data()
     private let writer = DispatchQueue(label: "paneferry.publisher.writer")
-    private var pending = [Data](), queuedBytes = 0, writing = false
+    private struct Record {
+        let prefix: Data, payload: Data
+        var count: Int { prefix.count + payload.count }
+    }
+    private var pending = [Record](), queuedBytes = 0, writing = false
+    private var binaryFrames = false
+    var usesBinaryFrames: Bool { lock.withLock { binaryFrames } }
     init(_ fd: Int32) {
         self.fd = fd
         var yes: Int32 = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout.size(ofValue: yes)))
@@ -50,7 +56,9 @@ final class Wire {
     func finish() { lock.lock(); defer { lock.unlock() }; if !ended { ended = true; shutdown(fd, SHUT_RDWR) } }
     struct Prepared {
         fileprivate var data: Data
-        init?(_ message: [String: Any], session: String) {
+        fileprivate var payload = Data()
+        fileprivate var metadataSize = 0
+        fileprivate init?(_ message: [String: Any], session: String) {
             var body = message
             body["version"] = 1; body["session_id"] = session; body.removeValue(forKey: "seq")
             guard var json = try? JSONSerialization.data(withJSONObject: body),
@@ -62,22 +70,65 @@ final class Wire {
             data = json
         }
     }
+    func prepareFrame(_ frame: [String: Any], session: String, payload: Data) -> Prepared? {
+        guard frame["type"] as? String == "frame", frame["data"] == nil, frame["png"] == nil,
+              frame["frame_id"] == nil, (1...12 * 1024 * 1024).contains(payload.count),
+              var message = Prepared(frame, session: session) else { return nil }
+        message.payload = payload
+        message.metadataSize = message.data.count
+        // Keep the original bytes until ordered enqueue. The connection can
+        // upgrade while we are preparing a legacy frame outside both locks.
+        if !usesBinaryFrames {
+            message.data.reserveCapacity(message.data.count + (payload.count + 2) / 3 * 4 + 80)
+            message.data.append(contentsOf: ",\"data\":\"".utf8)
+            message.data.append(payload.base64EncodedData())
+            message.data.append(0x22)
+        }
+        return message
+    }
+    func enableBinaryFrames(_ request: [String: Any]) throws {
+        guard request.count == 2, request["type"] as? String == "local.binary_frame.enable",
+              let version = request["version"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
+              version.stringValue == "1" else { throw NodeError.invalid_request }
+        let ready = Data("{\"version\":1,\"type\":\"local.binary_frame.ready\"}\n".utf8)
+        lock.lock(); defer { lock.unlock() }
+        guard !ended, appendLocked(Record(prefix: ready, payload: Data())) else { throw NodeError.capture_failed }
+        binaryFrames = true
+    }
     @discardableResult func send(_ message: [String: Any], session: String = "") -> Bool {
-        guard var prepared = Prepared(message, session: session) else { return false }
+        guard message["type"] as? String != "frame", var prepared = Prepared(message, session: session) else { return false }
         return enqueue(&prepared)
     }
     func enqueue(_ message: inout Prepared, rate: VideoRateController? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard !ended else { return false }
-        sequence += 1
-        message.data.append(contentsOf: ",\"seq\":\(sequence)".utf8)
+        let binary = binaryFrames && !message.payload.isEmpty
+        if binary && message.data.count != message.metadataSize {
+            message.data = Data(message.data.prefix(message.metadataSize))
+        }
+        message.data.append(contentsOf: ",\"seq\":\(sequence + 1)".utf8)
         if let id = rate?.sent() { message.data.append(contentsOf: ",\"frame_id\":\(id)".utf8) }
-        message.data.append(contentsOf: "}\n".utf8)
+        message.data.append(0x7d)
+        if binary {
+            guard message.data.count <= 65_536 else { return false }
+            var prefix = Data([0, 0x50, 0x46, 0x42])
+            for length in [message.data.count, message.payload.count] {
+                withUnsafeBytes(of: UInt32(length).bigEndian) { prefix.append(contentsOf: $0) }
+            }
+            prefix.append(message.data)
+            sequence += 1
+            return appendLocked(Record(prefix: prefix, payload: message.payload))
+        }
+        message.data.append(10)
         guard message.data.count <= wireLimit else { return false }
-        guard pending.count < 128, queuedBytes + message.data.count <= 32 * 1024 * 1024 else {
+        sequence += 1
+        return appendLocked(Record(prefix: message.data, payload: Data()))
+    }
+    private func appendLocked(_ record: Record) -> Bool {
+        guard pending.count < 128, queuedBytes + record.count <= 32 * 1024 * 1024 else {
             ended=true; pending.removeAll(); shutdown(fd, SHUT_RDWR); return false
         }
-        queuedBytes += message.data.count; pending.append(message.data)
+        queuedBytes += record.count; pending.append(record)
         if !writing { writing=true; writer.async { [self] in drain() } }
         return true
     }
@@ -85,31 +136,36 @@ final class Wire {
         while true {
             lock.lock()
             guard !ended, !pending.isEmpty else { pending.removeAll(); queuedBytes=0; writing=false; lock.unlock(); return }
-            let data=pending.removeFirst(); lock.unlock()
+            let record=pending.removeFirst(); lock.unlock()
             let deadline=ProcessInfo.processInfo.systemUptime+3
-            let success=data.withUnsafeBytes { bytes -> Bool in
-                var offset=0
-                while offset<bytes.count {
-                    if ProcessInfo.processInfo.systemUptime >= deadline { return false }
-                    let count=Darwin.send(fd,bytes.baseAddress!.advanced(by:offset),bytes.count-offset,MSG_DONTWAIT)
-                    if count>0 { offset+=count; continue }
-                    if count<0 && errno==EINTR { continue }
-                    if count<0 && (errno==EAGAIN || errno==EWOULDBLOCK) {
-                        var descriptor=pollfd(fd:fd,events:Int16(POLLOUT),revents:0)
-                        if poll(&descriptor,1,100)<0 && errno != EINTR { return false }
-                        continue
-                    }
-                    return false
-                }
-                return true
-            }
-            lock.lock(); queuedBytes-=data.count; lock.unlock()
+            let success = write(record.prefix, until: deadline) && write(record.payload, until: deadline)
+            lock.lock(); queuedBytes-=record.count; lock.unlock()
             if !success { finish() }
+        }
+    }
+    private func write(_ data: Data, until deadline: TimeInterval) -> Bool {
+        data.withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                if ProcessInfo.processInfo.systemUptime >= deadline { return false }
+                let count = Darwin.send(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset, MSG_DONTWAIT)
+                if count > 0 { offset += count; continue }
+                if count < 0 && errno == EINTR { continue }
+                if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    if poll(&descriptor, 1, 100) < 0 && errno != EINTR { return false }
+                    continue
+                }
+                return false
+            }
+            return true
         }
     }
     func read() throws -> [String: Any]? {
         var scanned = 0
+        var deadline = ProcessInfo.processInfo.systemUptime + 15
         while true {
+            guard buffer.first != 0 else { throw NodeError.invalid_request }
             if let index = buffer.dropFirst(scanned).firstIndex(of: 10) {
                 let line = buffer.prefix(upTo: index); buffer.removeSubrange(...index)
                 guard line.count <= wireLimit,
@@ -117,16 +173,30 @@ final class Wire {
                       let version=body["version"] as? NSNumber,CFGetTypeID(version) != CFBooleanGetTypeID(),version.stringValue == "1",
                       let type = body["type"] as? String,
                       line.count <= 65536 || type == "clipboard.inline.paste" else { throw NodeError.invalid_request }
+                // Neither scalar in this exact two-field handshake can contain
+                // a colon. Foundation otherwise hides duplicate object keys.
+                if type == "local.binary_frame.enable" && (body.count != 2 || line.lazy.filter({ $0 == 0x3a }).count != 2) {
+                    throw NodeError.invalid_request
+                }
                 return body
             }
             guard buffer.count < wireLimit else { throw NodeError.invalid_request }
             // Large clipboard lines arrive in chunks; each byte only needs to
             // be searched once. A new read() starts at any buffered next line.
             scanned = buffer.count
+            if !buffer.isEmpty {
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { throw NodeError.invalid_request }
+                var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let result = poll(&descriptor, 1, Int32(ceil(remaining * 1000)))
+                if result < 0 && errno == EINTR { continue }
+                guard result > 0 else { throw NodeError.invalid_request }
+            }
             var bytes = [UInt8](repeating: 0, count: 65536)
             let count = Darwin.read(fd, &bytes, bytes.count)
             if count == 0 { if buffer.isEmpty { return nil }; throw NodeError.invalid_request }
             if count < 0 { if errno == EINTR { continue }; return nil }
+            if buffer.isEmpty { deadline = ProcessInfo.processInfo.systemUptime + 15 }
             buffer.append(contentsOf: bytes.prefix(count))
         }
     }

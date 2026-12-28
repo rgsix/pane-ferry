@@ -59,7 +59,7 @@ final class Client {
                 DispatchQueue.global().async {
                     do {
                         guard let hello=try wire.read(),hello["type"] as? String == "hello",hello.count==2 else { throw NodeError.invalid_request }
-                        var capabilities = ["native.h264","video.keyframe","video.qos","node.info","platform.macos","input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list","app.discovery","window.list"]
+                        var capabilities = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos","input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list","app.discovery","window.list"]
                         if ScreenExtension.available {
                             capabilities += ["display.extension.source.v1", "display.extension.feedback.v1",
                                              "display.extension.resume.v1"]
@@ -188,6 +188,10 @@ final class Client {
     }
     func handle(_ request:[String:Any],_ client:Client) async throws {
         guard let type=request["type"] as? String else { throw NodeError.invalid_request }
+        if type == "local.binary_frame.enable" {
+            try client.wire.enableBinaryFrames(request)
+            return
+        }
         // Strict request schema. Protocol extensions are negotiated, not silently
         // treated as input or executable/path arguments.
         let schemas:[String:Set<String>] = [

@@ -50,7 +50,8 @@ import Darwin
         precondition(socketpair(AF_UNIX,SOCK_STREAM,0,&sockets)==0)
         let blocked=Wire(sockets[0])
         let started=ProcessInfo.processInfo.systemUptime
-        precondition(blocked.send(["type":"frame","data":String(repeating:"a",count:2*1024*1024)]))
+        var large = blocked.prepareFrame(["type":"frame"], session: "test", payload: Data(repeating: 1, count: 2*1024*1024))!
+        precondition(blocked.enqueue(&large))
         // The peer intentionally never reads; a second control send and finish
         // must not wait for the socket's three-second write timeout.
         precondition(blocked.send(["type":"window.destroyed","window_id":1]))
@@ -59,11 +60,27 @@ import Darwin
         Darwin.close(sockets[1])
         precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
         let sender = Wire(sockets[0]), receiver = Wire(sockets[1])
+        for invalid: [String: Any] in [
+            ["type":"local.binary_frame.enable"], ["type":"local.binary_frame.enable","version":true],
+            ["type":"local.binary_frame.enable","version":2], ["type":"local.binary_frame.enable","version":1,"seq":0],
+            ["type":"local.binary_frame.enable","version":1,"session_id":"test"]
+        ] {
+            do { try sender.enableBinaryFrames(invalid); fatalError("invalid upgrade accepted") }
+            catch NodeError.invalid_request {}
+        }
+        do {
+            _ = try readRequest(#"{"type":"local.binary_frame.enable","version":2,"version":1}"#)
+            fatalError("duplicate enable fields accepted")
+        } catch NodeError.invalid_request {}
+        precondition(!sender.usesBinaryFrames)
+        let payload = Data([0, 10, 255, 0, 0x50, 0x46, 0x42])
+        precondition(sender.prepareFrame(["type":"frame"], session:"test", payload:Data()) == nil)
+        precondition(sender.prepareFrame(["type":"frame","data":"AA=="], session:"test", payload:payload) == nil)
         let sharedRate = VideoRateController()
         sharedRate.configure(cap: 60, feedback: true)
         DispatchQueue.concurrentPerform(iterations: 48) { i in
             if i.isMultiple(of: 2) {
-                var frame = Wire.Prepared(["type":"frame", "data":"a/b+c="], session: "test")!
+                var frame = sender.prepareFrame(["type":"frame"], session: "test", payload: payload)!
                 precondition(sender.enqueue(&frame, rate: sharedRate))
             } else {
                 precondition(sender.send(["type":"window.metadata","seq":999], session: "test"))
@@ -75,10 +92,11 @@ import Darwin
             precondition(message["seq"] as? Int == expected && message["session_id"] as? String == "test")
             if message["type"] as? String == "frame" {
                 frameCount += 1
-                precondition(message["frame_id"] as? Int == frameCount && message["data"] as? String == "a/b+c=")
+                precondition(message["frame_id"] as? Int == frameCount && message["data"] as? String == payload.base64EncodedString())
             }
         }
         precondition(frameCount == 24)
+        print("PASS: strict binary enable and legacy JSON/Base64 until negotiated")
         sender.finish(); receiver.finish()
         let identity=ProcessIdentity.read(getpid())!.identity
         precondition(identity.current && identity.descends(from:identity))

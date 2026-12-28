@@ -218,85 +218,64 @@ final class RWPTransport {
         DispatchQueue.main.async { [weak self] in self?.onReadable?() }
     }
     private func readLoop() {
-        var buffer = Data()
-        var read = 0, scanned = 0
+        var reader = RWPMessageReader(output.fileHandleForReading)
         var videoPixels: [UInt32: Int] = [:]
         var members=Set<UInt32>()
         do {
             while true {
                 lock.lock(); let stop = closed; lock.unlock(); if stop { break }
-                let chunk = try readPipeChunk(from: output.fileHandleForReading)
-                if chunk.isEmpty { break }
-                buffer.append(chunk)
-                // Each byte is searched once, even for multi-megabyte video lines.
-                while let newline = buffer[scanned...].firstIndex(of: 10) {
-                    guard newline - read <= maximumLine else { throw HostError.message("协议消息过大") }
-                    let line = buffer[read..<newline]
-                    read = newline + 1
-                    scanned = read
-                    if line.isEmpty { continue }
-                    guard let object = try JSONSerialization.jsonObject(with: line) as? [String: Any],
-                          object["type"] is String,
-                          unsignedInteger(object["version"]) == 1 else { throw HostError.message("RWP 协议格式或版本错误") }
-                    let allowedTypes: Set<String> = ["hello", "error", "video.ready", "video.activity.changed", "input.authorization", "session.started", "session.snapshot", "session.exited", "window.created", "window.metadata", "window.destroyed", "frame", "clipboard.data", "clipboard.bundle", "clipboard.click.result"]
-                    guard allowedTypes.contains(object["type"] as? String ?? "") else { throw HostError.message("未知 RWP 消息类型") }
-                    let eventType=object["type"] as? String ?? ""
-                    if eventType == "session.snapshot" || eventType == "session.exited" {
-                        members=Set((object["windows"] as? [[String:Any]] ?? []).compactMap { unsignedInteger($0["window_id"]).flatMap { $0 <= UInt32.max ? UInt32($0):nil } })
-                    }
-                    if let number=unsignedInteger(object["window_id"]), number<=UInt32.max {
-                        let id=UInt32(number)
-                        if eventType == "window.created" { members.insert(id) }
-                        if eventType == "window.destroyed" { members.remove(id) }
-                        if eventType == "frame" && !members.contains(id) { continue }
-                    }
-                    invalidateDecode(for: object)
-                    if ["session.snapshot", "session.exited"].contains(eventType) { videoPixels.removeAll() }
-                    if object["type"] as? String == "window.destroyed" ||
-                        (object["type"] as? String == "window.metadata" && (object["visible"] as? Bool) == false),
-                        let id = unsignedInteger(object["window_id"]), id <= UInt32.max {
-                        videoPixels.removeValue(forKey: UInt32(id))
-                    }
-                    if object["type"] as? String == "frame" {
-                        guard let w = object["width"] as? Int, let h = object["height"] as? Int,
-                              w > 0, h > 0, w <= 4096, h <= 4096, w * h <= maximumPixels
-                        else { throw HostError.message("无效或过大的视频尺寸") }
-                        guard object["codec"] as? String == "h264",
-                              let id = unsignedInteger(object["window_id"]), id <= UInt32.max,
-                                  let stream = unsignedInteger(object["stream_id"]), stream > 0,
-                                  let ew = object["encoded_width"] as? Int, let eh = object["encoded_height"] as? Int,
-                                  let encoded = object["data"] as? String, let data = Data(base64Encoded: encoded),
-                                  data.count <= 12 * 1024 * 1024 else { throw HostError.message("无效 H.264 帧") }
-                        guard let color = VideoColor(rawValue: object["color"] as? String ?? "420") else { throw VideoDecodeError.invalidFrame }
-                        let expected = try color.dimensions(width: w, height: h)
-                        guard ew == expected.0, eh == expected.1 else { throw VideoDecodeError.invalidFrame }
-                        let windowID = UInt32(id)
-                        guard videoPixels.filter({ $0.key != windowID }).values.reduce(0, +) + ew * eh <= 16_000_000 else {
-                            throw HostError.message("视频解码像素总量超限")
-                        }
-                        videoPixels[windowID] = ew * eh
-                        lock.lock(); let generation = decodeMembers[windowID]; lock.unlock()
-                        guard let generation else { continue }
-                        var lightweight = object; lightweight.removeValue(forKey: "data")
-                        lightweight["received_ns"] = DispatchTime.now().uptimeNanoseconds
-                        try decodeQueue.submit(VideoDecodeQueue.Job(window: windowID, generation: generation, stream: stream,
-                            width: w, height: h, encodedWidth: ew, encodedHeight: eh, data: data, object: lightweight))
-                    } else {
-                        try enqueue(Incoming(object: object, image: nil))
-                    }
+                guard let (object, payload) = try reader.next(enableBinaryFrames: {
+                    send(["type": "local.binary_frame.enable"])
+                }) else { break }
+                let allowedTypes: Set<String> = ["hello", "error", "video.ready", "video.activity.changed", "input.authorization", "session.started", "session.snapshot", "session.exited", "window.created", "window.metadata", "window.destroyed", "frame", "clipboard.data", "clipboard.bundle", "clipboard.click.result"]
+                guard allowedTypes.contains(object["type"] as? String ?? "") else { throw HostError.message("未知 RWP 消息类型") }
+                let eventType=object["type"] as? String ?? ""
+                if eventType == "session.snapshot" || eventType == "session.exited" {
+                    members=Set((object["windows"] as? [[String:Any]] ?? []).compactMap { unsignedInteger($0["window_id"]).flatMap { $0 <= UInt32.max ? UInt32($0):nil } })
                 }
-                scanned = buffer.endIndex
-                guard scanned - read <= maximumLine else { throw HostError.message("协议消息未终止或过大") }
-                if read == scanned {
-                    buffer.removeAll(keepingCapacity: true)
-                    read = 0; scanned = 0
-                } else if read >= 65_536 {
-                    buffer = Data(buffer[read...])
-                    scanned -= read; read = 0
+                if let number=unsignedInteger(object["window_id"]), number<=UInt32.max {
+                    let id=UInt32(number)
+                    if eventType == "window.created" { members.insert(id) }
+                    if eventType == "window.destroyed" { members.remove(id) }
+                    if eventType == "frame" && !members.contains(id) { continue }
+                }
+                invalidateDecode(for: object)
+                if ["session.snapshot", "session.exited"].contains(eventType) { videoPixels.removeAll() }
+                if object["type"] as? String == "window.destroyed" ||
+                    (object["type"] as? String == "window.metadata" && (object["visible"] as? Bool) == false),
+                    let id = unsignedInteger(object["window_id"]), id <= UInt32.max {
+                    videoPixels.removeValue(forKey: UInt32(id))
+                }
+                if object["type"] as? String == "frame" {
+                    guard let w = object["width"] as? Int, let h = object["height"] as? Int,
+                          w > 0, h > 0, w <= 4096, h <= 4096, w * h <= maximumPixels
+                    else { throw HostError.message("无效或过大的视频尺寸") }
+                    guard object["codec"] as? String == "h264",
+                          let id = unsignedInteger(object["window_id"]), id <= UInt32.max,
+                              let stream = unsignedInteger(object["stream_id"]), stream > 0,
+                              let ew = object["encoded_width"] as? Int, let eh = object["encoded_height"] as? Int,
+                              let data = payload ?? (object["data"] as? String).flatMap({ Data(base64Encoded: $0) }),
+                              data.count <= 12 * 1024 * 1024 else { throw HostError.message("无效 H.264 帧") }
+                    guard let color = VideoColor(rawValue: object["color"] as? String ?? "420") else { throw VideoDecodeError.invalidFrame }
+                    let expected = try color.dimensions(width: w, height: h)
+                    guard ew == expected.0, eh == expected.1 else { throw VideoDecodeError.invalidFrame }
+                    let windowID = UInt32(id)
+                    guard videoPixels.filter({ $0.key != windowID }).values.reduce(0, +) + ew * eh <= 16_000_000 else {
+                        throw HostError.message("视频解码像素总量超限")
+                    }
+                    videoPixels[windowID] = ew * eh
+                    lock.lock(); let generation = decodeMembers[windowID]; lock.unlock()
+                    guard let generation else { continue }
+                    var lightweight = object; lightweight.removeValue(forKey: "data")
+                    lightweight["received_ns"] = DispatchTime.now().uptimeNanoseconds
+                    try decodeQueue.submit(VideoDecodeQueue.Job(window: windowID, generation: generation, stream: stream,
+                        width: w, height: h, encodedWidth: ew, encodedHeight: eh, data: data, object: lightweight))
+                } else {
+                    try enqueue(Incoming(object: object, image: nil))
                 }
             }
-            // A network interruption may truncate the final frame. Resume from
-            // a fresh snapshot instead of treating that as a protocol upgrade.
+        } catch let error as POSIXError where error.code == .ECONNRESET {
+            fail("设备连接已中断，请重新连接。")
         } catch { fail("RWP 数据读取失败，已停止接收。请检查版本和连接。", retryable: false) }
         disconnect()
     }

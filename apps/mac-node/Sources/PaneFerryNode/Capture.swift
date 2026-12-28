@@ -237,8 +237,8 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let sending = ProcessInfo.processInfo.systemUptime
         let frame: [String:Any] = ["type":"frame","window_id":windowID,"geometry_revision":info.revision,"codec":"h264",
             "width":info.width,"height":info.height,"encoded_width":info.width+info.width%2,"encoded_height":info.height+info.height%2,
-            "stream_id":info.stream,"key_frame":keyframe,"data":result.base64EncodedString()]
-        guard var prepared = Wire.Prepared(frame, session: session) else { reportFailure(); return }
+            "stream_id":info.stream,"key_frame":keyframe]
+        guard var prepared = wire.prepareFrame(frame, session: session, payload: result) else { reportFailure(); return }
         // Atomically order the final enqueue against stop/window.destroyed.
         let sent = rawLock.withLock { !stopped && wire.enqueue(&prepared, rate: rate) }
         if sent { timing?.submitted(since: sending) }

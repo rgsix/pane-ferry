@@ -1,7 +1,74 @@
 import AppKit
 
 @main struct TransportAsyncVideoSmoke {
+    static func checkLocalFrames() throws {
+        let hello = Data("{\"version\":1,\"type\":\"hello\",\"capabilities\":[\"local.binary_frame.v1\"]}\n".utf8)
+        let ready = Data("{\"version\":1,\"type\":\"local.binary_frame.ready\"}\n".utf8)
+        let control = Data("{\"version\":1,\"type\":\"video.ready\"}\n".utf8)
+        func header(_ meta: Int, _ size: Int) -> Data {
+            var data = Data([0, 0x50, 0x46, 0x42])
+            for n in [meta, size] { withUnsafeBytes(of: UInt32(n).bigEndian) { data.append(contentsOf:$0) } }
+            return data
+        }
+        let meta = Data(#"{"version":1,"type":"frame","seq":2,"extra":{"text":"\":{,}"}}"#.utf8)
+        let payload = Data([0,10,255,0,0x50,0x46,0x42]) + Data(repeating: 10, count: 256 * 1024)
+        let bytes = hello + ready + header(meta.count, payload.count) + meta + payload + control
+        let pipe = Pipe()
+        DispatchQueue.global().async {
+            let out = pipe.fileHandleForWriting
+            try! out.write(contentsOf: bytes.prefix(hello.count + ready.count - 1))
+            try! out.write(contentsOf: bytes.dropFirst(hello.count + ready.count - 1))
+            try! out.close()
+        }
+        var reader = RWPMessageReader(pipe.fileHandleForReading)
+        var enables = 0
+        let greeting = try reader.next { enables += 1 }!
+        precondition(greeting.object["type"] as? String == "hello" && enables == 1 && reader.binaryFramesEnabled)
+        let frame = try reader.next { fatalError("duplicate enable") }!
+        precondition(frame.payload == payload && frame.object["seq"] as? Int == 2)
+        let after = try reader.next { fatalError("duplicate enable") }!
+        precondition(after.payload == nil && after.object["type"] as? String == "video.ready")
+
+        func reject(_ data: Data) throws {
+            let pipe = Pipe()
+            try pipe.fileHandleForWriting.write(contentsOf: data)
+            try pipe.fileHandleForWriting.close()
+            var reader = RWPMessageReader(pipe.fileHandleForReading)
+            do {
+                while try reader.next(enableBinaryFrames: {}) != nil {}
+                fatalError("invalid local message accepted")
+            } catch HostError.message {}
+            // An EOF error here would mean we tried to read the missing body
+            // instead of rejecting its invalid header or metadata first.
+        }
+        try reject(Data([0]))
+        try reject(hello + Data([0]))
+        try reject(ready)
+        try reject(hello + ready + ready)
+        for invalid in [
+            #"{"version":2,"type":"local.binary_frame.ready"}"#,
+            #"{"version":true,"type":"local.binary_frame.ready"}"#,
+            #"{"version":1,"type":"local.binary_frame.ready","seq":2}"#,
+            #"{"version":1,"type":"local.binary_frame.ready","version":1}"#
+        ] { try reject(hello + Data((invalid + "\n").utf8)) }
+        var badMagic = header(1, 1)
+        badMagic[3] ^= 1
+        for bad in [badMagic, header(0,1), header(65_537,1), header(1,0), header(1,12 * 1024 * 1024 + 1)] {
+            try reject(hello + ready + bad)
+        }
+        for invalid in [
+            "[]", #"{"version":2,"type":"frame"}"#, #"{"version":1,"type":"hello"}"#,
+            #"{"version":1,"type":"frame",}"#,
+            #"{"version":1,"type":"frame","data":null}"#, #"{"version":1,"type":"frame","png":""}"#,
+            #"{"version":1,"type":"frame","seq":1,"\u0073eq":2}"#
+        ] {
+            let body = Data(invalid.utf8)
+            try reject(hello + ready + header(body.count, 12 * 1024 * 1024) + body)
+        }
+        print("PASS: ready boundary, exact raw payload, control after frame and early rejection of invalid local framing")
+    }
     static func main() throws {
+        try checkLocalFrames()
         let directory = URL(fileURLWithPath: CommandLine.arguments[1])
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
         let host = RWPTransport(decode: { job in

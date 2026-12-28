@@ -3,6 +3,29 @@ import CoreVideo
 import CoreMedia
 import Darwin
 @main struct MacEncoderGenerationSmoke {
+    static func binaryFrame(_ fd: Int32, seq: Int, frameID: Int) throws -> Data {
+        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        func read(_ count: Int) throws -> Data {
+            var result = Data()
+            while result.count < count {
+                guard let bytes = try input.read(upToCount: count - result.count), !bytes.isEmpty else {
+                    fatalError("truncated binary frame")
+                }
+                result.append(bytes)
+            }
+            return result
+        }
+        let header = try read(12)
+        precondition(header.starts(with: [0, 0x50, 0x46, 0x42]))
+        let meta = header[4..<8].reduce(0) { $0 * 256 + Int($1) }
+        let size = header[8..<12].reduce(0) { $0 * 256 + Int($1) }
+        precondition((1...65_536).contains(meta) && (1...12 * 1024 * 1024).contains(size))
+        let object = try JSONSerialization.jsonObject(with: read(meta)) as! [String: Any]
+        precondition(object["type"] as? String == "frame" && object["version"] as? Int == 1)
+        precondition(object["seq"] as? Int == seq && object["frame_id"] as? Int == frameID)
+        precondition(object["session_id"] as? String == "test" && object["data"] == nil && object["png"] == nil)
+        return try read(size)
+    }
     static func checkBlockLayout() {
         let avcc: [UInt8] = [0,0,0,2,0x65,0x42,0,0,0,1,0x41]
         for chunks in [[avcc], [Array(avcc.prefix(3)), Array(avcc.dropFirst(3))]] {
@@ -45,6 +68,7 @@ import Darwin
         capture.encode(image!)
         let first=try reader.read()!
         precondition(first["key_frame"] as? Bool == true)
+        precondition(Data(base64Encoded: first["data"] as! String)!.starts(with: [0,0,0,1]))
         // 639 and 640 have identical padded codec dimensions. Revision still
         // needs a new independent stream for receiver decoder replacement.
         try await capture.update(width:640,height:480,revision:2)
@@ -56,6 +80,27 @@ import Darwin
         capture.encode(image!)
         let third=try reader.read()!
         precondition((third["stream_id"] as! NSNumber) == (second["stream_id"] as! NSNumber))
+        let payload = Data([0, 10, 255, 123, 0, 0x50, 0x46, 0x42])
+        var prepared = writer.prepareFrame(["type":"frame"], session:"test", payload:payload)!
+        func upgrade() throws {
+            try writer.enableBinaryFrames(["version":1,"type":"local.binary_frame.enable"])
+            let ready = try reader.read()!
+            precondition(ready.count == 2 && ready["type"] as? String == "local.binary_frame.ready")
+            precondition(writer.usesBinaryFrames && !reader.usesBinaryFrames)
+        }
+        try upgrade()
+        rate.configure(cap:60,feedback:true)
+        precondition(writer.enqueue(&prepared, rate:rate))
+        let raced = try binaryFrame(reader.fd, seq:4, frameID:1)
+        precondition(raced == payload, "an upgrade during frame preparation must win at enqueue")
+        try upgrade()
+        capture.encode(image!)
+        let raw = try binaryFrame(reader.fd, seq:5, frameID:2)
+        precondition(raw.starts(with:[0,0,0,1]))
+        precondition(writer.send(["type":"window.destroyed","window_id":1]))
+        let after = try reader.read()!
+        precondition(after["seq"] as? Int == 6)
+        print("PASS: ordered ready without seq, upgrade during preparation and raw VideoToolbox output")
         capture.stop(); writer.finish(); reader.finish()
         print("PASS actual VideoToolbox IDR generation across odd/even equal padded dimensions")
 
