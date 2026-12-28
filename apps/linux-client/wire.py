@@ -6,11 +6,37 @@ import socket
 import select
 import time
 import stat
+import struct
 import threading
 import uuid
 
 STATE = Path.home() / '.local/state/lan-remoteapp'
 LIMIT = 16 * 1024 * 1024
+LOCAL_FRAME_HEADER = struct.Struct('>4sII')
+MAX_FRAME_META = 65_536
+MAX_FRAME_PAYLOAD = 12 * 1024 * 1024
+
+
+def _unique_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError('duplicate_field')
+    return value
+
+
+def _invalid_constant(_):
+    raise ValueError('invalid_message')
+
+
+def _event(data):
+    try:
+        value = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_object,
+                           parse_constant=_invalid_constant)
+    except RecursionError as error:
+        raise ValueError('invalid_message') from error
+    if not isinstance(value, dict) or type(value.get('version')) is not int or value['version'] != 1:
+        raise ValueError('protocol_version')
+    return value
 
 
 def private(path):
@@ -93,32 +119,79 @@ class Wire:
                 if not count: raise EOFError('connection_lost')
                 remaining = remaining[count:]
 
-    def read(self, timeout=None):
-        # A quiet desktop has no frames. Bound requests and partial messages,
-        # not the lifetime of an idle streaming connection.
+    def negotiate_binary_frames(self, hello=None):
+        capabilities = self.capabilities if hello is None else hello.get('capabilities', [])
+        if not isinstance(capabilities, list) or 'local.binary_frame.v1' not in capabilities:
+            return False
+        self.send(type='local.binary_frame.enable')
+        ready, _ = self._read_packet(15, False)
+        if ready != {'version': 1, 'type': 'local.binary_frame.ready'}:
+            raise ValueError('invalid_binary_ready')
+        return True
+
+    def _receive(self, count, deadline):
+        while True:
+            wait = deadline - time.monotonic() if deadline is not None else None
+            if wait is not None and wait <= 0: raise TimeoutError('connection_lost')
+            if not select.select([self.socket], [], [], wait)[0]: raise TimeoutError('connection_lost')
+            try: chunk = self.socket.recv(min(65536, count))
+            except BlockingIOError: continue
+            if not chunk: raise EOFError('connection_lost')
+            self._received_at = time.monotonic()
+            self.buffer.extend(chunk)
+            return
+
+    def _take(self, count, deadline):
+        while len(self.buffer) < count:
+            self._receive(count - len(self.buffer), deadline)
+        with memoryview(self.buffer) as view:
+            data = bytes(view[:count])
+        del self.buffer[:count]
+        return data
+
+    def _read_packet(self, timeout, binary_active):
+        # A quiet desktop can be idle indefinitely. A prefetched next record
+        # starts at the read that delivered it, even across the ready newline.
         deadline = time.monotonic() + timeout if timeout is not None else None
-        partial_deadline = time.monotonic() + 15 if self.buffer else None
+        if not self.buffer:
+            self._receive(LOCAL_FRAME_HEADER.size, deadline)
+        partial = getattr(self, '_received_at', time.monotonic()) + 15
+        deadline = partial if deadline is None else min(deadline, partial)
+        if self.buffer[0] == 0:
+            if not binary_active:
+                raise ValueError('binary_frame_not_negotiated')
+            header = self._take(LOCAL_FRAME_HEADER.size, deadline)
+            magic, meta_len, payload_len = LOCAL_FRAME_HEADER.unpack(header)
+            if (magic != b'\0PFB' or not 1 <= meta_len <= MAX_FRAME_META
+                    or not 1 <= payload_len <= MAX_FRAME_PAYLOAD):
+                raise ValueError('invalid_frame_header')
+            meta = _event(self._take(meta_len, deadline))
+            if meta.get('type') != 'frame' or 'data' in meta or 'png' in meta:
+                raise ValueError('invalid_frame_metadata')
+            return meta, self._take(payload_len, deadline)
+
         scanned = 0
         while True:
             newline = self.buffer.find(b'\n', scanned)
             if newline >= 0:
                 if newline >= LIMIT: raise ValueError('invalid_message')
-                line = bytes(self.buffer[:newline]); del self.buffer[:newline + 1]
-                value = json.loads(line)
-                if not isinstance(value, dict) or value.get('version') != 1:
-                    raise ValueError('protocol_version')
-                return value
+                line = self._take(newline, deadline)
+                del self.buffer[:1]
+                return _event(line), None
             scanned = len(self.buffer)
             if scanned >= LIMIT: raise ValueError('invalid_message')
-            limits = [limit for limit in (deadline, partial_deadline) if limit is not None]
-            wait = min(limits) - time.monotonic() if limits else None
-            if wait is not None and wait <= 0: raise TimeoutError('connection_lost')
-            if not select.select([self.socket], [], [], wait)[0]: raise TimeoutError('connection_lost')
-            try: chunk = self.socket.recv(min(65536, LIMIT - len(self.buffer)))
-            except BlockingIOError: continue
-            if not chunk: raise EOFError('connection_lost')
-            if partial_deadline is None: partial_deadline = time.monotonic() + 15
-            self.buffer.extend(chunk)
+            self._receive(LIMIT - scanned, deadline)
+
+    def read_message(self, timeout=None, binary_active=False):
+        event, payload = self._read_packet(timeout, binary_active)
+        if event.get('type') in ('local.binary_frame.ready', 'local.binary_frame.enable'):
+            raise ValueError('unexpected_handshake')
+        if binary_active and event.get('type') == 'frame' and payload is None:
+            raise ValueError('expected_binary_frame')
+        return event, payload
+
+    def read(self, timeout=None):
+        return self.read_message(timeout=timeout)[0]
 
     def until(self, kind):
         deadline = time.monotonic() + 15

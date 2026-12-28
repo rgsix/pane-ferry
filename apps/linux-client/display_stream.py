@@ -66,7 +66,7 @@ class DisplayFeedback:
                 return
 
 
-def receive_display(wire, offer, stopped, open_video, *, resume=None):
+def receive_display(wire, offer, stopped, open_video, *, resume=None, binary_active=False):
     if 'display.extension.source.v1' not in wire.capabilities:
         raise ValueError('display_extension_unavailable')
     # Earlier sources advertised video.qos for application windows only.
@@ -96,7 +96,7 @@ def receive_display(wire, offer, stopped, open_video, *, resume=None):
     try:
         video = open_video(feedback)
         while not stopped.is_set():
-            event = wire.read()
+            event, payload = wire.read_message(binary_active=binary_active)
             if event.get('session_id') != offer:
                 raise ValueError('wrong_session')
             kind = event.get('type')
@@ -114,7 +114,7 @@ def receive_display(wire, offer, stopped, open_video, *, resume=None):
                     or type(event.get('stream_id')) is not int or not 0 < event['stream_id'] < 2**64
                     or type(event.get('key_frame')) is not bool):
                 raise ValueError('invalid_extension_frame')
-            video.push(event)
+            video.push(event, payload)
     finally:
         if feedback is not None:
             feedback.close()

@@ -105,10 +105,13 @@ with tempfile.TemporaryDirectory(prefix='rwn-routes-', dir='/tmp') as temporary:
         # Keep the B -> A application connection open while A receives B's
         # display stream. Only the H.264 decoder is replaced in this fixture.
         display_wire = wire.Wire('quic:' + ids[1])
+        binary_active = display_wire.negotiate_binary_frames()
+        assert binary_active
         delivered = []
         class FrameSink:
-            def push(self, frame):
-                delivered.append(frame['data'])
+            def push(self, frame, payload):
+                assert 'data' not in frame and 'png' not in frame
+                delivered.append(payload)
                 bridge.stdin.write(b'{"type":"input.key.logical","version":1,"window_id":2,"key":"F9","pressed":true}\n')
                 bridge.stdin.flush()
                 assert json.loads(bridge.stdout.readline())['type'] == 'input.key.logical'
@@ -120,13 +123,13 @@ with tempfile.TemporaryDirectory(prefix='rwn-routes-', dir='/tmp') as temporary:
         previous = signal.signal(signal.SIGALRM, timeout)
         try:
             signal.alarm(15)
-            receive_display(display_wire, offer, threading.Event(), lambda _: FrameSink())
+            receive_display(display_wire, offer, threading.Event(), lambda _: FrameSink(), binary_active=binary_active)
         finally:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, previous)
             display_wire.close()
-        assert delivered == ['AAAAAWWI']
-        print('PASS paired display attach, independent reverse application input, media frame and release over QUIC')
+        assert delivered == [b'\0\0\0\1\x65\x88']
+        print('PASS paired display attach, reverse application input, raw local frame from a legacy source and release over QUIC')
         manage(directories[0], op='revoke', device_id=ids[1])
         bridge.wait(timeout=5)  # Parent intentionally still holds stdin open.
         bridge.stdin.close(); bridge.stdout.close()

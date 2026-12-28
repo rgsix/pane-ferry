@@ -7,6 +7,7 @@ sys.path.insert(0, str(root / 'apps/linux-client'))
 import wire, clipboard
 from display_stream import DisplayFeedback, DisplayResume, receive_display
 import os
+import queue
 import tempfile
 import threading
 import time
@@ -58,7 +59,7 @@ for announcement, sample in [
 ]:
     stream = Mock(capabilities=['display.extension.source.v1'])
     stream.until.side_effect = [{'codec':'h264'}, announcement]
-    stream.read.side_effect = [sample, dict(type='session.exited', session_id='offer')]
+    stream.read_message.side_effect = [(sample, None), (dict(type='session.exited', session_id='offer'), None)]
     decoder = Mock()
     try: receive_display(stream, 'offer', Event(), lambda _: decoder)
     except ValueError: pass
@@ -70,7 +71,7 @@ for extras, expected in [([], False), (['video.qos'], False),
                          (['video.qos', 'display.extension.feedback.v1'], True)]:
     stream = Mock(capabilities=['display.extension.source.v1', *extras])
     stream.until.side_effect = [{'codec':'h264'}, snapshot]
-    stream.read.return_value = dict(type='session.exited', session_id='offer')
+    stream.read_message.return_value = (dict(type='session.exited', session_id='offer'), None)
     opened = []
     receive_display(stream, 'offer', Event(), lambda writer: opened.append(writer) or Mock())
     enable = stream.send.call_args_list[0].kwargs
@@ -84,14 +85,14 @@ for extras, expected in [([], False), (['video.qos'], False),
 resume = DisplayResume()
 legacy = Mock(capabilities=['display.extension.source.v1'])
 legacy.until.side_effect = [{'codec':'h264'}, snapshot]
-legacy.read.return_value = dict(type='session.exited', session_id='offer')
+legacy.read_message.return_value = (dict(type='session.exited', session_id='offer'), None)
 receive_display(legacy, 'offer', Event(), lambda _: Mock(), resume=resume)
 assert legacy.send.call_args_list[1].kwargs == dict(type='display.extension.attach', offer='offer')
 assert resume.release_fields() == {}
 for attempt in (1, 2):
     stream = Mock(capabilities=['display.extension.source.v1', 'display.extension.resume.v1'])
     stream.until.side_effect = [{'codec':'h264'}, EOFError() if attempt == 1 else snapshot]
-    stream.read.return_value = dict(type='session.exited', session_id='offer')
+    stream.read_message.return_value = (dict(type='session.exited', session_id='offer'), None)
     try: receive_display(stream, 'offer', Event(), lambda _: Mock(), resume=resume)
     except EOFError: assert attempt == 1
     assert stream.send.call_args_list[1].kwargs == dict(type='display.extension.attach', offer='offer',
@@ -127,11 +128,12 @@ for error in (TimeoutError, EOFError, BrokenPipeError, ValueError):
     interrupted = Event()
     stream = Mock(capabilities=['display.extension.source.v1', 'video.qos', 'display.extension.feedback.v1'])
     stream.until.side_effect = [{'codec':'h264'}, snapshot]
-    stream.read.side_effect = [frame, frame, dict(type='session.exited', session_id='offer')]
+    stream.read_message.side_effect = [(frame, None), (frame, None), (dict(type='session.exited', session_id='offer'), None)]
     stream.interrupt.side_effect = interrupted.set
     stream.send.side_effect = [None, None, error('connection_lost')]
     def open_sink(writer):
-        def push(_):
+        def push(_, payload):
+            assert payload is None
             writer.painted(1)
             assert interrupted.wait(2)
             writer.painted(2)
@@ -140,7 +142,7 @@ for error in (TimeoutError, EOFError, BrokenPipeError, ValueError):
     except ConnectionError: pass
     else: raise AssertionError('feedback failure did not request reattachment')
     stream.interrupt.assert_called_once_with()
-    assert stream.send.call_count == 3 and stream.read.call_count == 2
+    assert stream.send.call_count == 3 and stream.read_message.call_count == 2
 print('PASS failed extension feedback interrupts only its own stream and discards buffered frames')
 print('PASS coded size, DPB, absent SPS, external clipboard owner, shared terminal-error policy')
 print('PASS extension receiver rejects unrelated sessions, modes, extra surfaces and stale geometry')
@@ -162,6 +164,15 @@ video = namespace['Video'](lambda _pixels, frame_id: pictures.append(frame_id))
 video.source.emit.return_value = gst.FlowReturn.OK
 event = dict(stream_id=1, width=16, height=16, encoded_width=16, encoded_height=16,
              data=base64.b64encode(access), key_frame=True)
+raw_event = {key: value for key, value in event.items() if key != 'data'}
+with patch.object(base64, 'b64decode', side_effect=AssertionError('binary payload decoded as Base64')):
+    video.push(raw_event, access)
+    assert gst.Buffer.new_wrapped.call_args.args[0] is access
+    for invalid in [b'', b'not Annex B', bytearray(access), sps(32,16) + b'\0\0\1\x65idr']:
+        try: video.push(raw_event, invalid)
+        except ValueError: pass
+        else: raise AssertionError('invalid raw H.264 payload accepted')
+print('PASS binary access units skip Base64 and preserve Annex B, SPS and byte type checks')
 def submit(stream, frame_id):
     video.push(dict(event, stream_id=stream, frame_id=frame_id))
     return video.source.emit.call_args.args[1].pts
@@ -229,6 +240,45 @@ receiver.close()
 receiver.wire.interrupt.assert_called_once_with()
 receiver.wire.close.assert_not_called()
 print('PASS GTK membership snapshot, stale dispatch rejection and screen owner-only fd close')
+
+# Execute both production receiver loops without Gtk. The fake decoder sees
+# the original bytes and the connection negotiates before its first video request.
+for extension in (False, True):
+    for binary in (False, True):
+        stream = Mock(capabilities=['native.h264', 'input.key', 'display.extension.source.v1']
+                      + (['local.binary_frame.v1'] if binary else []), video_max_fps=60)
+        stream.negotiate_binary_frames.return_value = binary
+        stream.until.side_effect = [{'codec':'h264'}, dict(session_id='offer', mode='extension', windows=[surface])]
+        sample = dict(frame) if binary else dict(frame, data=base64.b64encode(access))
+        payload = access if binary else None
+        stream.read_message.side_effect = [(sample, payload), (dict(type='session.exited', session_id='offer'), None)]
+        decoder = Mock()
+        env = dict(Wire=Mock(return_value=stream), Video=Mock(return_value=decoder),
+                   GLib=SimpleNamespace(Error=RuntimeError, idle_add=Mock()))
+        if extension:
+            receiver = ScreenReceiver.__new__(ScreenReceiver)
+            receiver.stopped, receiver.lock = Event(), threading.Lock()
+            receiver.offer, receiver.peer, receiver.generation, receiver.resume = 'offer', 'peer', 1, DisplayResume()
+            with patch.dict(screen_env, **env, receive_display=receive_display):
+                receiver.run()
+        else:
+            viewer = Viewer.__new__(Viewer)
+            viewer.closed, viewer.epoch, viewer.peer_id, viewer.session_id = Event(), 0, 'peer', 'offer'
+            viewer.requested_fps, viewer.video_color_requested = 60, '420'
+            viewer.outbound, viewer.videos = queue.Queue(), {}
+            viewer.on_ui = Mock(return_value={1: viewer})
+            with patch.dict(namespace, **env, queue=queue, message=wire.message,
+                            negotiate=Mock(return_value='420'), presentation=Mock()):
+                viewer.run()
+            assert viewer.closed.is_set()
+        assert stream.method_calls[0][0] == 'negotiate_binary_frames'
+        assert stream.send.call_args_list[0].kwargs['type'] == 'video.enable'
+        assert stream.read_message.call_count == 2
+        assert all(call.kwargs == {'binary_active': binary} for call in stream.read_message.call_args_list)
+        decoder.push.assert_called_once_with(sample, payload)
+        decoder.close.assert_called_once_with()
+        stream.close.assert_called_once_with()
+print('PASS application and extended display negotiate before video.enable and forward raw or legacy frames')
 
 with tempfile.TemporaryDirectory() as state, patch.object(clipboard, 'STATE', Path(state)):
     cache = Path(state) / 'Clipboard'

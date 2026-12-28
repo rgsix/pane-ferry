@@ -217,11 +217,12 @@ class ScreenReceiver:
                 self.wire = wire
                 if self.stopped.is_set():
                     break
+                binary_active = wire.negotiate_binary_frames()
                 generation = self.generation
                 receive_display(wire, self.offer, self.stopped,
                                 lambda feedback: Video(lambda pixels, frame, epoch=generation:
                                                        self.image(pixels, epoch, feedback, frame)),
-                                resume=self.resume)
+                                resume=self.resume, binary_active=binary_active)
                 break
             except (OSError, EOFError, ValueError, GLib.Error, KeyError, TypeError) as error:
                 if self.stopped.is_set():

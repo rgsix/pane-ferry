@@ -172,13 +172,13 @@ class Video:
             self.color_pipeline.get_by_name('sink').connect('new-sample', self.color_sample)
         self.pipeline.set_state(Gst.State.PLAYING)
 
-    def push(self, event):
+    def push(self, event, payload=None):
         width, height = event.get('width'), event.get('height')
         encoded = carrier_size(width,height,self.color)
         if event.get('color','420') != self.color or (event.get('encoded_width'), event.get('encoded_height')) != encoded:
             raise ValueError('invalid_video')
-        data = base64.b64decode(event['data'], validate=True)
-        if len(data) > 12 * 1024 * 1024 or not data.startswith((b'\0\0\1', b'\0\0\0\1')):
+        data = payload if payload is not None else base64.b64decode(event['data'], validate=True)
+        if not isinstance(data, bytes) or len(data) > 12 * 1024 * 1024 or not data.startswith((b'\0\0\1', b'\0\0\0\1')):
             raise ValueError('invalid_video')
         params, idr = parse_access_unit(data)
         sps = validate_sps(params, *encoded, max_pixels=8_000_000 if self.color=='420' else 16_000_000)
@@ -793,6 +793,7 @@ class Viewer:
                 if self.closed.is_set(): break
                 if not {'input.key.logical','input.key'}.intersection(wire.capabilities) or 'native.h264' not in wire.capabilities:
                     raise ValueError('protocol_error')
+                binary_active = wire.negotiate_binary_frames()
                 self.logical_keys = 'input.key.logical' in wire.capabilities
                 self.text_clipboard = 'clipboard.copy' in wire.capabilities and 'clipboard.inline' not in wire.capabilities
                 self.bundle_clipboard='clipboard.bundle' in wire.capabilities
@@ -834,7 +835,7 @@ class Viewer:
                             return
                 sender = threading.Thread(target=send_loop, daemon=True); sender.start()
                 while not self.closed.is_set():
-                    event = wire.read()
+                    event, payload = wire.read_message(binary_active=binary_active)
                     if self.closed.is_set(): break
                     kind = event.get('type'); wid = event.get('window_id')
                     if event.get('session_id') not in ('', self.session_id) or (kind not in ('error','video.activity.changed') and event.get('session_id') != self.session_id):
@@ -859,7 +860,7 @@ class Viewer:
                             self.on_ui(setattr, viewer, 'frame_token', token)
                             video = self.videos[wid] = Video(lambda pixels, frame_id, viewer=viewer, epoch=epoch, revision=revision, token=token: viewer.image(pixels, epoch, revision, token, frame_id),self.video_color)
                             video.stamp = stamp
-                        video.push(event)
+                        video.push(event, payload)
                     elif kind in ('window.created', 'window.metadata'):
                         if kind == 'window.metadata' and wid not in catalog: continue
                         if wid in catalog and event.get('geometry_revision', 0) < catalog[wid]['geometry_revision']: continue
