@@ -290,9 +290,9 @@ impl Output {
         assert_eq!(event["state"], state);
         event
     }
-    fn connected(&self, state: &str) {
+    fn connected(&self, state: &str) -> Value {
         self.event("session.snapshot");
-        self.status(state);
+        self.status(state)
     }
     fn frame(&self, id: u64, expected: &[u8]) {
         let LocalMessage::BinaryFrame { meta, payload } =
@@ -401,7 +401,10 @@ fn launch_decode_input_copy_reconnect_and_detach_preserve_session() -> Result<()
     });
     let session = f.client.open_window_session(request, sink)?;
     let publisher = f.attach();
-    output.connected("connected");
+    assert_eq!(
+        output.connected("connected")["clipboard_remote_only"],
+        false
+    );
     assert_eq!(
         publisher.enable,
         json!({"version":1,"type":"video.enable","codec":"h264","max_fps":48,"feedback":true})
@@ -470,7 +473,10 @@ fn launch_decode_input_copy_reconnect_and_detach_preserve_session() -> Result<()
     output.status("reconnecting");
     assert!(copy.join().unwrap().is_err());
     let resumed = f.attach();
-    output.connected("reconnected");
+    assert_eq!(
+        output.connected("reconnected")["clipboard_remote_only"],
+        false
+    );
     assert!(resumed.launch.is_none());
     assert_eq!(resumed.attach["session_id"], "started");
     resumed.frame(1, 7, true, IDR);
@@ -508,7 +514,7 @@ fn desktop_resume_uses_legacy_key_and_respects_remote_only_clipboard() -> Result
         request.max_fps = 30;
         let (sink, output) = callbacks();
         let session = f.client.open_window_session(request, sink)?;
-        output.connected("connected");
+        assert_eq!(output.connected("connected")["clipboard_remote_only"], true);
         let publisher = f.attach();
         assert_eq!(publisher.enable["max_fps"], 30);
         assert!(publisher.enable.get("feedback").is_none());

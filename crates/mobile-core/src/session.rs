@@ -459,7 +459,13 @@ async fn drive(
     let mut connected = "connected";
     loop {
         callbacks.on_event(&current.snapshot);
-        callbacks.on_event(&json!({"type":"mobile.state","state":connected}));
+        // The UI needs this before it can even read the local clipboard.
+        // Use the negotiated capability, never a field from the snapshot.
+        callbacks.on_event(&json!({
+            "type":"mobile.state",
+            "state":connected,
+            "clipboard_remote_only":current.link.caps.has("clipboard.remote-only"),
+        }));
         let result = tokio::select! {
             result = current.read(controls, callbacks, plan.is_display()) => result,
             result = controls.write(&current.link) => result,

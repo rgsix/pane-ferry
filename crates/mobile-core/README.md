@@ -66,6 +66,7 @@ object NativeBridge {
 
 - 每次打开使用独立回调对象。回调可能早于打开方法返回，运行在 Tokio 工作线程。快速移交给应用队列，避免在回调内等待 UI 或调用阻塞操作。
 - `onEvent` 先交付 `session.snapshot`，再交付 `{"type":"mobile.state","state":"connected"}`。重连期间状态为 `reconnecting`，成功后收到新快照和 `reconnected`，结束时收到 `stopped` 和可空的 `code`。重试总窗口为 35 秒。还会收到窗口生命周期、输入授权以及只含错误码和可选窗口号的错误事件。
+- `connected` 和 `reconnected` 状态还携带布尔值 `clipboard_remote_only`，来自本次握手协商。仅当窗口会话已连接且该值明确为 false 时，才允许由用户主动触发跨端剪贴板操作。重连前清除旧权限。
 - `onVideoFrame` 的第二个参数是直接复制到 Java 数组的一个完整 Annex B 访问单元。第一项是对应 RWP 帧元数据 JSON，含 `session_id, window_id, geometry_revision, stream_id, key_frame, width, height, encoded_width, encoded_height` 和可选的 `frame_id`。按窗口和流分配解码器，丢弃旧代次结果，显示时裁掉奇数尺寸的补边。仅在实际绘制后确认该帧。重连时丢弃旧回调队列和待确认帧。
 - 控制端丢失压缩帧时暂停提交依赖帧并调用 `request_keyframe`，等待新独立关键帧。副屏只接收画面，禁止输入。JNI 为回调持有全局引用，每次交付结束释放局部引用，任务退出时释放全局引用。
 
