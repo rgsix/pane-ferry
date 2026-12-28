@@ -1,6 +1,7 @@
 package io.lanremoteapp.android
 
 import org.json.JSONObject
+import java.net.URLDecoder
 import java.util.Base64
 
 internal fun messageFor(code: String?): String = when (code) {
@@ -63,13 +64,49 @@ internal fun validInvitation(code: String): Boolean {
 
 internal class PairFields(val address: String, val invitation: String)
 
+private const val PAIR_PREFIX = "paneferry://pair?"
+
+// Parse only the exact local payload. Never open the URI or retry malformed links as prose.
+private fun uriFields(text: String): PairFields? {
+    if (text.any { it !in '!'..'~' } || '#' in text) return null
+    val query = text.removePrefix(PAIR_PREFIX).split('&', limit = 3)
+    if (query.size > 2) return null
+    var address: String? = null
+    var invitation: String? = null
+    for (entry in query) {
+        val value = try {
+            URLDecoder.decode(entry.substringAfter('=', ""), "UTF-8")
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        when (entry.substringBefore('=')) {
+            "addr" -> if (address == null && validAddress(value)) address = value else return null
+            "invite" -> if (invitation == null && validInvitation(value)) invitation = value else return null
+            else -> return null
+        }
+    }
+    return PairFields(address.orEmpty(), invitation ?: return null)
+}
+
+private val pairLabel = Regex(
+    """^(?:本机配对邀请|配对邀请|一次性邀请码|邀请码|邀请|invite|invitation|局域网地址|本机地址|地址|address)[:：]""",
+    RegexOption.IGNORE_CASE,
+)
+private val pairSeparator = Regex("""[ ,，。；;"'<>]+""")
+
 internal fun pastedFields(text: String): PairFields? {
     if (text.length !in 64..32768) return null
-    val tokens = text.split(Regex("""[\s,，。；;："'<>]+"""))
-    val code = tokens.asSequence().map { it.substringAfterLast(':') }.firstOrNull(::validInvitation) ?: return null
-    val host = tokens.asSequence().map { it.substringAfter("地址:").substringAfter("address:").substringAfter("://") }
-        .firstOrNull { ('.' in it || ':' in it) && validAddress(it) }
-    return PairFields(host.orEmpty(), code)
+    if (text.startsWith(PAIR_PREFIX)) return uriFields(text)
+    // Preserve line breaks between legacy labels, never inside a URI or a bare code.
+    val lines = text.replace("\r\n", "\n").split('\n', limit = 3)
+    if (lines.size > 2 || lines.any { line -> line.any { it.isISOControl() } }) return null
+    if (lines.size == 2 && !lines.all { pairLabel.containsMatchIn(it.trimStart()) }) return null
+    val tokens = lines.flatMap { it.split(pairSeparator) }
+        .map { it.replaceFirst(pairLabel, "") }.filter { it.isNotEmpty() }
+    if (tokens.size !in 1..2) return null
+    val code = tokens.singleOrNull(::validInvitation) ?: return null
+    val host = tokens.firstOrNull { it != code }.orEmpty()
+    return if (host.isEmpty() || validAddress(host)) PairFields(host, code) else null
 }
 
 internal fun validText(text: String) = text.isNotEmpty() && text.length <= 8192 &&

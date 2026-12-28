@@ -1,13 +1,16 @@
 package io.lanremoteapp.android
 
+import android.Manifest
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -15,8 +18,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -59,6 +64,44 @@ internal object Handoff {
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<HomeModel>()
+    private val scan = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        when (result.resultCode) {
+            RESULT_OK -> {
+                val fields = ScanHandoff.take(result.data)
+                if (fields == null) manualInput("扫描结果已失效，请重新扫码或手动输入。")
+                else {
+                    model.error = null
+                    model.edit = Edit.Add(fields)
+                }
+            }
+            QrScanActivity.NO_CAMERA -> manualInput("未找到可用摄像头，请手动输入地址和邀请码。")
+            QrScanActivity.CAMERA_FAILED -> manualInput("无法打开相机，请检查权限及相机占用情况，或手动输入。")
+            QrScanActivity.MANUAL -> manualInput(null)
+        }
+    }
+    private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) openScanner()
+        else manualInput("未获得相机权限。可手动输入地址和邀请码，或在系统设置中允许相机权限后重试。")
+    }
+
+    private fun manualInput(message: String?) {
+        if (model.edit !is Edit.Add) model.edit = Edit.Add()
+        model.error = message
+    }
+
+    private fun requestScan() {
+        if (model.saving) return
+        when {
+            !packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) ->
+                manualInput("此设备没有摄像头，请手动输入地址和邀请码。")
+            checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED -> openScanner()
+            else -> permission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun openScanner() {
+        scan.launch(Intent(this, QrScanActivity::class.java))
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,14 +109,15 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             PaneTheme {
-                Home(model) { Handoff.start(this, it) }
+                Home(model, ::requestScan) { Handoff.start(this, it) }
             }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        model.reload()
+        // A permission or scanner result may just have opened the confirmation dialog.
+        if (model.edit !is Edit.Add) model.reload()
     }
 }
 
@@ -96,7 +140,7 @@ internal fun PaneTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composab
 }
 
 internal sealed interface Edit {
-    object Add : Edit
+    class Add(var scan: PairFields? = null) : Edit
     class Address(val peer: Peer) : Edit
     class Revoke(val peer: Peer) : Edit
 }
@@ -161,13 +205,13 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
                 val app = getApplication<Application>()
                 var next = selected?.id
                 when (change) {
-                    Edit.Add -> next = PaneFerryClient.pair(app, address, code).id
+                    is Edit.Add -> next = PaneFerryClient.pair(app, address, code).id
                     is Edit.Address -> PaneFerryClient.edit(app, change.peer.id, address)
                     is Edit.Revoke -> PaneFerryClient.revoke(app, change.peer.id)
                 }
                 edit = null
                 saving = false
-                if (change == Edit.Add) workbench = true
+                if (change is Edit.Add) workbench = true
                 reload(next)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -180,7 +224,7 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
 }
 
 @Composable
-private fun Home(model: HomeModel, launch: (Launch) -> Unit) {
+private fun Home(model: HomeModel, scan: () -> Unit, launch: (Launch) -> Unit) {
     val peer = model.selected
     val work = model.workbench
     val overview = model.overview
@@ -215,7 +259,7 @@ private fun Home(model: HomeModel, launch: (Launch) -> Unit) {
                 }
                 if (model.edit == null) model.error?.let { item { Warning(it) } }
                 if (!work) {
-                    deviceList(model)
+                    deviceList(model, scan)
                 } else if (peer == null && !model.loading) {
                     item {
                         Panel {
@@ -255,7 +299,7 @@ private fun Home(model: HomeModel, launch: (Launch) -> Unit) {
             }
         }
     }
-    model.edit?.let { EditDialog(model, it) }
+    model.edit?.let { EditDialog(model, it, scan) }
 }
 
 @Composable
@@ -317,8 +361,14 @@ private fun CatalogRow(item: Entry, action: String, enabled: Boolean, open: () -
     }
 }
 
-private fun LazyListScope.deviceList(model: HomeModel) {
+private fun LazyListScope.deviceList(model: HomeModel, scan: () -> Unit) {
     val devices = model.devices
+    item {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(scan, Modifier.weight(1f), enabled = !model.saving) { Text("扫码配对") }
+            OutlinedButton({ model.error = null; model.edit = Edit.Add() }, Modifier.weight(1f)) { Text("添加设备") }
+        }
+    }
     if (devices != null) {
         item {
             Panel(highlight = true) {
@@ -327,13 +377,7 @@ private fun LazyListScope.deviceList(model: HomeModel) {
                 Text(devices.fingerprint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
             }
         }
-        item {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Section("已配对", devices.peers.size)
-                Spacer(Modifier.weight(1f))
-                AddButton(model)
-            }
-        }
+        item { Section("已配对", devices.peers.size) }
         if (devices.peers.isEmpty()) item { Muted("添加设备后即可在工作台连接窗口。") }
         items(devices.peers, key = { it.id }) { peer ->
             Panel {
@@ -356,19 +400,27 @@ private fun LazyListScope.deviceList(model: HomeModel) {
 
 @Composable
 private fun AddButton(model: HomeModel) {
-    Button({ model.error = null; model.edit = Edit.Add }) { Text("添加设备") }
+    Button({ model.error = null; model.edit = Edit.Add() }) { Text("添加设备") }
 }
 
 @Composable
-private fun EditDialog(model: HomeModel, edit: Edit) {
+private fun EditDialog(model: HomeModel, edit: Edit, scan: () -> Unit) {
     // Never rememberSaveable. The one-time code must not enter a saved-state Bundle.
-    var address by remember { mutableStateOf((edit as? Edit.Address)?.peer?.address.orEmpty()) }
-    var code by remember { mutableStateOf("") }
+    var address by remember(edit) { mutableStateOf((edit as? Edit.Address)?.peer?.address.orEmpty()) }
+    var code by remember(edit) { mutableStateOf("") }
+    LaunchedEffect(edit) {
+        if (edit is Edit.Add) edit.scan?.let {
+            address = it.address
+            code = it.invitation
+            edit.scan = null
+        }
+    }
     val busy = model.saving
-    val valid = edit is Edit.Revoke || (validAddress(address.trim()) && (edit != Edit.Add || validInvitation(code.trim())))
+    val validCode = remember(code) { validInvitation(code.trim()) }
+    val valid = edit is Edit.Revoke || (validAddress(address.trim()) && (edit !is Edit.Add || validCode))
     fun change(value: String, fromAddress: Boolean) {
         model.error = null
-        val fields = if (edit == Edit.Add) pastedFields(value) else null
+        val fields = if (edit is Edit.Add) pastedFields(value) else null
         if (fields != null) {
             code = fields.invitation
             if (fields.address.isNotEmpty()) address = fields.address
@@ -384,25 +436,32 @@ private fun EditDialog(model: HomeModel, edit: Edit) {
     AlertDialog(
         onDismissRequest = ::dismiss,
         title = { Text(when (edit) {
-            Edit.Add -> "添加设备"
+            is Edit.Add -> "添加设备"
             is Edit.Address -> "编辑地址"
             is Edit.Revoke -> "撤销配对？"
         }) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (edit is Edit.Revoke) {
                     Text("将断开与「${edit.peer.name}」的连接。下次连接需要重新配对。")
                 } else {
+                    if (edit is Edit.Add) {
+                        FilledTonalButton(scan, Modifier.fillMaxWidth(), enabled = !busy) { Text("扫码配对") }
+                    }
                     OutlinedTextField(address, { change(it, true) }, enabled = !busy, singleLine = true,
                         label = { Text("局域网地址") }, placeholder = { Text("192.168.1.20:42424") },
                         isError = address.isNotBlank() && !validAddress(address.trim()),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii))
-                    if (edit == Edit.Add) {
+                    if (edit is Edit.Add) {
                         OutlinedTextField(code, { change(it, false) }, enabled = !busy, singleLine = true,
                             label = { Text("一次性邀请码") }, visualTransformation = PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            isError = code.isNotBlank() && !validInvitation(code.trim()))
-                        Muted("可粘贴包含地址和邀请码的整段文字。请核对地址后再配对。")
+                            isError = code.isNotBlank() && !validCode)
+                        if (address.isBlank() && validCode) {
+                            Text("已填入邀请码，请补填电脑的局域网地址。", color = MaterialTheme.colorScheme.primary)
+                        } else {
+                            Muted("可粘贴包含地址和邀请码的整段文字。请核对地址后再配对。")
+                        }
                     }
                 }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -411,7 +470,7 @@ private fun EditDialog(model: HomeModel, edit: Edit) {
         },
         confirmButton = {
             Button({ model.save(edit, address.trim(), code.trim()) }, enabled = valid && !busy) {
-                Text(when (edit) { Edit.Add -> "配对"; is Edit.Address -> "保存"; is Edit.Revoke -> "确认撤销" })
+                Text(when (edit) { is Edit.Add -> "配对设备"; is Edit.Address -> "保存"; is Edit.Revoke -> "确认撤销" })
             }
         },
         dismissButton = { TextButton(::dismiss, enabled = !busy) { Text("取消") } },
