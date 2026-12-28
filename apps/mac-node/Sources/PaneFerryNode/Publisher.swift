@@ -312,7 +312,59 @@ struct MouseClickSequence {
         held[button]=(serial,count);return held[button]
     }
 }
-final class PublishedWindow {
+// Event construction is shared. Only the authorized target chooses the delivery API.
+func modifierFlags(_ keys: Set<String>) -> CGEventFlags {
+    var result=CGEventFlags()
+    if keys.contains("Control_L") || keys.contains("Control_R") { result.insert(.maskCommand) }
+    if keys.contains("Super_L") || keys.contains("Super_R") { result.insert(.maskControl) }
+    if keys.contains("Alt_L") || keys.contains("Alt_R") { result.insert(.maskAlternate) }
+    if keys.contains("Shift_L") || keys.contains("Shift_R") { result.insert(.maskShift) }
+    return result
+}
+private let logicalKeys:[String:CGKeyCode] = ["a":0,"s":1,"d":2,"f":3,"h":4,"g":5,"z":6,"x":7,"c":8,"v":9,"b":11,"q":12,"w":13,"e":14,"r":15,"y":16,"t":17,
+    "1":18,"2":19,"3":20,"4":21,"6":22,"5":23,"equal":24,"9":25,"7":26,"minus":27,"8":28,"0":29,"bracketright":30,"o":31,"u":32,"bracketleft":33,"i":34,"p":35,
+    "Return":36,"l":37,"j":38,"apostrophe":39,"k":40,"semicolon":41,"backslash":42,"comma":43,"slash":44,"n":45,"m":46,"period":47,"Tab":48,"space":49,"grave":50,
+    "BackSpace":51,"Escape":53,"Super_L":59,"Super_R":62,"Control_L":55,"Control_R":54,"Shift_L":56,"Shift_R":60,"Alt_L":58,"Alt_R":61,
+    "Left":123,"Right":124,"Down":125,"Up":126,"Home":115,"End":119,"Page_Up":116,"Page_Down":121,"Delete":117,"F1":122,"F2":120,"F3":99,"F4":118,"F5":96,"F6":97,"F7":98,"F8":100,"F9":101,"F10":109,"F11":103,"F12":111]
+func logicalKeyCode(_ key: String) throws -> CGKeyCode {
+    guard let code = logicalKeys[key.lowercased()] ?? logicalKeys[key] else { throw NodeError.input_unsupported }
+    return code
+}
+func sendTextEvents(_ text: String, post: (CGEvent) -> Void) throws {
+    guard !text.isEmpty, text.utf8.count <= 8192, !text.contains("\0") else { throw NodeError.invalid_request }
+    let utf16=Array(text.utf16)
+    var start=0
+    while start<utf16.count {
+        var end=min(start+16,utf16.count)
+        if end<utf16.count && (0xD800...0xDBFF).contains(utf16[end-1]) { end-=1 }
+        let part=Array(utf16[start..<end]);start=end
+        for down in [true,false] {
+            guard let event=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:down) else { throw NodeError.input_unsupported }
+            event.flags=[];part.withUnsafeBufferPointer { event.keyboardSetUnicodeString(stringLength:part.count,unicodeString:$0.baseAddress!) }
+            post(event)
+        }
+    }
+}
+func sendCommandShortcut(_ code: CGKeyCode, post: (CGEvent) -> Void) throws {
+    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+          let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
+        throw NodeError.input_unsupported
+    }
+    for event in [down, up] {
+        event.flags = .maskCommand
+        post(event)
+    }
+}
+
+@MainActor protocol PublishedInput: AnyObject {
+    func ensureInput() throws
+    func pointer(_ x: Int, _ y: Int, _ button: Int, _ pressed: Bool) throws
+    func keyEvent(_ key: String, _ pressed: Bool) throws
+    func text(_ text: String) throws
+    func shortcut(_ code: CGKeyCode) throws
+}
+
+final class PublishedWindow: PublishedInput {
     var target:Target
     let parentID:UInt32?, rootApplication:NSRunningApplication
     var revision:UInt64=1
@@ -419,43 +471,22 @@ final class PublishedWindow {
         if button>0 { if pressed { buttons.insert(button) } else { buttons.remove(button) } }
     }
     var flags:CGEventFlags {
-        var result=CGEventFlags()
-        if keys.contains("Control_L") || keys.contains("Control_R") { result.insert(.maskCommand) }
-        if keys.contains("Super_L") || keys.contains("Super_R") { result.insert(.maskControl) }
-        if keys.contains("Alt_L") || keys.contains("Alt_R") { result.insert(.maskAlternate) }
-        if keys.contains("Shift_L") || keys.contains("Shift_R") { result.insert(.maskShift) }
-        return result
+        modifierFlags(keys)
     }
     func keyEvent(_ key:String,_ pressed:Bool) throws {
         if pressed { try ensureInput() } else { guard valid() else { throw NodeError.session_exited } }
-        let map:[String:CGKeyCode] = ["a":0,"s":1,"d":2,"f":3,"h":4,"g":5,"z":6,"x":7,"c":8,"v":9,"b":11,"q":12,"w":13,"e":14,"r":15,"y":16,"t":17,
-            "1":18,"2":19,"3":20,"4":21,"6":22,"5":23,"equal":24,"9":25,"7":26,"minus":27,"8":28,"0":29,"bracketright":30,"o":31,"u":32,"bracketleft":33,"i":34,"p":35,
-            "Return":36,"l":37,"j":38,"apostrophe":39,"k":40,"semicolon":41,"backslash":42,"comma":43,"slash":44,"n":45,"m":46,"period":47,"Tab":48,"space":49,"grave":50,
-            "BackSpace":51,"Escape":53,"Super_L":59,"Super_R":62,"Control_L":55,"Control_R":54,"Shift_L":56,"Shift_R":60,"Alt_L":58,"Alt_R":61,
-            "Left":123,"Right":124,"Down":125,"Up":126,"Home":115,"End":119,"Page_Up":116,"Page_Down":121,"Delete":117,"F1":122,"F2":120,"F3":99,"F4":118,"F5":96,"F6":97,"F7":98,"F8":100,"F9":101,"F10":109,"F11":103,"F12":111]
-        guard let code=map[key.lowercased()] ?? map[key] else { throw NodeError.input_unsupported }
+        let code = try logicalKeyCode(key)
         if pressed { keys.insert(key) } else { keys.remove(key) }
         guard let event=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:pressed) else { throw NodeError.input_unsupported }
         event.flags=flags;event.postToPid(target.application.processIdentifier)
     }
     func text(_ text:String) throws {
-        try ensureInput();guard !text.isEmpty,text.utf8.count<=8192,!text.contains("\0") else { throw NodeError.invalid_request }
-        let utf16=Array(text.utf16)
-        var start=0
-        while start<utf16.count {
-            var end=min(start+16,utf16.count)
-            if end<utf16.count && (0xD800...0xDBFF).contains(utf16[end-1]) { end-=1 }
-            let part=Array(utf16[start..<end]);start=end
-            for down in [true,false] {
-                guard let event=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:down) else { throw NodeError.input_unsupported }
-                event.flags=[];part.withUnsafeBufferPointer { event.keyboardSetUnicodeString(stringLength:part.count,unicodeString:$0.baseAddress!) }
-                event.postToPid(target.application.processIdentifier)
-            }
-        }
+        try ensureInput()
+        try sendTextEvents(text) { $0.postToPid(target.application.processIdentifier) }
     }
     func shortcut(_ code:CGKeyCode) throws {
         try ensureInput();try focus()
-        for down in [true,false] { let event=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:down)!;event.flags = .maskCommand;event.postToPid(target.application.processIdentifier) }
+        try sendCommandShortcut(code) { $0.postToPid(target.application.processIdentifier) }
     }
 }
 func desktopLocked() -> Bool {
@@ -463,9 +494,33 @@ func desktopLocked() -> Bool {
     return session?["CGSSessionScreenIsLocked"] as? Bool == true || session?["kCGSessionOnConsoleKey"] as? Bool == false
 }
 
-final class PublishedSession {
+@MainActor protocol PublishedSession: AnyObject {
+    var id: String { get }
+    var appID: String { get }
+    var controller: UUID? { get set }
+    var monitorID: String? { get }
+    func valid() -> Bool
+    func hasWindow(_ id: UInt32) -> Bool
+    func release()
+}
+
+extension PublishedSession {
+    var listEntry: [String: Any] {
+        var entry: [String: Any] = ["session_id":id, "app_id":appID, "backend":"native",
+                                    "display":0, "controlled":controller != nil]
+        if let monitorID {
+            entry["mode"] = "desktop"
+            entry["monitor_id"] = monitorID
+            entry["window_count"] = 1
+        }
+        return entry
+    }
+}
+
+final class PublishedApplication: PublishedSession {
     let id=UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
     let appID:String, root:PublishedWindow
+    let monitorID: String? = nil
     var controller:UUID?, windows:[UInt32:PublishedWindow]
     var seen:[String:Bool], retired=Set<UInt32>()
     init(_ target:Target,appID:String,initial:[Target]) {
@@ -478,6 +533,7 @@ final class PublishedSession {
         [root.metadata] + windows.values.filter{$0 !== root}.sorted{$0.target.window.windowID<$1.target.window.windowID}.map{$0.metadata}
     }
     func valid() -> Bool { root.valid() }
+    func hasWindow(_ id: UInt32) -> Bool { member(id) != nil }
     func member(_ id:UInt32) -> PublishedWindow? {
         guard valid(),let member=windows[id],member.valid(),member.target.identity.belongs(to:target.app.url,root:target.identity) else { return nil }
         return member
@@ -485,9 +541,13 @@ final class PublishedSession {
     func release() { for window in windows.values { window.release() } }
 }
 
-final class Publisher {
+@MainActor final class Publisher {
     let directory:URL, deviceID:String
-    var sharing=false, apps=[String:PublishedApp](), targets=[String:Target](), sessions=[String:PublishedSession](), requests=[String:String]()
+    var sharing=false, apps=[String:PublishedApp](), targets=[String:Target]()
+    private(set) var sessions = [String: PublishedSession]()
+    var applications: [PublishedApplication] { sessions.values.compactMap { $0 as? PublishedApplication } }
+    private var requests = [String: (appID: String, sessionID: String)]()
+    private(set) var pendingLaunches = Set<String>()
     init(directory:URL) throws {
         self.directory=directory;try privateDirectory(directory)
         let path=directory.appendingPathComponent("device-id")
@@ -531,7 +591,7 @@ final class Publisher {
     }
     /// Only an OS accessibility parent chain establishes a child relationship.
     /// Recent input and executable identity alone do not grant window access.
-    private func explicitParent(_ target:Target, in session:PublishedSession) -> UInt32? {
+    private func explicitParent(_ target:Target, in session:PublishedApplication) -> UInt32? {
         guard let child=try? PublishedWindow(target).axWindow() else { return nil }
         let approved=session.windows.compactMap { id,member -> (UInt32,AXUIElement)? in
             guard let element=try? member.axWindow() else { return nil };return (id,element)
@@ -548,7 +608,7 @@ final class Publisher {
         }
         return nil
     }
-    func refresh(_ session:PublishedSession,from list:[Target]) -> (added:[UInt32],removed:[UInt32],changed:[UInt32]) {
+    func refresh(_ session:PublishedApplication,from list:[Target]) -> (added:[UInt32],removed:[UInt32],changed:[UInt32]) {
         var added=[UInt32](),removed=[UInt32](),changed=[UInt32]()
         let latest=Dictionary(uniqueKeysWithValues:list.map{($0.id,$0)})
         session.retired.formIntersection(Set(list.map{$0.window.windowID}))
@@ -572,11 +632,12 @@ final class Publisher {
                 member.target=target
             }
         }
+        let applications = self.applications
         for target in list where target.window.isOnScreen && session.seen[target.id] != true {
             let id=target.window.windowID
             guard session.windows[id]==nil,session.windows.count<16,!session.retired.contains(id),
                   target.identity.belongs(to:session.target.app.url,root:session.target.identity),
-                  !sessions.values.contains(where:{$0 !== session && $0.windows[id] != nil && $0.valid()}),
+                  !applications.contains(where:{$0 !== session && $0.windows[id] != nil && $0.valid()}),
                   let parent=explicitParent(target,in:session) else { continue }
             let member=PublishedWindow(target,parentID:parent,rootApplication:session.target.application)
             guard session.windows.values.reduce(0,{$0+$1.width*$1.height})+member.width*member.height<=16_000_000 else { continue }
@@ -585,15 +646,31 @@ final class Publisher {
         session.seen=Dictionary(uniqueKeysWithValues:list.map{($0.id,$0.window.isOnScreen)})
         return (added,removed,changed)
     }
-    func launch(_ appID:String, _ request:String) async throws -> PublishedSession {
+    // Both launch paths share one request history and one session budget.
+    // Keep tombstones so a retry cannot silently acquire a different target.
+    func priorSession<T: PublishedSession>(_ request: String, appID: String, as: T.Type) throws -> T? {
         guard sharing else { throw NodeError.sharing_disabled }
         guard identifier(appID),identifier(request) else { throw NodeError.invalid_request }
-        if let id=requests[request] {
-            guard let session=sessions[id],session.valid() else { throw NodeError.session_exited }
-            guard session.appID==appID else { throw NodeError.request_id_conflict };return session
+        guard !pendingLaunches.contains(request) else { throw NodeError.request_id_conflict }
+        if let previous = requests[request] {
+            guard previous.appID == appID else { throw NodeError.request_id_conflict }
+            guard let session = sessions[previous.sessionID], session.valid() else { throw NodeError.session_exited }
+            guard let match = session as? T else { throw NodeError.request_id_conflict }
+            return match
         }
-        sessions=sessions.filter{$0.value.valid()}
-        guard sessions.count<16, requests.count<4096 else { throw NodeError.session_limit }
+        guard requests.count + pendingLaunches.count < 4096 else { throw NodeError.session_limit }
+        sessions = sessions.filter { $0.value.controller != nil || $0.value.valid() }
+        return nil
+    }
+    func register(_ session: PublishedSession, request: String, appID: String) {
+        sessions[session.id] = session
+        requests[request] = (appID, session.id)
+    }
+    func launch(_ appID:String, _ request:String) async throws -> PublishedApplication {
+        if let session = try priorSession(request, appID: appID, as: PublishedApplication.self) { return session }
+        guard sessions.count + pendingLaunches.count < 16 else { throw NodeError.session_limit }
+        pendingLaunches.insert(request)
+        defer { pendingLaunches.remove(request) }
         var target=targets[appID]
         if target == nil {
             if apps[appID]==nil { apps=installedApps() }
@@ -606,9 +683,15 @@ final class Publisher {
                 try await Task.sleep(nanoseconds:100_000_000)
             }
         }
+        guard sharing else { throw NodeError.sharing_disabled }
         guard let target=target else { throw NodeError.window_unavailable }
-        if let session=sessions.values.first(where:{$0.windows[target.window.windowID]?.target.id==target.id && $0.valid()}) { requests[request]=session.id;return session }
+        if let session=applications.first(where:{$0.windows[target.window.windowID]?.target.id==target.id && $0.valid()}) {
+            register(session, request: request, appID: appID)
+            return session
+        }
         guard target.rootEligible else { throw NodeError.window_unavailable }
-        let session=PublishedSession(target,appID:appID,initial:Array(targets.values));sessions[session.id]=session;requests[request]=session.id;return session
+        let session=PublishedApplication(target,appID:appID,initial:Array(targets.values))
+        register(session, request: request, appID: appID)
+        return session
     }
 }

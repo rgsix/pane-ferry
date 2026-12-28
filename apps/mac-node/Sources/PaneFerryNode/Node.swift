@@ -23,7 +23,15 @@ final class Client {
     var extensionOnly = false
     var session:PublishedSession?,captures=[UInt32:WindowCapture](),video=false,attaching=false
     init(_ wire:Wire,local:Bool) { self.wire=wire;self.local=local }
-    func detach() { for capture in captures.values { capture.stop() };captures.removeAll();if let session=session,session.controller==id { session.release();session.controller=nil };session=nil }
+    @MainActor func detach() {
+        for capture in captures.values { capture.stop() }
+        captures.removeAll()
+        if let session, session.controller == id {
+            session.release()
+            session.controller = nil
+        }
+        session = nil
+    }
 }
 @MainActor final class Node: NSObject, NSApplicationDelegate {
     let publisher:Publisher
@@ -32,7 +40,6 @@ final class Client {
     let instanceLock:Int32
     private var listeners = [String: Int32]()
     private var stopping = false
-    private var pendingLaunches = 0
     private let terminate: @MainActor () -> Void
     var clients=[UUID:Client](),timer:Timer?,discovering=false
     init(_ directory: URL, terminate: @escaping @MainActor () -> Void = {
@@ -92,7 +99,7 @@ final class Client {
                                 do { try await node.handle(request,client) }
                                 catch {
                                     var response:[String:Any]=["type":"error","code":(error as? NodeError)?.rawValue ?? "capture_failed"]
-                                    if let window=request["window_id"] as? UInt32,client.session?.windows[window] != nil { response["window_id"]=window }
+                                    if let window=request["window_id"] as? UInt32,client.session?.hasWindow(window) == true { response["window_id"]=window }
                                     wire.send(response,session:client.session?.id ?? "")
                                 }
                             }
@@ -109,7 +116,7 @@ final class Client {
     // entries until the next launch, and app.launch can suspend before inserting.
     private var localSessionCount: Int {
         let sessions = publisher.sessions.values.filter { $0.controller != nil || $0.valid() }
-        return sessions.count + pendingLaunches + (screenExtension.hasSession ? 1 : 0)
+        return sessions.count + publisher.pendingLaunches.count + (screenExtension.hasSession ? 1 : 0)
     }
     private func stop(_ client: Client) throws {
         // An incoming session may have started since the launcher's node.info.
@@ -144,13 +151,13 @@ final class Client {
                 client.detach();client.wire.finish()
             }
         }
-        guard !discovering,publisher.sharing,clients.values.contains(where:{$0.session != nil && !$0.attaching}) else { return }
+        guard !discovering,publisher.sharing,clients.values.contains(where:{$0.session is PublishedApplication && !$0.attaching}) else { return }
         discovering=true
         Task { @MainActor in
             defer { discovering=false }
             guard let list=try? await publisher.scan() else { return }
             for client in Array(clients.values) {
-                guard !client.attaching,let session=client.session,owns(session,client) else { continue }
+                guard !client.attaching,let session=client.session as? PublishedApplication,owns(session,client) else { continue }
                 let change=publisher.refresh(session,from:list)
                 for id in change.removed {
                     client.captures.removeValue(forKey:id)?.stop()
@@ -170,7 +177,7 @@ final class Client {
             }
         }
     }
-    func captureFailed(_ id:UInt32,_ session:PublishedSession,_ client:Client) {
+    func captureFailed(_ id:UInt32,_ session:PublishedApplication,_ client:Client) {
         guard owns(session,client),let member=session.windows[id] else { return }
         client.captures.removeValue(forKey:id)?.stop()
         if member.valid() {
@@ -182,7 +189,7 @@ final class Client {
             client.wire.send(["type":"window.destroyed","window_id":id],session:session.id)
         }
     }
-    func startCapture(_ member:PublishedWindow,_ session:PublishedSession,_ client:Client) async throws {
+    func startCapture(_ member:PublishedWindow,_ session:PublishedApplication,_ client:Client) async throws {
         let id=member.target.window.windowID,token=UUID()
         guard client.captures[id] == nil else { return }
         let capture=WindowCapture(wire:client.wire,session:session.id,windowID:id,width:member.width,height:member.height,revision:member.revision,token:token,rate:client.rate) { [weak self,weak client] in
@@ -197,7 +204,7 @@ final class Client {
             guard owns(session,client),session.member(id)===member,client.captures[id]===capture else { capture.stop();throw NodeError.window_unavailable }
         } catch { capture.stop();throw error }
     }
-    func attach(_ session:PublishedSession,_ client:Client,snapshot:Bool) async throws {
+    func attach(_ session:PublishedApplication,_ client:Client,snapshot:Bool) async throws {
         guard publisher.sharing else { throw NodeError.sharing_disabled }
         guard session.valid() else { throw NodeError.session_exited }
         guard session.controller==nil else { throw NodeError.session_controlled }
@@ -219,7 +226,7 @@ final class Client {
             }
         } catch { client.detach();throw error }
     }
-    func focusForInput(_ session:PublishedSession,_ member:PublishedWindow,_ client:Client) async throws {
+    func focusForInput(_ session:PublishedApplication,_ member:PublishedWindow,_ client:Client) async throws {
         let activation=try member.focus()
         for _ in 0..<30 {
             guard owns(session,client),session.member(member.target.window.windowID)===member else { throw NodeError.window_unavailable }
@@ -318,8 +325,9 @@ final class Client {
         case "window.list":
             let targets=try await publisher.scan()
             let axSnapshot = AXWindowSnapshot()
+            let applications = publisher.applications
             let entries = targets.compactMap { target -> WindowListEntry? in
-                let session=publisher.sessions.values.first{$0.windows[target.window.windowID]?.target.id==target.id && $0.valid()}
+                let session=applications.first{$0.windows[target.window.windowID]?.target.id==target.id && $0.valid()}
                 guard target.rootEligible || session != nil else { return nil }
                 let openable = target.window.isOnScreen || session != nil
                     || axSnapshot.isOpenable(
@@ -335,7 +343,7 @@ final class Client {
             let windows = filterDisplayableWindows(entries).prefix(128).map { $0.publicValue(icons: icons) }
             client.wire.send(["type":"window.list","windows":windows,"unavailable_reason":NSNull()])
         case "session.list":
-            let sessions=publisher.sessions.values.filter{$0.valid()}.map{["session_id":$0.id,"app_id":$0.appID,"backend":"native","display":0,"controlled":$0.controller != nil] as [String:Any]}
+            let sessions=publisher.sessions.values.filter{$0.valid()}.map(\.listEntry)
             client.wire.send(["type":"session.list","sessions":sessions])
         case "video.enable":
             guard client.session==nil,request["codec"] as? String == "h264" else { throw NodeError.invalid_request }
@@ -345,7 +353,7 @@ final class Client {
             client.rate.configure(cap:rate,feedback:feedback)
             client.video=true;client.wire.send(["type":"video.ready","codec":"h264","max_fps":rate])
         case "video.keyframe":
-            guard let id=request["window_id"] as? UInt32,let session=client.session,owns(session,client),session.member(id) != nil,let capture=client.captures[id] else { throw NodeError.window_unavailable }
+            guard let id=request["window_id"] as? UInt32,let session=client.session,owns(session,client),session.hasWindow(id),let capture=client.captures[id] else { throw NodeError.window_unavailable }
             capture.requestKeyframe()
         case "video.configure":
             guard client.video,let rate=validVideoRate(request["max_fps"]) else { throw NodeError.invalid_request }
@@ -362,21 +370,16 @@ final class Client {
             }
         case "app.launch":
             guard let app=request["app_id"] as? String,let id=request["request_id"] as? String,request["backend"] as? String == "native" else { throw NodeError.invalid_request }
-            let session: PublishedSession
-            pendingLaunches += 1
-            do {
-                defer { pendingLaunches -= 1 }
-                session = try await publisher.launch(app, id)
-            }
+            let session = try await publisher.launch(app, id)
             client.wire.send(["type":"session.started","backend":"native","display":0,"scale_factor":2],session:session.id)
             if request["attach"] as? Bool != false { try await attach(session,client,snapshot:false) }
         case "session.resume":
-            guard let id=request["session_id"] as? String,identifier(id),let session=publisher.sessions[id] else { throw NodeError.session_expired }
+            guard let id=request["session_id"] as? String,identifier(id),let session=publisher.sessions[id] as? PublishedApplication else { throw NodeError.session_expired }
             try await attach(session,client,snapshot:true)
         case "session.detach":client.detach();client.wire.finish()
         default:
             guard publisher.sharing else { throw NodeError.sharing_disabled }
-            guard let session=client.session,session.controller==client.id,let window=request["window_id"] as? UInt32,let member=session.member(window) else { throw NodeError.window_unavailable }
+            guard let session=client.session as? PublishedApplication,session.controller==client.id,let window=request["window_id"] as? UInt32,let member=session.member(window) else { throw NodeError.window_unavailable }
             try member.ensureInput()
             let pointerButton = request["button"] as? Int ?? 0
             let isScroll = type == "input.pointer" && (4...7).contains(pointerButton)
@@ -400,38 +403,50 @@ final class Client {
                 _ = member.valid();member.width=width;member.height=height;member.revision+=1
                 var meta=member.metadata;meta["type"]="window.metadata";client.wire.send(meta,session:session.id)
                 try await client.captures[member.target.window.windowID]?.update(width:width,height:height,revision:member.revision)
-            case "input.pointer":
-                guard let x=request["x"] as? Int,let y=request["y"] as? Int,let button=request["button"] as? Int,let pressed=request["pressed"] as? Bool else { throw NodeError.invalid_request }
-                try member.pointer(x,y,button,pressed)
-            case "input.key.logical":
-                guard let key=request["key"] as? String,key.count<=32,let pressed=request["pressed"] as? Bool else { throw NodeError.invalid_request }
-                try member.keyEvent(key,pressed)
-            case "input.text.commit":guard let text=request["text"] as? String else { throw NodeError.invalid_request };try member.text(text)
-            case "clipboard.paste":
-                guard let text=request["text"] as? String else { throw NodeError.clipboard_invalid }
-                try writeClipboard(["kind":"text","text":text],directory:publisher.directory);try member.shortcut(9)
-                try await Task.sleep(nanoseconds:80_000_000)
-            case "clipboard.inline.paste":
-                guard let body=request["bundle"] as? [String:Any] else { throw NodeError.clipboard_invalid }
-                try writeClipboard(body,directory:publisher.directory);try member.shortcut(9)
-                try await Task.sleep(nanoseconds:80_000_000)
-            case "clipboard.copy","clipboard.cut","clipboard.inline.copy":
-                guard let id=request["request_id"] as? String,identifier(id) else { throw NodeError.invalid_request }
-                let generation=NSPasteboard.general.changeCount
-                try member.shortcut(type=="clipboard.cut" || request["cut"] as? Bool == true ? 7:8)
-                for _ in 0..<40 {
-                    try await Task.sleep(nanoseconds:10_000_000)
-                    if NSPasteboard.general.changeCount != generation { break }
+            default:
+                try await handleInput(type, request, client, session, window, member) {
+                    session.member(window) === member &&
+                        [member.target.identity.pid, session.target.identity.pid].contains(
+                            NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1)
                 }
-                guard NSPasteboard.general.changeCount != generation else { throw NodeError.clipboard_copy_failed }
-                guard owns(session,client),session.member(window)===member,
-                      [member.target.identity.pid,session.target.identity.pid].contains(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1) else { throw NodeError.clipboard_copy_failed }
-                let bundle=try readClipboard()
-                if type=="clipboard.inline.copy" { client.wire.send(["type":"clipboard.inline.data","window_id":window,"request_id":id,"bundle":bundle],session:session.id) }
-                else { guard let text=bundle["text"] as? String else { throw NodeError.clipboard_invalid };client.wire.send(["type":"clipboard.data","window_id":window,"request_id":id,"text":text],session:session.id) }
-            default:throw NodeError.invalid_request
             }
         }
     }
-}
 
+    private func handleInput(_ type: String, _ request: [String: Any], _ client: Client,
+                             _ session: PublishedSession, _ window: UInt32, _ member: PublishedInput,
+                             copyAllowed: () -> Bool) async throws {
+        switch type {
+        case "input.pointer":
+            guard let x=request["x"] as? Int,let y=request["y"] as? Int,let button=request["button"] as? Int,let pressed=request["pressed"] as? Bool else { throw NodeError.invalid_request }
+            try member.pointer(x,y,button,pressed)
+        case "input.key.logical":
+            guard let key=request["key"] as? String,key.count<=32,let pressed=request["pressed"] as? Bool else { throw NodeError.invalid_request }
+            try member.keyEvent(key,pressed)
+        case "input.text.commit":guard let text=request["text"] as? String else { throw NodeError.invalid_request };try member.text(text)
+        case "clipboard.paste":
+            guard let text=request["text"] as? String else { throw NodeError.clipboard_invalid }
+            try writeClipboard(["kind":"text","text":text],directory:publisher.directory);try member.shortcut(9)
+            try await Task.sleep(nanoseconds:80_000_000)
+        case "clipboard.inline.paste":
+            guard let body=request["bundle"] as? [String:Any] else { throw NodeError.clipboard_invalid }
+            try writeClipboard(body,directory:publisher.directory);try member.shortcut(9)
+            try await Task.sleep(nanoseconds:80_000_000)
+        case "clipboard.copy","clipboard.cut","clipboard.inline.copy":
+            guard let id=request["request_id"] as? String,identifier(id) else { throw NodeError.invalid_request }
+            let generation=NSPasteboard.general.changeCount
+            try member.shortcut(type=="clipboard.cut" || request["cut"] as? Bool == true ? 7:8)
+            for _ in 0..<40 {
+                try await Task.sleep(nanoseconds:10_000_000)
+                if NSPasteboard.general.changeCount != generation { break }
+            }
+            guard NSPasteboard.general.changeCount != generation else { throw NodeError.clipboard_copy_failed }
+            guard owns(session, client), copyAllowed() else { throw NodeError.clipboard_copy_failed }
+            try member.ensureInput()
+            let bundle=try readClipboard()
+            if type=="clipboard.inline.copy" { client.wire.send(["type":"clipboard.inline.data","window_id":window,"request_id":id,"bundle":bundle],session:session.id) }
+            else { guard let text=bundle["text"] as? String else { throw NodeError.clipboard_invalid };client.wire.send(["type":"clipboard.data","window_id":window,"request_id":id,"text":text],session:session.id) }
+        default: throw NodeError.invalid_request
+        }
+    }
+}
