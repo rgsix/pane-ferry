@@ -913,6 +913,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "paneferry-mobile-core"
+version = "0.1.5"
+dependencies = [
+ "anyhow",
+ "jni",
+ "paneferry-network",
+ "paneferry-platform",
+ "paneferry-protocol",
+ "paneferry-transport",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "paneferry-network"
 version = "0.1.5"
 dependencies = [

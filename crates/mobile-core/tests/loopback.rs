@@ -1,0 +1,747 @@
+//! Only the publisher IPC endpoint is a fixture. Both endpoints run the
+//! production QUIC/TLS, invitation, control watermark and media stack.
+use anyhow::{ensure, Result};
+use paneferry_mobile::{
+    LaunchMode, MobileClient, OpenWindowRequest, SessionCallback, WindowTarget,
+};
+use paneferry_network::{
+    framing::{self, LocalMessage},
+    service::{Config, Service},
+};
+use paneferry_platform::ipc::{bind, LocalStream};
+use paneferry_protocol::{
+    LOCAL_BINARY_FRAME_CAPABILITY, LOCAL_BINARY_FRAME_ENABLE, LOCAL_BINARY_FRAME_READY,
+};
+use serde_json::{json, Value};
+use std::{
+    sync::{mpsc, Arc},
+    time::Duration,
+};
+use tokio::{
+    io::BufReader,
+    runtime::{Builder, Runtime},
+    sync::mpsc as asynchronous,
+};
+
+const WAIT: Duration = Duration::from_secs(6);
+// Two 32x24 black frames produced by x264, baseline, without encoder SEI.
+const IDR: &[u8] = &[
+    0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x09, 0x7e, 0x5c, 0x04, 0x40, 0, 0, 3, 0, 0x40, 0, 0,
+    0x0f, 3, 0xc4, 0x89, 0x92, 0, 0, 0, 1, 0x68, 0xcb, 0x83, 0xcb, 0x20, 0, 0, 1, 0x65, 0x88, 0x84,
+    0x0a, 0xf2, 0x62, 0x80, 0, 0xa7, 0xbc, 0x9d, 0x75, 0xe0,
+];
+const P: &[u8] = &[0, 0, 0, 1, 0x41, 0x9a, 0x38, 0x13, 0xe5, 0x80];
+const FULL: &[&str] = &[
+    "native.h264",
+    "app.launch_mode",
+    "session.resume",
+    "session.list",
+    "window.list",
+    "desktop.monitor",
+    "video.qos",
+    "video.keyframe",
+    "input.text.commit",
+    "input.key.logical",
+    "display.extension.source.v1",
+    "display.extension.resume.v1",
+    "display.extension.feedback.v1",
+];
+
+struct Publisher {
+    enable: Value,
+    launch: Option<Value>,
+    attach: Value,
+    events: asynchronous::UnboundedSender<LocalMessage>,
+    requests: mpsc::Receiver<Value>,
+    session_id: String,
+}
+
+impl Publisher {
+    fn expect(&self, kind: &str) -> Value {
+        let value = self.requests.recv_timeout(WAIT).expect("publisher request");
+        assert_eq!(value["type"], kind);
+        assert_eq!(value["version"], 1);
+        value
+    }
+    fn event(&self, mut event: Value) {
+        event["session_id"] = json!(self.session_id);
+        event["version"] = json!(1);
+        event["seq"] = json!(123);
+        self.events.send(LocalMessage::Json(event)).unwrap();
+    }
+    fn frame(&self, id: u64, stream: u64, key: bool, payload: &[u8]) {
+        let meta = json!({"version":1,"type":"frame","codec":"h264","window_id":1,
+            "session_id":self.session_id,"geometry_revision":1,"width":32,"height":24,
+            "encoded_width":32,"encoded_height":24,"stream_id":stream,"seq":321,
+            "frame_id":id,"key_frame":key});
+        self.events
+            .send(LocalMessage::BinaryFrame {
+                meta,
+                payload: payload.to_vec(),
+            })
+            .unwrap();
+    }
+}
+
+async fn serve(socket: LocalStream, caps: &[&str], tx: mpsc::Sender<Publisher>) -> Result<()> {
+    let (read, mut write) = socket.into_split();
+    let mut read = BufReader::new(read);
+    ensure!(framing::line(&mut read).await? == json!({"type":"hello","version":1}));
+    let mut caps = caps.to_vec();
+    caps.push(LOCAL_BINARY_FRAME_CAPABILITY);
+    framing::json(
+        &mut write,
+        &json!({"version":1,"type":"hello","capabilities":caps,"video_max_fps":48}),
+    )
+    .await?;
+    ensure!(framing::line(&mut read).await?["type"] == LOCAL_BINARY_FRAME_ENABLE);
+    framing::json(
+        &mut write,
+        &json!({"version":1,"type":LOCAL_BINARY_FRAME_READY}),
+    )
+    .await?;
+    let mut enable = Value::Null;
+    let mut launch = None;
+    loop {
+        let request = framing::line(&mut read).await?;
+        let mut answer = match request["type"].as_str() {
+            Some("app.list") => {
+                json!({"type":"app.list","apps":[{"id":"editor","name":"Editor","argv":["unused"],"icon_png":"invalid"},{"id":"../bad"}]})
+            }
+            Some("window.list") => {
+                json!({"type":"window.list","windows":[{"id":"open-1","window_id":1}]})
+            }
+            Some("desktop.list") => json!({"type":"desktop.list","monitors":[{"id":"HDMI-1"}]}),
+            Some("session.list") if caps.contains(&"legacy") => {
+                json!({"type":"error","code":"unsupported_request"})
+            }
+            Some("session.list") => {
+                json!({"type":"session.list","sessions":[{"session_id":"existing"}]})
+            }
+            Some("display.extension.query") => {
+                ensure!(request["peer_id"].is_string());
+                json!({"type":"display.extension.status","offer":"display-1","pending_ms":51000})
+            }
+            Some("video.enable") => {
+                enable = request;
+                json!({"type":"video.ready","codec":"h264"})
+            }
+            Some("app.launch" | "desktop.start") => {
+                launch = Some(request);
+                json!({"type":"session.started","session_id":"started"})
+            }
+            Some("session.resume" | "display.extension.attach") => {
+                let display = request["type"] == "display.extension.attach";
+                let session_id = request[if display { "offer" } else { "session_id" }]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let mut snapshot = json!({"version":1,"type":"session.snapshot","session_id":session_id,"seq":12,
+                    "mode":if display {"extension"} else {"app"},
+                    "windows":[{"window_id":1,"width":32,"height":24,"geometry_revision":1,"visible":true,
+                    "role":if display {"desktop"} else {"toplevel"}}]});
+                if caps.contains(&"bad-extension") {
+                    snapshot["mode"] = json!("desktop");
+                }
+                let lost = caps.contains(&"lost-snapshot") && request["attempt"] == 1;
+                if !lost {
+                    framing::json(&mut write, &snapshot).await?;
+                }
+                let (events, mut outgoing) = asynchronous::unbounded_channel();
+                let (input, requests) = mpsc::channel();
+                tx.send(Publisher {
+                    enable,
+                    launch,
+                    attach: request,
+                    events,
+                    requests,
+                    session_id,
+                })
+                .ok()
+                .unwrap();
+                if lost {
+                    return Ok(());
+                }
+                let input_loop = async {
+                    while let Ok(value) = framing::line(&mut read).await {
+                        if input.send(value).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                };
+                let output_loop = async {
+                    while let Some(value) = outgoing.recv().await {
+                        match value {
+                            LocalMessage::Json(v) => framing::json(&mut write, &v).await?,
+                            LocalMessage::BinaryFrame { meta, payload } => {
+                                framing::write_local_binary_frame(&mut write, &meta, &payload)
+                                    .await?
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                return tokio::select! { result = input_loop => result, result = output_loop => result };
+            }
+            _ => anyhow::bail!("unexpected request"),
+        };
+        answer["version"] = json!(1);
+        framing::json(&mut write, &answer).await?;
+    }
+}
+
+struct Fixture {
+    client: MobileClient,
+    source: Arc<Service>,
+    publisher: mpsc::Receiver<Publisher>,
+    _runtime: Runtime,
+    root: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new(caps: &'static [&'static str]) -> Result<Self> {
+        #[cfg(unix)]
+        let root = tempfile::tempdir_in("/tmp")?;
+        #[cfg(not(unix))]
+        let root = tempfile::tempdir()?;
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let (tx, publisher) = mpsc::channel();
+        let source = runtime.block_on(async {
+            let path = root.path().join("publisher");
+            let listener = bind(&path)?;
+            let service = Service::new(Config {
+                state: root.path().join("source"),
+                publisher: path,
+                listen: "127.0.0.1:0".parse()?,
+                name: "publisher".into(),
+                device_id: None,
+                bulk_agent: None,
+            })?;
+            tokio::spawn(service.clone().run());
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    tokio::spawn(serve(socket, caps, tx.clone()));
+                }
+            });
+            Ok::<_, anyhow::Error>(service)
+        })?;
+        let client = MobileClient::new(root.path().join("client"), "phone".into())?;
+        let paired = client.pair(
+            source.address().to_string(),
+            runtime.block_on(source.invite())?,
+        )?;
+        assert_eq!(paired.device_id, source.id());
+        assert!(paired.connected);
+        Ok(Self {
+            client,
+            source,
+            publisher,
+            _runtime: runtime,
+            root,
+        })
+    }
+    fn peer(&self) -> String {
+        self.source.id().to_owned()
+    }
+    fn attach(&self) -> Publisher {
+        self.publisher.recv_timeout(WAIT).expect("attached")
+    }
+    fn request(&self, target: WindowTarget) -> OpenWindowRequest {
+        OpenWindowRequest {
+            peer_id: self.peer(),
+            max_fps: 60,
+            target,
+        }
+    }
+}
+
+struct Sink(mpsc::Sender<LocalMessage>);
+struct Output(mpsc::Receiver<LocalMessage>);
+
+fn callbacks() -> (Arc<Sink>, Output) {
+    let (tx, rx) = mpsc::channel();
+    (Arc::new(Sink(tx)), Output(rx))
+}
+impl SessionCallback for Sink {
+    fn on_event(&self, event: &Value) {
+        let _ = self.0.send(LocalMessage::Json(event.clone()));
+    }
+    fn on_video_frame(&self, meta: &Value, payload: &[u8]) {
+        let _ = self.0.send(LocalMessage::BinaryFrame {
+            meta: meta.clone(),
+            payload: payload.to_owned(),
+        });
+    }
+}
+impl Output {
+    fn event(&self, kind: &str) -> Value {
+        let LocalMessage::Json(event) = self.0.recv_timeout(WAIT).expect("callback") else {
+            panic!("unexpected frame")
+        };
+        assert_eq!(event["type"], kind);
+        event
+    }
+    fn status(&self, state: &str) -> Value {
+        let event = self.event("mobile.state");
+        assert_eq!(event["state"], state);
+        event
+    }
+    fn connected(&self, state: &str) {
+        self.event("session.snapshot");
+        self.status(state);
+    }
+    fn frame(&self, id: u64, expected: &[u8]) {
+        let LocalMessage::BinaryFrame { meta, payload } =
+            self.0.recv_timeout(WAIT).expect("video callback")
+        else {
+            panic!("expected frame")
+        };
+        assert_eq!(meta["frame_id"], id);
+        assert!(meta.get("data").is_none() && meta.get("png").is_none());
+        assert!(payload == expected);
+    }
+}
+
+#[test]
+fn private_identity_pair_update_discovery_restart_and_revoke() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    let path = f.root.path().join("client");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            path.join("identity.json").metadata()?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(!path.join("control.sock").exists());
+    let status = f.client.status();
+    assert_eq!(status.name, "phone");
+    assert_eq!(status.peers.len(), 1);
+    assert_eq!(
+        status.peers[0].fingerprint,
+        f.source.status()["fingerprint"]
+    );
+    let overview = f.client.list_remote_overview(f.peer())?;
+    assert_eq!(overview.apps, vec![json!({"id":"editor","name":"Editor"})]);
+    assert_eq!(overview.windows[0]["id"], "open-1");
+    assert_eq!(overview.desktops[0]["id"], "HDMI-1");
+    assert_eq!(overview.sessions[0]["session_id"], "existing");
+    let ext = overview.extension.unwrap();
+    assert_eq!(ext.offer.as_deref(), Some("display-1"));
+    assert_eq!(ext.pending_ms, Some(51000));
+    assert!(f.publisher.try_recv().is_err());
+    f.client.update_peer_address(f.peer(), "127.0.0.1".into())?;
+    let id = f.peer();
+    drop(f.client);
+    let client = MobileClient::new(path, "renamed".into())?;
+    let after = client.status();
+    assert_eq!(after.device_id, status.device_id);
+    assert_eq!(after.fingerprint, status.fingerprint);
+    assert!(!after.peers[0].connected);
+    assert_eq!(after.peers[0].address, "127.0.0.1:42424");
+    client.update_peer_address(id.clone(), f.source.address().to_string())?;
+    assert_eq!(client.list_remote_overview(id.clone())?.apps.len(), 1);
+    client.revoke_peer(id.clone())?;
+    assert!(client.status().peers.is_empty());
+    assert!(client.list_remote_overview(id.clone()).is_err());
+    assert!(client.update_peer_address(id, "127.0.0.1".into()).is_err());
+    Ok(())
+}
+
+#[test]
+fn missing_capabilities_degrade_and_unlisted_launch_is_rejected() -> Result<()> {
+    let f = Fixture::new(&["legacy", "session.list"])?;
+    let overview = f.client.list_remote_overview(f.peer())?;
+    assert_eq!(overview.apps.len(), 1);
+    assert!(
+        overview.sessions.is_empty()
+            && overview.windows.is_empty()
+            && overview.desktops.is_empty()
+            && overview.extension.is_none()
+    );
+    for target in [
+        WindowTarget::LaunchApp {
+            app_id: "arbitrary".into(),
+            launch_mode: LaunchMode::Auto,
+        },
+        WindowTarget::LaunchApp {
+            app_id: "../bin".into(),
+            launch_mode: LaunchMode::Auto,
+        },
+        WindowTarget::ResumeSession {
+            session_id: "existing".into(),
+        },
+    ] {
+        assert!(f
+            .client
+            .open_window_session(f.request(target), callbacks().0)
+            .is_err());
+    }
+    assert!(f
+        .client
+        .open_display_extension(f.peer(), "display-1".into(), callbacks().0)
+        .is_err());
+    assert!(f.publisher.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn launch_decode_input_copy_reconnect_and_detach_preserve_session() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    let (sink, output) = callbacks();
+    let request = f.request(WindowTarget::LaunchApp {
+        app_id: "editor".into(),
+        launch_mode: LaunchMode::Desktop,
+    });
+    let session = f.client.open_window_session(request, sink)?;
+    let publisher = f.attach();
+    output.connected("connected");
+    assert_eq!(
+        publisher.enable,
+        json!({"version":1,"type":"video.enable","codec":"h264","max_fps":48,"feedback":true})
+    );
+    let launch = publisher.launch.as_ref().unwrap();
+    assert_eq!(launch["app_id"], "editor");
+    assert_eq!(launch["launch_mode"], "desktop");
+    assert_eq!(launch["attach"], false);
+    assert_eq!(publisher.attach["session_id"], "started");
+
+    // Key flag alone does not make a slice independently decodable.
+    publisher.frame(1, 7, true, &IDR[35..]);
+    publisher.expect("video.keyframe");
+    publisher.frame(2, 7, true, IDR);
+    output.frame(2, IDR);
+    session.ack_frame(999)?;
+    session.ack_frame(2)?;
+    session.ack_frame(2)?;
+    assert_eq!(publisher.expect("video.feedback")["frame_id"], 2);
+    publisher.frame(3, 7, false, P);
+    output.frame(3, P);
+    publisher.frame(4, 8, false, P);
+    publisher.expect("video.keyframe");
+    publisher.frame(5, 8, true, IDR);
+    output.frame(5, IDR);
+    session.request_keyframe(1)?;
+    publisher.expect("video.keyframe");
+
+    assert!(session.commit_text(1, "").is_err());
+    assert!(session.commit_text(1, "a\0b").is_err());
+    assert!(session.paste_clipboard(1, &"字".repeat(2731)).is_err());
+    assert!(session.configure_window(1, 4096, 2048).is_err());
+    assert!(session.configure_window(1, 4097, 1).is_err());
+    assert!(session.send_pointer(1, 0, 0, 8, true).is_err());
+    assert!(session.focus_window(2).is_err());
+    session.send_pointer(1, 4, 3, 1, true)?;
+    session.send_key(1, 0xff0d, "Return", true)?;
+    session.commit_text(1, "文本")?;
+    session.configure_window(1, 640, 480)?;
+    session.focus_window(1)?;
+    session.paste_clipboard(1, "sample")?;
+    assert_eq!(publisher.expect("input.pointer")["x"], 4);
+    assert!(publisher.expect("input.key.logical")["key"] == "Return");
+    assert!(publisher.expect("input.text.commit")["text"] == "文本");
+    assert_eq!(publisher.expect("window.configure")["width"], 640);
+    publisher.expect("window.focus");
+    assert!(publisher.expect("clipboard.paste")["text"] == "sample");
+    let copying = session.clone();
+    let copy = std::thread::spawn(move || copying.copy_clipboard(1));
+    let request = publisher.expect("clipboard.copy");
+    for (id, window, text) in [
+        (json!("wrong"), 1, "ignored"),
+        (request["request_id"].clone(), 2, "ignored"),
+        (request["request_id"].clone(), 1, "selected"),
+    ] {
+        publisher
+            .event(json!({"type":"clipboard.data","window_id":window,"request_id":id,"text":text}));
+    }
+    assert!(copy.join().unwrap()? == "selected");
+
+    // An unfinished copy must fail on disconnect instead of being replayed.
+    let copying = session.clone();
+    let copy = std::thread::spawn(move || copying.copy_clipboard(1));
+    publisher.expect("clipboard.copy");
+    drop(publisher);
+    output.status("reconnecting");
+    assert!(copy.join().unwrap().is_err());
+    let resumed = f.attach();
+    output.connected("reconnected");
+    assert!(resumed.launch.is_none());
+    assert_eq!(resumed.attach["session_id"], "started");
+    resumed.frame(1, 7, true, IDR);
+    output.frame(1, IDR);
+
+    resumed.event(json!({"type":"window.destroyed","window_id":1}));
+    output.event("window.destroyed");
+    assert!(session.focus_window(1).is_err());
+    session.detach()?;
+    resumed.expect("session.detach");
+    output.status("stopped");
+    assert!(resumed.requests.recv_timeout(WAIT).is_err());
+    assert!(session.send_key(1, 0xff0d, "Return", false).is_err());
+    Ok(())
+}
+
+#[test]
+fn desktop_resume_uses_legacy_key_and_respects_remote_only_clipboard() -> Result<()> {
+    let f = Fixture::new(&[
+        "native.h264",
+        "session.resume",
+        "desktop.list",
+        "desktop.start",
+        "clipboard.remote-only",
+    ])?;
+    for target in [
+        WindowTarget::LaunchDesktop {
+            monitor_id: "HDMI-1".into(),
+        },
+        WindowTarget::ResumeSession {
+            session_id: "existing".into(),
+        },
+    ] {
+        let mut request = f.request(target);
+        request.max_fps = 30;
+        let (sink, output) = callbacks();
+        let session = f.client.open_window_session(request, sink)?;
+        output.connected("connected");
+        let publisher = f.attach();
+        assert_eq!(publisher.enable["max_fps"], 30);
+        assert!(publisher.enable.get("feedback").is_none());
+        if let Some(launch) = &publisher.launch {
+            assert_eq!(launch["type"], "desktop.start");
+            assert_eq!(launch["monitor_id"], "HDMI-1");
+            assert_eq!(publisher.attach["session_id"], "started");
+        } else {
+            assert_eq!(publisher.attach["session_id"], "existing");
+        }
+        assert!(session.copy_clipboard(1).is_err());
+        assert!(session.paste_clipboard(1, "private").is_err());
+        session.send_key(1, 0xff0d, "Return", false)?;
+        assert!(publisher.expect("input.key")["keysym"] == 0xff0d);
+        publisher.event(json!({"type":"error","code":"desktop_locked","message":"unused"}));
+        assert_eq!(output.status("stopped")["code"], "desktop_locked");
+        assert!(session.focus_window(1).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn extension_uses_an_authenticated_receiver_and_new_attempt_then_releases() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    let (sink, output) = callbacks();
+    let offer = f
+        .client
+        .list_remote_overview(f.peer())?
+        .extension
+        .unwrap()
+        .offer
+        .unwrap();
+    let session = f.client.open_display_extension(f.peer(), offer, sink)?;
+    let first = f.attach();
+    output.connected("connected");
+    assert_eq!(first.attach["type"], "display.extension.attach");
+    assert_eq!(first.attach["offer"], "display-1");
+    assert_eq!(first.attach["peer_id"], f.client.status().device_id);
+    assert_eq!(first.attach["attempt"], 1);
+    let receiver = first.attach["receiver_id"].as_str().unwrap().to_owned();
+    uuid::Uuid::parse_str(&receiver)?;
+    assert_eq!(first.enable["feedback"], true);
+    first.frame(42, 1, true, IDR);
+    output.frame(42, IDR);
+    session.ack_frame(42)?;
+    assert_eq!(first.expect("video.feedback")["frame_id"], 42);
+    drop(first);
+    output.status("reconnecting");
+    let second = f.attach();
+    output.connected("reconnected");
+    assert_eq!(second.attach["receiver_id"], receiver);
+    assert_eq!(second.attach["attempt"], 2);
+    session.ack_frame(42)?;
+    second.frame(1, 1, true, IDR);
+    output.frame(1, IDR);
+    session.ack_frame(1)?;
+    assert_eq!(second.expect("video.feedback")["frame_id"], 1);
+    session.release()?;
+    let release = second.expect("display.extension.release");
+    assert_eq!(release["receiver_id"], receiver);
+    assert_eq!(release["offer"], "display-1");
+    assert_eq!(release["peer_id"], f.client.status().device_id);
+    assert!(release.get("attempt").is_none());
+    output.status("stopped");
+    Ok(())
+}
+
+#[test]
+fn extension_legacy_source_omits_resume_and_feedback_and_rejects_wrong_mode() -> Result<()> {
+    let f = Fixture::new(&["native.h264", "display.extension.source.v1", "video.qos"])?;
+    let (sink, output) = callbacks();
+    let session = f
+        .client
+        .open_display_extension(f.peer(), "display-1".into(), sink)?;
+    let publisher = f.attach();
+    output.connected("connected");
+    assert!(publisher.attach.get("receiver_id").is_none());
+    assert!(publisher.attach.get("attempt").is_none());
+    assert!(publisher.enable.get("feedback").is_none());
+    publisher.frame(1, 1, true, IDR);
+    output.frame(1, IDR);
+    session.ack_frame(1)?;
+    session.release()?;
+    assert!(publisher
+        .expect("display.extension.release")
+        .get("receiver_id")
+        .is_none());
+    let f = Fixture::new(&[
+        "native.h264",
+        "display.extension.source.v1",
+        "bad-extension",
+    ])?;
+    assert!(f
+        .client
+        .open_display_extension(f.peer(), "display-1".into(), callbacks().0)
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn unsolicited_and_late_clipboard_responses_never_reach_callbacks() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    let (sink, output) = callbacks();
+    let request = f.request(WindowTarget::ResumeSession {
+        session_id: "existing".into(),
+    });
+    let session = f.client.open_window_session(request, sink)?;
+    let publisher = f.attach();
+    output.connected("connected");
+    let error = session.copy_clipboard(1).unwrap_err();
+    assert_eq!(error.to_string(), "clipboard_timeout");
+    let copy = publisher.expect("clipboard.copy");
+    publisher.event(json!({"type":"clipboard.data","window_id":1,"request_id":copy["request_id"],"text":"late"}));
+    publisher.event(json!({"type":"session.exited"}));
+    assert_eq!(output.status("stopped")["code"], "session_exited");
+    Ok(())
+}
+
+#[test]
+fn revoked_peer_terminates_active_channel_without_relaunch() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    let (sink, output) = callbacks();
+    let request = f.request(WindowTarget::ResumeSession {
+        session_id: "existing".into(),
+    });
+    let _session = f.client.open_window_session(request, sink)?;
+    let _publisher = f.attach();
+    output.connected("connected");
+    f.client.revoke_peer(f.peer())?;
+    output.status("reconnecting");
+    assert_eq!(output.status("stopped")["code"], "unpaired_device");
+    Ok(())
+}
+
+// A host JVM exercises the real symbol lookup, GlobalRef, local frames,
+// callbacks into Java and reentrant acknowledgements back into Rust.
+#[cfg(feature = "host-jni")]
+#[test]
+fn jvm_calls_every_export_over_quic() -> Result<()> {
+    use std::{
+        env,
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let f = Fixture::new(FULL)?;
+    let lib = env::current_exe()?.with_file_name(format!(
+        "{}paneferry_mobile{}",
+        env::consts::DLL_PREFIX,
+        env::consts::DLL_SUFFIX
+    ));
+    let mut java = Command::new("java")
+        .arg("-Xcheck:jni")
+        .arg("tests/NativeBridge.java")
+        .arg(lib)
+        .arg(f.root.path().join("jvm"))
+        .arg(f.peer())
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let pair = json!({"op":"pair","address":f.source.address().to_string(),"invitation":f._runtime.block_on(f.source.invite())?});
+    writeln!(java.stdin.take().unwrap(), "{pair}")?;
+    let publisher = f.attach();
+    publisher.expect("window.focus");
+    for id in 1..=64 {
+        publisher.frame(id, 1, true, IDR);
+        assert_eq!(publisher.expect("video.feedback")["frame_id"], id);
+    }
+    publisher.expect("session.detach");
+    let display = f.attach();
+    display.expect("display.extension.release");
+    assert!(java.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn extension_recovers_a_lost_first_snapshot_under_the_original_receiver_id() -> Result<()> {
+    let f = Fixture::new(&[
+        "native.h264",
+        "display.extension.source.v1",
+        "display.extension.resume.v1",
+        "lost-snapshot",
+    ])?;
+    let (sink, output) = callbacks();
+    let session = f
+        .client
+        .open_display_extension(f.peer(), "display-1".into(), sink)?;
+    let first = f.attach();
+    let next = f.attach();
+    output.status("reconnecting");
+    output.connected("connected");
+    assert_eq!(first.attach["receiver_id"], next.attach["receiver_id"]);
+    assert_eq!(next.attach["attempt"], 2);
+    session.release()?;
+    assert_eq!(
+        next.expect("display.extension.release")["receiver_id"],
+        first.attach["receiver_id"]
+    );
+    Ok(())
+}
+
+#[test]
+fn launch_mode_defaults_to_the_original_desktop_and_isolation_is_explicit() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    for (launch_mode, expected) in [
+        (LaunchMode::Auto, "desktop"),
+        (LaunchMode::Isolated, "isolated"),
+    ] {
+        let request = f.request(WindowTarget::LaunchApp {
+            app_id: "editor".into(),
+            launch_mode,
+        });
+        let session = f.client.open_window_session(request, callbacks().0)?;
+        let source = f.attach();
+        assert_eq!(source.launch.as_ref().unwrap()["launch_mode"], expected);
+        session.detach()?;
+        source.expect("session.detach");
+    }
+    let legacy = Fixture::new(&["native.h264", "session.resume"])?;
+    let request = legacy.request(WindowTarget::LaunchApp {
+        app_id: "open-1".into(),
+        launch_mode: LaunchMode::Auto,
+    });
+    assert!(legacy
+        .client
+        .open_window_session(request, callbacks().0)
+        .is_err());
+    let request = legacy.request(WindowTarget::LaunchApp {
+        app_id: "editor".into(),
+        launch_mode: LaunchMode::Auto,
+    });
+    let session = legacy.client.open_window_session(request, callbacks().0)?;
+    let source = legacy.attach();
+    assert!(source.launch.as_ref().unwrap().get("launch_mode").is_none());
+    session.detach()?;
+    source.expect("session.detach");
+    Ok(())
+}

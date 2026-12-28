@@ -1,0 +1,103 @@
+# 窗渡 PaneFerry Android 接收核心
+
+`paneferry-mobile-core` 在应用进程内复用配对 QUIC 和 RWN/2。客户端使用临时 IPv4 UDP 端口，接收已认证连接上的反向媒体流。无需启动网络子进程或绑定本机 IPC。协议限制见[线协议](../../docs/wire-contract.md)与[威胁模型](../../docs/threat-model.md)。
+
+## Kotlin 接口
+
+```kotlin
+package io.lanremoteapp.android.nativebridge
+
+import androidx.annotation.Keep
+
+@Keep
+object NativeBridge {
+    init { System.loadLibrary("paneferry_mobile") }
+
+    @Keep
+    interface Callbacks {
+        fun onEvent(eventJson: String)
+        fun onVideoFrame(metaJson: String, annexB: ByteArray)
+    }
+
+    external fun nativeCreate(stateDir: String, deviceName: String): Long
+    external fun nativeClient(client: Long, requestJson: String): String
+    external fun nativeOpenWindow(client: Long, requestJson: String, callbacks: Callbacks): Long
+    external fun nativeOpenDisplay(client: Long, peerId: String, offer: String, callbacks: Callbacks): Long
+    external fun nativeCommand(session: Long, requestJson: String): String
+    external fun nativeClose(handle: Long)
+}
+```
+
+保留类名、导出方法和回调实现的方法名。每个客户端使用独立的应用私有目录，例如 `File(context.noBackupFilesDir, "paneferry")`。目录权限为 0700，证书、设备私钥和配对记录由网络层维护。不要向日志、Intent、分析系统或崩溃报告写入请求 JSON、邀请、按键、剪贴板或画面。
+
+所有句柄均为进程内正整数。用 IO 线程创建、查询、打开、复制与关闭。先关闭各会话，再关闭客户端。重复关闭同一句柄安全。窗口关闭发送 `session.detach` 并保留远端程序，副屏关闭发送 `display.extension.release`。释放时若网络完全不可用，源端仍需等恢复期限到期才能回收显示器。每个会话独占自己的控制流，其他会话继续使用已有 QUIC 连接。
+
+失败抛出 `IllegalStateException`，按错误码映射本地提示。不要把错误当成可以重放输入的信号。JSON 请求使用 UTF-8，长度不超过 64 KiB，未知操作和额外字段会被拒绝。除特别标注外，成功无返回数据的操作返回 `{}`。
+
+## 设备操作
+
+`nativeClient` 接受带 `op` 字段的对象。
+
+| op | 其余字段 | 结果 |
+| --- | --- | --- |
+| `status` | 无 | `device_id, name, fingerprint, peers[]` |
+| `pair` | `address, invitation` | 单个已配对设备 |
+| `update_peer_address` | `peer_id, address` | 保存新地址，保留原证书绑定 |
+| `revoke_peer` | `peer_id` | 撤销信任并断开现有连接 |
+| `list_remote_overview` | `peer_id` | `apps[], windows[], desktops[], sessions[], extension` |
+
+设备条目含 `device_id, name, address, fingerprint, connected`。地址接受 IPv4 或可解析到 IPv4 的主机名，可选 `:port`，默认 UDP 42424。每项只读查询分别握手。缺失的目录返回空数组。目录保留 UI 文本、ID 和必要属性，省略图标、可执行路径与参数。副屏不支持时 `extension` 为 null，支持时含可空的 `offer` 和 `pending_ms`。只在用户确认接受后用该设备的邀请打开副屏。
+
+## 会话和回调
+
+`nativeOpenWindow` 的请求形如
+
+```json
+{"peer_id":"<device_id>","max_fps":60,"target":{"type":"launch_app","app_id":"<id>","launch_mode":"desktop"}}
+```
+
+| target.type | 其余字段 |
+| --- | --- |
+| `launch_app` | `app_id` 来自 apps 或 windows 的 id。可选 `launch_mode` 为 `desktop`、`isolated` 或默认的 `auto`。支持模式协商时 auto 选择原桌面，旧端省略该字段。仅显式选择时发送独立运行请求 |
+| `launch_desktop` | `monitor_id` 来自 desktops 的 id |
+| `resume_session` | `session_id` 为已有会话 ID |
+
+`max_fps` 允许 30 或 60，默认 60，协商时服从源端限制。兼容模式使用 8 位 4:2:0。应用启动先以 `attach:false` 准备会话，整桌面先发 `desktop.start`，再用会话 ID 获取快照。断线后只恢复原会话。副屏的接收器 UUID 和递增的尝试序号保存在内存中，按源端能力协商。
+
+- 每次打开使用独立回调对象。回调可能早于打开方法返回，运行在 Tokio 工作线程。快速移交给应用队列，避免在回调内等待 UI 或调用阻塞操作。
+- `onEvent` 先交付 `session.snapshot`，再交付 `{"type":"mobile.state","state":"connected"}`。重连期间状态为 `reconnecting`，成功后收到新快照和 `reconnected`，结束时收到 `stopped` 和可空的 `code`。重试总窗口为 35 秒。还会收到窗口生命周期、输入授权以及只含错误码和可选窗口号的错误事件。
+- `onVideoFrame` 的第二个参数是直接复制到 Java 数组的一个完整 Annex B 访问单元。第一项是对应 RWP 帧元数据 JSON，含 `session_id, window_id, geometry_revision, stream_id, key_frame, width, height, encoded_width, encoded_height` 和可选的 `frame_id`。按窗口和流分配解码器，丢弃旧代次结果，显示时裁掉奇数尺寸的补边。仅在实际绘制后确认该帧。重连时丢弃旧回调队列和待确认帧。
+- 控制端丢失压缩帧时暂停提交依赖帧并调用 `request_keyframe`，等待新独立关键帧。副屏只接收画面，禁止输入。JNI 为回调持有全局引用，每次交付结束释放局部引用，任务退出时释放全局引用。
+
+## 会话命令
+
+`nativeCommand` 同样使用 `op` 字段。副屏只接受 `ack_frame`。输入成功表示已入队，源端可通过控制事件报告失败。
+
+| op | 其余字段及约束 |
+| --- | --- |
+| `send_pointer` | `window_id, x, y, button, pressed`。窗口内像素坐标，按钮 0..7，连续同窗口的移动可合并 |
+| `send_key` | `window_id, keysym, logical_key, pressed`。同时传 X11 数值和 GDK 键名，如 `Return`，按源端能力选择 |
+| `commit_text` | `window_id, text`。仅发送输入法已提交文字 |
+| `configure_window` | `window_id, width, height`。每边 1..4096，最多 8,000,000 像素 |
+| `focus_window` | `window_id` |
+| `ack_frame` | `frame_id`。只接受本次连接已投递的帧，重复或过期确认会被忽略 |
+| `request_keyframe` | `window_id`。需要 `video.keyframe` |
+| `copy_clipboard` | `window_id`。最多等 3 秒，返回 `{"text":"…"}`。只接受匹配本次请求的响应 |
+| `paste_clipboard` | `window_id, text` |
+
+文本必须非空、无 NUL、UTF-8 最多 8192 字节。剪贴板只允许用户主动复制或粘贴，声明 `clipboard.remote-only` 的设备禁止上述两个跨设备操作。
+
+## 本地验证
+
+在仓库根目录执行。可选的 `host-jni` 使用本机 JDK 的 `java -Xcheck:jni`，实际载入共享库并通过配对 QUIC 测试全部六个方法。
+
+```sh
+cargo test -p paneferry-mobile-core
+cargo test -p paneferry-mobile-core --features host-jni --test loopback jvm_calls
+ANDROID_HOME="$HOME/Library/Android/sdk" \
+ANDROID_NDK_HOME="$HOME/Library/Android/sdk/ndk/27.3.13750724" \
+PATH="$HOME/.cargo/bin:$PATH" \
+cargo ndk -t arm64-v8a -P 26 build --release -p paneferry-mobile-core
+```
+
+Android 产物位于 `target/aarch64-linux-android/release/libpaneferry_mobile.so`。JVM 测试覆盖 JNI 调用和帧数据交付，MediaCodec 解码、实际绘制与 Android 生命周期仍需在应用阶段实机验收。

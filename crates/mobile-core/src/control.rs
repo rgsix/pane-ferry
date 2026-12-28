@@ -1,0 +1,541 @@
+//! Bounded, generation-local input. The reader, writer and calling threads
+//! never hold the same lock across I/O or a callback.
+use crate::{
+    video::{self, Geometry, Stream},
+    wire::{Capabilities, Link},
+};
+use anyhow::{ensure, Context, Result};
+use paneferry_protocol::{dimensions, validate_text};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{mpsc, Arc, Condvar, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    runtime::Handle,
+    sync::{watch, Notify},
+};
+use uuid::Uuid;
+
+const COPY_TIMEOUT: Duration = Duration::from_secs(3);
+const FEEDBACK_INTERVAL: Duration = Duration::from_millis(16);
+const QUEUE_LIMIT: usize = 128;
+
+struct CopyRequest {
+    id: String,
+    deadline: Instant,
+    reply: mpsc::SyncSender<String>,
+}
+
+#[derive(Default)]
+struct State {
+    active: bool,
+    input_paused: bool,
+    finished: Option<bool>,
+    caps: Capabilities,
+    windows: HashMap<u32, Geometry>,
+    streams: HashMap<u32, Stream>,
+    refresh: HashMap<u32, Instant>,
+    requests: VecDeque<Value>,
+    copies: HashMap<u32, CopyRequest>,
+    drawn: Option<u64>,
+    delivered: VecDeque<(u64, u32)>,
+}
+
+fn movement(request: &Value) -> bool {
+    request["type"] == "input.pointer" && request["button"] == 0
+}
+
+impl State {
+    fn push(&mut self, mut request: Value) -> Result<()> {
+        request["version"] = json!(1);
+        if movement(&request) {
+            if let Some(last) = self
+                .requests
+                .back_mut()
+                .filter(|last| movement(last) && last["window_id"] == request["window_id"])
+            {
+                *last = request;
+                return Ok(());
+            }
+        }
+        ensure!(self.requests.len() < QUEUE_LIMIT, "input_queue_full");
+        self.requests.push_back(request);
+        Ok(())
+    }
+
+    fn invalidate(&mut self, window: u32) {
+        self.streams.remove(&window);
+        self.refresh.remove(&window);
+        self.requests.retain(|r| r["window_id"] != window);
+        self.copies.remove(&window);
+        self.delivered.retain(|(_, id)| *id != window);
+    }
+
+    fn keyframe(&mut self, id: u32) -> Result<()> {
+        ensure!(self.caps.has("video.keyframe"), "unsupported_capability");
+        self.streams.remove(&id);
+        if !self
+            .refresh
+            .get(&id)
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+        {
+            self.push(json!({"type":"video.keyframe","window_id":id}))?;
+            self.refresh.insert(id, Instant::now());
+        }
+        Ok(())
+    }
+
+    fn next(&mut self) -> Option<Value> {
+        while let Some(request) = self.requests.pop_front() {
+            if request["type"] == "clipboard.copy" {
+                let id = request["window_id"].as_u64()? as u32;
+                if !self
+                    .copies
+                    .get(&id)
+                    .is_some_and(|p| request["request_id"] == p.id && Instant::now() < p.deadline)
+                {
+                    continue;
+                }
+            }
+            return Some(request);
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Controls {
+    state: Mutex<State>,
+    wake: Notify,
+    pub stop: watch::Sender<bool>,
+    done: Condvar,
+}
+
+impl Controls {
+    pub fn activate(&self, caps: Capabilities, windows: HashMap<u32, Geometry>) {
+        *self.state.lock().unwrap() = State {
+            active: true,
+            caps,
+            windows,
+            ..State::default()
+        };
+    }
+
+    pub fn disconnect(&self) {
+        // Never replay input, confirmations or clipboard requests on a redial.
+        *self.state.lock().unwrap() = State::default();
+    }
+
+    pub fn finish(&self, ok: bool) {
+        self.state.lock().unwrap().finished = Some(ok);
+        self.done.notify_all();
+    }
+
+    pub fn window(&self, event: &Value) -> Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        let id = event["window_id"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .context("invalid_protocol")?;
+        if event["type"] == "window.destroyed" {
+            state.invalidate(id);
+            return Ok(state.windows.remove(&id).is_some());
+        }
+        let next = Geometry::parse(event)?;
+        if event["type"] == "window.metadata" {
+            let Some(old) = state.windows.get(&id) else {
+                return Ok(false);
+            };
+            if next.geometry_revision < old.geometry_revision {
+                return Ok(false);
+            }
+            if *old == next {
+                return Ok(true);
+            }
+        }
+        ensure!(
+            state.windows.contains_key(&id) || state.windows.len() < 128,
+            "invalid_protocol"
+        );
+        state.invalidate(id);
+        state.windows.insert(id, next);
+        Ok(true)
+    }
+
+    pub fn frame(&self, meta: &Value, payload: &[u8]) -> Result<bool> {
+        let id = meta["window_id"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .context("invalid_video")?;
+        let (window, prior) = {
+            let state = self.state.lock().unwrap();
+            let Some(window) = state.windows.get(&id) else {
+                return Ok(false);
+            };
+            (*window, state.streams.get(&id).copied())
+        };
+        let result = video::validate(meta, payload, window, prior);
+        let mut state = self.state.lock().unwrap();
+        if self.stop_requested() || (prior.is_some() && !state.streams.contains_key(&id)) {
+            return Ok(false);
+        }
+        let Ok(stream) = result else {
+            // A broken GOP invalidates only this window. An old publisher
+            // without refresh support cannot safely continue the session.
+            state
+                .keyframe(id)
+                .map_err(|_| anyhow::anyhow!("invalid_video"))?;
+            self.wake.notify_one();
+            return Ok(false);
+        };
+        state.streams.insert(id, stream);
+        state.refresh.remove(&id);
+        if let Some(frame) = meta["frame_id"].as_u64().filter(|_| state.caps.feedback) {
+            if state.delivered.len() == 128 {
+                state.delivered.pop_front();
+            }
+            state.delivered.push_back((frame, id));
+        }
+        Ok(true)
+    }
+
+    pub fn authorization(&self, status: &Value) {
+        let mut state = self.state.lock().unwrap();
+        state.input_paused = status != "ready";
+        if state.input_paused {
+            state.requests.retain(|r| r["type"] == "video.keyframe");
+            state.copies.clear();
+        }
+    }
+
+    pub fn copy_result(&self, event: &Value) {
+        let mut state = self.state.lock().unwrap();
+        let id = event["window_id"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok());
+        if event["type"] == "error" {
+            if let Some(id) = id {
+                state.copies.remove(&id);
+            } else {
+                state.copies.clear();
+            }
+            return;
+        }
+        let Some(id) = id else {
+            return;
+        };
+        if !state
+            .copies
+            .get(&id)
+            .is_some_and(|p| event["request_id"] == p.id)
+        {
+            return;
+        }
+        if let Some(p) = state.copies.remove(&id) {
+            if let Some(text) = event["text"]
+                .as_str()
+                .filter(|s| Instant::now() < p.deadline && validate_text(s).is_ok())
+            {
+                let _ = p.reply.send(text.to_owned());
+            }
+        }
+    }
+
+    pub fn stop_requested(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    async fn next(&self, feedback_at: Instant) -> Option<Value> {
+        loop {
+            let delay = {
+                let mut state = self.state.lock().unwrap();
+                if state.drawn.is_some() && Instant::now() >= feedback_at {
+                    return Some(
+                        json!({"version":1,"type":"video.feedback","frame_id":state.drawn.take()}),
+                    );
+                }
+                if let Some(request) = state.next() {
+                    return Some(request);
+                }
+                if self.stop_requested() && state.drawn.is_none() {
+                    return None;
+                }
+                state.drawn.is_some()
+            };
+            tokio::select! {
+                _ = self.wake.notified() => {},
+                _ = tokio::time::sleep_until(feedback_at.into()), if delay => {},
+            }
+        }
+    }
+
+    pub async fn write(&self, link: &Link) -> Result<()> {
+        let mut feedback_at = Instant::now();
+        while let Some(request) = self.next(feedback_at).await {
+            link.channel.send(&request).await?;
+            if request["type"] == "video.feedback" {
+                feedback_at = Instant::now() + FEEDBACK_INTERVAL;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct SessionHandle {
+    pub controls: Arc<Controls>,
+    // Keep the executor alive if a caller drops the client before its sessions.
+    pub _runtime: Arc<crate::Executor>,
+}
+
+impl SessionHandle {
+    fn update<T>(&self, op: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        let mut state = self.controls.state.lock().unwrap();
+        ensure!(
+            state.active && !self.controls.stop_requested(),
+            "session_inactive"
+        );
+        let result = op(&mut state)?;
+        self.controls.wake.notify_one();
+        Ok(result)
+    }
+
+    fn ack(&self, frame: u64) -> Result<()> {
+        ensure!(frame > 0, "invalid_frame");
+        self.update(|s| {
+            if let Some(index) = s.delivered.iter().position(|(f, _)| *f == frame) {
+                s.delivered.drain(..=index);
+                s.drawn = Some(frame);
+            }
+            Ok(())
+        })
+    }
+
+    fn stop(&self) {
+        self.controls.stop.send_replace(true);
+        self.controls.wake.notify_one();
+    }
+
+    fn close(&self) -> Result<()> {
+        self.stop();
+        // A reentrant callback cannot wait on the task delivering that callback.
+        if Handle::try_current().is_ok() {
+            return Ok(());
+        }
+        let state = self.controls.state.lock().unwrap();
+        let (state, _) = self
+            .controls
+            .done
+            .wait_timeout_while(state, Duration::from_secs(16), |s| s.finished.is_none())
+            .unwrap();
+        ensure!(state.finished == Some(true), "close_failed");
+        Ok(())
+    }
+}
+
+impl Drop for SessionHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub struct WindowSession(pub(crate) SessionHandle);
+pub struct DisplayExtensionSession(pub(crate) SessionHandle);
+
+impl DisplayExtensionSession {
+    pub fn ack_frame(&self, frame_id: u64) -> Result<()> {
+        self.0.ack(frame_id)
+    }
+    pub fn release(&self) -> Result<()> {
+        self.0.close()
+    }
+}
+
+impl WindowSession {
+    fn input<T>(
+        &self,
+        id: u32,
+        visible: bool,
+        op: impl FnOnce(&mut State) -> Result<T>,
+    ) -> Result<T> {
+        self.0.update(|s| {
+            ensure!(
+                s.windows.get(&id).is_some_and(|w| !visible || w.visible),
+                "window_unavailable"
+            );
+            ensure!(!s.input_paused, "input_unavailable");
+            op(s)
+        })
+    }
+
+    pub fn send_pointer(
+        &self,
+        window_id: u32,
+        x: i32,
+        y: i32,
+        button: u8,
+        pressed: bool,
+    ) -> Result<()> {
+        self.input(window_id, true, |s| {
+            let w = s.windows[&window_id];
+            ensure!(button <= 7 && (0..w.width as i32).contains(&x) && (0..w.height as i32).contains(&y), "invalid_pointer");
+            s.push(json!({"type":"input.pointer","window_id":window_id,"x":x,"y":y,"button":button,"pressed":pressed}))
+        })
+    }
+
+    pub fn send_key(
+        &self,
+        window_id: u32,
+        keysym: u32,
+        logical_key: &str,
+        pressed: bool,
+    ) -> Result<()> {
+        self.input(window_id, true, |s| {
+            if s.caps.has("input.key.logical") {
+                ensure!(logical_key.len() <= 32 && paneferry_protocol::identifier(logical_key), "invalid_key");
+                s.push(json!({"type":"input.key.logical","window_id":window_id,"key":logical_key,"pressed":pressed}))
+            } else {
+                ensure!(keysym != 0, "invalid_key");
+                s.push(json!({"type":"input.key","window_id":window_id,"keysym":keysym,"pressed":pressed}))
+            }
+        })
+    }
+
+    pub fn commit_text(&self, window_id: u32, text: &str) -> Result<()> {
+        validate_text(text)?;
+        self.input(window_id, true, |s| {
+            ensure!(s.caps.has("input.text.commit"), "unsupported_capability");
+            s.push(json!({"type":"input.text.commit","window_id":window_id,"text":text}))
+        })
+    }
+
+    pub fn configure_window(&self, window_id: u32, width: u32, height: u32) -> Result<()> {
+        dimensions(width, height)?;
+        self.input(window_id, true, |s| s.push(json!({"type":"window.configure","window_id":window_id,"width":width,"height":height})))
+    }
+
+    pub fn focus_window(&self, window_id: u32) -> Result<()> {
+        self.input(window_id, false, |s| {
+            s.push(json!({"type":"window.focus","window_id":window_id}))
+        })
+    }
+
+    pub fn ack_frame(&self, frame_id: u64) -> Result<()> {
+        self.0.ack(frame_id)
+    }
+
+    pub fn request_keyframe(&self, window_id: u32) -> Result<()> {
+        self.0.update(|s| {
+            ensure!(
+                s.windows.get(&window_id).is_some_and(|w| w.visible),
+                "window_unavailable"
+            );
+            s.keyframe(window_id)
+        })
+    }
+
+    pub fn copy_clipboard(&self, window_id: u32) -> Result<String> {
+        ensure!(Handle::try_current().is_err(), "io_thread_required");
+        let (reply, receiver) = mpsc::sync_channel(1);
+        let id = Uuid::new_v4().to_string();
+        let deadline = Instant::now() + COPY_TIMEOUT;
+        self.input(window_id, true, |s| {
+            ensure!(
+                !s.caps.has("clipboard.remote-only"),
+                "clipboard_remote_only"
+            );
+            ensure!(!s.copies.contains_key(&window_id), "copy_pending");
+            s.push(json!({"type":"clipboard.copy","window_id":window_id,"request_id":id}))?;
+            s.copies.insert(
+                window_id,
+                CopyRequest {
+                    id: id.clone(),
+                    deadline,
+                    reply,
+                },
+            );
+            Ok(())
+        })?;
+        let result = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let mut state = self.0.controls.state.lock().unwrap();
+        if state.copies.get(&window_id).is_some_and(|c| c.id == id) {
+            state.copies.remove(&window_id);
+        }
+        result.map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => anyhow::anyhow!("clipboard_timeout"),
+            mpsc::RecvTimeoutError::Disconnected => anyhow::anyhow!("clipboard_copy_failed"),
+        })
+    }
+
+    pub fn paste_clipboard(&self, window_id: u32, text: &str) -> Result<()> {
+        validate_text(text)?;
+        self.input(window_id, true, |s| {
+            ensure!(
+                !s.caps.has("clipboard.remote-only"),
+                "clipboard_remote_only"
+            );
+            s.push(json!({"type":"clipboard.paste","window_id":window_id,"text":text}))
+        })
+    }
+
+    pub fn detach(&self) -> Result<()> {
+        self.0.close()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_merges_only_across_consecutive_unsent_moves_on_one_window() -> Result<()> {
+        let mut state = State::default();
+        for (window_id, x, button) in [
+            (1, 1, 0),
+            (1, 2, 0),
+            (1, 3, 1),
+            (1, 4, 0),
+            (2, 5, 0),
+            (2, 6, 0),
+            (2, 7, 4),
+            (2, 8, 0),
+        ] {
+            state.push(
+                json!({"type":"input.pointer","button":button,"window_id":window_id,"x":x}),
+            )?;
+        }
+        let xs: Vec<_> = state
+            .requests
+            .iter()
+            .map(|v| v["x"].as_u64().unwrap())
+            .collect();
+        assert_eq!(xs, [2, 3, 4, 6, 7, 8]);
+        for _ in state.requests.len()..QUEUE_LIMIT {
+            state.push(json!({"type":"window.focus","window_id":1}))?;
+        }
+        assert!(state
+            .push(json!({"type":"window.focus","window_id":2}))
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn input_permission_pause_and_disconnect_discard_queued_actions() -> Result<()> {
+        let controls = Controls::default();
+        let mut state = controls.state.lock().unwrap();
+        state.push(json!({"type":"input.key"}))?;
+        state.push(json!({"type":"video.keyframe","window_id":1}))?;
+        drop(state);
+        controls.authorization(&json!("paused"));
+        controls.authorization(&json!("ready"));
+        let mut state = controls.state.lock().unwrap();
+        assert_eq!(state.next().unwrap()["type"], "video.keyframe");
+        assert!(state.next().is_none());
+        state.push(json!({"type":"window.focus","window_id":1}))?;
+        drop(state);
+        controls.disconnect();
+        assert!(controls.state.lock().unwrap().next().is_none());
+        Ok(())
+    }
+}

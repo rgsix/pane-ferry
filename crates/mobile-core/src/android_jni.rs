@@ -1,0 +1,360 @@
+//! JNI contract for io.lanremoteapp.android.nativebridge.NativeBridge.
+//! See ../README.md for Kotlin declarations, operation schemas and lifetimes.
+//! No Java-visible raw pointers. Lookups clone the handle and release the table
+//! lock before any I/O, waiting, Java calls, or shutdown.
+use crate::{DisplayExtensionSession, MobileClient, SessionCallback, WindowSession};
+use anyhow::{ensure, Context, Result};
+use jni::{
+    objects::{GlobalRef, JObject, JString, JValue},
+    sys::{jlong, jstring},
+    JNIEnv, JavaVM,
+};
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{Arc, LazyLock, Mutex},
+};
+
+#[derive(Clone)]
+enum Resource {
+    Client(Arc<MobileClient>),
+    Window(Arc<WindowSession>),
+    Display(Arc<DisplayExtensionSession>),
+}
+
+#[derive(Default)]
+struct Registry {
+    next: jlong,
+    entries: HashMap<jlong, Resource>,
+}
+
+static HANDLES: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
+
+fn register(value: Resource) -> Result<jlong> {
+    let mut table = HANDLES.lock().unwrap();
+    let key = table.next.checked_add(1).context("handle_limit")?;
+    table.next = key;
+    table.entries.insert(key, value);
+    Ok(key)
+}
+
+fn resource(key: jlong) -> Result<Resource> {
+    HANDLES
+        .lock()
+        .unwrap()
+        .entries
+        .get(&key)
+        .cloned()
+        .context("invalid_handle")
+}
+
+fn client(key: jlong) -> Result<Arc<MobileClient>> {
+    match resource(key)? {
+        Resource::Client(c) => Ok(c),
+        _ => anyhow::bail!("invalid_handle"),
+    }
+}
+
+// Never stringify a serde error (it may quote the input), a Java exception
+// or a remote error message into Logcat. Only stable codes cross the boundary.
+fn invoke<'a, T: Default>(mut env: JNIEnv<'a>, f: impl FnOnce(&mut JNIEnv<'a>) -> Result<T>) -> T {
+    let error = match catch_unwind(AssertUnwindSafe(|| f(&mut env))) {
+        Ok(Ok(value)) => return value,
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "native_failure".to_owned(),
+    };
+    let code = if error.len() <= 64 && error.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        error.as_str()
+    } else {
+        "operation_failed"
+    };
+    if !env.exception_check().unwrap_or(true) {
+        let _ = env.throw_new("java/lang/IllegalStateException", code);
+    }
+    T::default()
+}
+
+fn string(env: &mut JNIEnv, input: &JString) -> Result<String> {
+    let text: String = env.get_string(input)?.into();
+    ensure!(text.len() <= 65536, "invalid_request");
+    Ok(text)
+}
+
+fn parse<T: DeserializeOwned>(env: &mut JNIEnv, input: &JString) -> Result<T> {
+    serde_json::from_str(&string(env, input)?)
+        .ok()
+        .context("invalid_request")
+}
+
+fn output(env: &JNIEnv, value: Value) -> Result<jstring> {
+    Ok(env.new_string(value.to_string())?.into_raw())
+}
+
+struct Callbacks {
+    vm: JavaVM,
+    target: GlobalRef,
+}
+
+impl Callbacks {
+    fn create(env: &mut JNIEnv, target: JObject) -> Result<Arc<Self>> {
+        let class = env.get_object_class(&target)?;
+        env.get_method_id(&class, "onEvent", "(Ljava/lang/String;)V")?;
+        env.get_method_id(&class, "onVideoFrame", "(Ljava/lang/String;[B)V")?;
+        Ok(Arc::new(Self {
+            vm: env.get_java_vm()?,
+            target: env.new_global_ref(target)?,
+        }))
+    }
+
+    fn deliver(&self, value: &Value, bytes: Option<&[u8]>) {
+        let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else {
+            return;
+        };
+        // Tokio workers live across frames. Limit JNI locals to this call,
+        // including the byte[] and temporary class refs used by call_method.
+        let result: jni::errors::Result<()> = env.with_local_frame(8, |env| {
+            let meta = env.new_string(value.to_string())?;
+            let text = JValue::Object(&meta);
+            if let Some(bytes) = bytes {
+                let payload = env.byte_array_from_slice(bytes)?;
+                env.call_method(
+                    self.target.as_obj(),
+                    "onVideoFrame",
+                    "(Ljava/lang/String;[B)V",
+                    &[text, JValue::Object(&payload)],
+                )?;
+            } else {
+                env.call_method(
+                    self.target.as_obj(),
+                    "onEvent",
+                    "(Ljava/lang/String;)V",
+                    &[text],
+                )?;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            // A thrown callback must not poison subsequent JNI work on this
+            // worker. Do not describe exceptions (which prints their contents).
+            let _ = env.exception_clear();
+        }
+    }
+}
+
+impl SessionCallback for Callbacks {
+    fn on_event(&self, event: &Value) {
+        self.deliver(event, None);
+    }
+    fn on_video_frame(&self, meta: &Value, payload: &[u8]) {
+        self.deliver(meta, Some(payload));
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum ClientRequest {
+    Status {},
+    Pair { address: String, invitation: String },
+    UpdatePeerAddress { peer_id: String, address: String },
+    RevokePeer { peer_id: String },
+    ListRemoteOverview { peer_id: String },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Command {
+    SendPointer {
+        window_id: u32,
+        x: i32,
+        y: i32,
+        button: u8,
+        pressed: bool,
+    },
+    SendKey {
+        window_id: u32,
+        keysym: u32,
+        logical_key: String,
+        pressed: bool,
+    },
+    CommitText {
+        window_id: u32,
+        text: String,
+    },
+    ConfigureWindow {
+        window_id: u32,
+        width: u32,
+        height: u32,
+    },
+    FocusWindow {
+        window_id: u32,
+    },
+    AckFrame {
+        frame_id: u64,
+    },
+    RequestKeyframe {
+        window_id: u32,
+    },
+    CopyClipboard {
+        window_id: u32,
+    },
+    PasteClipboard {
+        window_id: u32,
+        text: String,
+    },
+}
+
+fn command(key: jlong, request: Command) -> Result<Value> {
+    use Command::*;
+    let session = resource(key)?;
+    if let Resource::Display(display) = session {
+        let AckFrame { frame_id } = request else {
+            anyhow::bail!("read_only")
+        };
+        display.ack_frame(frame_id)?;
+        return Ok(json!({}));
+    }
+    let Resource::Window(window) = session else {
+        anyhow::bail!("invalid_handle")
+    };
+    match request {
+        SendPointer {
+            window_id,
+            x,
+            y,
+            button,
+            pressed,
+        } => window.send_pointer(window_id, x, y, button, pressed)?,
+        SendKey {
+            window_id,
+            keysym,
+            logical_key,
+            pressed,
+        } => window.send_key(window_id, keysym, &logical_key, pressed)?,
+        CommitText { window_id, text } => window.commit_text(window_id, &text)?,
+        ConfigureWindow {
+            window_id,
+            width,
+            height,
+        } => window.configure_window(window_id, width, height)?,
+        FocusWindow { window_id } => window.focus_window(window_id)?,
+        AckFrame { frame_id } => window.ack_frame(frame_id)?,
+        RequestKeyframe { window_id } => window.request_keyframe(window_id)?,
+        CopyClipboard { window_id } => {
+            return Ok(json!({"text":window.copy_clipboard(window_id)?}))
+        }
+        PasteClipboard { window_id, text } => window.paste_clipboard(window_id, &text)?,
+    }
+    Ok(json!({}))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_lanremoteapp_android_nativebridge_NativeBridge_nativeCreate(
+    env: JNIEnv,
+    _: JObject,
+    dir: JString,
+    name: JString,
+) -> jlong {
+    invoke(env, |env| {
+        let client = MobileClient::new(string(env, &dir)?.into(), string(env, &name)?)?;
+        register(Resource::Client(Arc::new(client)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_lanremoteapp_android_nativebridge_NativeBridge_nativeClient(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    request: JString,
+) -> jstring {
+    use ClientRequest::*;
+    invoke(env, |env| {
+        let client = client(handle)?;
+        let result = match parse(env, &request)? {
+            Status {} => json!(client.status()),
+            Pair {
+                address,
+                invitation,
+            } => json!(client.pair(address, invitation)?),
+            UpdatePeerAddress { peer_id, address } => {
+                client.update_peer_address(peer_id, address)?;
+                json!({})
+            }
+            RevokePeer { peer_id } => {
+                client.revoke_peer(peer_id)?;
+                json!({})
+            }
+            ListRemoteOverview { peer_id } => json!(client.list_remote_overview(peer_id)?),
+        };
+        output(env, result)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_lanremoteapp_android_nativebridge_NativeBridge_nativeOpenWindow(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    request: JString,
+    callback: JObject,
+) -> jlong {
+    invoke(env, |env| {
+        let session = client(handle)?
+            .open_window_session(parse(env, &request)?, Callbacks::create(env, callback)?)?;
+        register(Resource::Window(session))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_lanremoteapp_android_nativebridge_NativeBridge_nativeOpenDisplay(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    peer: JString,
+    offer: JString,
+    callback: JObject,
+) -> jlong {
+    invoke(env, |env| {
+        let session = client(handle)?.open_display_extension(
+            string(env, &peer)?,
+            string(env, &offer)?,
+            Callbacks::create(env, callback)?,
+        )?;
+        register(Resource::Display(session))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_lanremoteapp_android_nativebridge_NativeBridge_nativeCommand(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    request: JString,
+) -> jstring {
+    invoke(env, |env| {
+        let value = command(handle, parse(env, &request)?)?;
+        output(env, value)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_lanremoteapp_android_nativebridge_NativeBridge_nativeClose(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+) {
+    invoke(env, |_| {
+        ensure!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "io_thread_required"
+        );
+        let entry = HANDLES.lock().unwrap().entries.remove(&handle);
+        match entry {
+            Some(Resource::Window(w)) => w.detach(),
+            Some(Resource::Display(d)) => d.release(),
+            Some(Resource::Client(_)) | None => Ok(()),
+        }
+    })
+}

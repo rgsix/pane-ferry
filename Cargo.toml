@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/audio", "crates/backend-windows", "crates/platform", "crates/protocol", "crates/transport", "crates/network", "crates/core", "crates/backend-x11", "crates/capture", "apps/linux-agent", "apps/windows-node"]
+members = ["crates/audio", "crates/backend-windows", "crates/platform", "crates/protocol", "crates/transport", "crates/network", "crates/mobile-core", "crates/core", "crates/backend-x11", "crates/capture", "apps/linux-agent", "apps/windows-node"]
 exclude = ["apps/launcher/src-tauri"]
 [workspace.package]
 license = "PolyForm-Noncommercial-1.0.0"
