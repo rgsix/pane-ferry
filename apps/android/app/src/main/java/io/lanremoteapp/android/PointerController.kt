@@ -126,7 +126,7 @@ internal class PointerController(
         (event.getY(0) + event.getY(1)) / 2f,
     )
 
-    fun touch(event: MotionEvent): Boolean {
+    fun touch(event: MotionEvent, primaryClick: () -> Unit): Boolean {
         val area = viewport ?: return false
         if (mouse(event)) return true
         val point = Pixel(event.x, event.y)
@@ -201,7 +201,7 @@ internal class PointerController(
                             multiple -> if (allowRightClick) click(3)
                             else -> {
                                 if (direct) cursor = area.sourceAt(point.x, point.y) ?: return true
-                                view.performClick()
+                                primaryClick()
                                 lastTap = event.eventTime
                                 lastTapAt = point
                             }

@@ -82,7 +82,7 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
 
     override fun onHoverEvent(event: MotionEvent) = pointer.mouse(event) || super.onHoverEvent(event)
     override fun onGenericMotionEvent(event: MotionEvent) = pointer.mouse(event) || super.onGenericMotionEvent(event)
-    override fun onTouchEvent(event: MotionEvent) = pointer.touch(event)
+    override fun onTouchEvent(event: MotionEvent) = pointer.touch(event) { performClick() }
 
     override fun performClick(): Boolean {
         super.performClick()
@@ -148,7 +148,8 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
     override fun onCheckIsTextEditor() = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        // Keep IME candidate selection available for Chinese input. Do not enable learning.
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT
         outAttrs.imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         outAttrs.initialSelStart = 0
