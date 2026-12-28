@@ -114,8 +114,15 @@ func installedApps() -> [String:PublishedApp] {
 
 struct WindowListEntry {
     let id: String, windowID: UInt32, app: PublishedApp, title: String, isOnScreen: Bool, size: CGSize
-    let sessionID: String?, controlled: Bool
-    var hasTitle: Bool { !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    let sessionID: String?, controlled: Bool, openable: Bool
+    init(id: String, windowID: UInt32, app: PublishedApp, title: String, isOnScreen: Bool, size: CGSize,
+         sessionID: String?, controlled: Bool, openable: Bool = true) {
+        self.id = id; self.windowID = windowID; self.app = app; self.title = title
+        self.isOnScreen = isOnScreen; self.size = size; self.sessionID = sessionID
+        self.controlled = controlled; self.openable = openable
+    }
+    var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var hasTitle: Bool { !trimmedTitle.isEmpty }
 
     @MainActor func publicValue(icons: AppIconCache) -> [String: Any] {
         ["id":id, "window_id":windowID, "app_id":app.id, "name":app.name, "title":String(title.prefix(512)),
@@ -125,10 +132,69 @@ struct WindowListEntry {
     }
 }
 
+/// Snapshot AX window frames once per PID so window.list can tell real
+/// minimized/other-Space windows apart from hidden orderOut/backing windows.
+final class AXWindowSnapshot {
+    private let trusted = AXIsProcessTrusted()
+    private var framesByPID = [pid_t: [CGRect]]()
+
+    func isOpenable(pid: pid_t, frame: CGRect) -> Bool {
+        guard trusted else { return true }
+        let frames: [CGRect]
+        if let cached = framesByPID[pid] {
+            frames = cached
+        } else {
+            let app = AXUIElementCreateApplication(pid)
+            var values: CFTypeRef?
+            var loaded = [CGRect]()
+            if AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &values) == .success,
+               let windows = values as? [AXUIElement] {
+                for window in windows {
+                    var p: CFTypeRef?, s: CFTypeRef?
+                    guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &p) == .success,
+                          AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &s) == .success,
+                          let p = p, let s = s,
+                          CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { continue }
+                    var point = CGPoint.zero, size = CGSize.zero
+                    AXValueGetValue(p as! AXValue, .cgPoint, &point)
+                    AXValueGetValue(s as! AXValue, .cgSize, &size)
+                    loaded.append(CGRect(origin: point, size: size))
+                }
+            }
+            framesByPID[pid] = loaded
+            frames = loaded
+        }
+        return frames.contains {
+            abs($0.minX - frame.minX) < 3 && abs($0.minY - frame.minY) < 3
+                && abs($0.width - frame.width) < 3 && abs($0.height - frame.height) < 3
+        }
+    }
+}
+
 // Presentation only. scan() must retain the full set for child discovery and session refresh.
 func filterDisplayableWindows(_ windows: [WindowListEntry]) -> [WindowListEntry] {
-    let titled = windows.filter(\.hasTitle)
-    let titledApps = Set(titled.map { $0.app.id })
+    struct TitleKey: Hashable { let appID: String; let title: String }
+    let titled = windows.filter { $0.hasTitle && ($0.isOnScreen || $0.sessionID != nil || $0.openable) }
+    let onScreenTitled = titled.filter(\.isOnScreen)
+    let onScreenKeys = Set(onScreenTitled.map { TitleKey(appID: $0.app.id, title: $0.trimmedTitle) })
+    var offScreenKeep = [WindowListEntry]()
+    var offScreenByKey = [TitleKey: WindowListEntry]()
+    for window in titled where !window.isOnScreen {
+        if window.sessionID != nil {
+            offScreenKeep.append(window)
+            continue
+        }
+        let key = TitleKey(appID: window.app.id, title: window.trimmedTitle)
+        if onScreenKeys.contains(key) { continue }
+        if let other = offScreenByKey[key] {
+            let area = window.size.width * window.size.height
+            let otherArea = other.size.width * other.size.height
+            if area < otherArea || (area == otherArea && window.windowID > other.windowID) { continue }
+        }
+        offScreenByKey[key] = window
+    }
+    let keptTitled = onScreenTitled + offScreenKeep + offScreenByKey.values
+    let titledApps = Set(keptTitled.map { $0.app.id })
     var fallbacks = [String: WindowListEntry]()
     for window in windows where window.isOnScreen && !titledApps.contains(window.app.id)
         && window.size.width >= 200 && window.size.height >= 120 {
@@ -139,7 +205,7 @@ func filterDisplayableWindows(_ windows: [WindowListEntry]) -> [WindowListEntry]
         }
         fallbacks[window.app.id] = window
     }
-    return (titled + fallbacks.values).sorted {
+    return (keptTitled + fallbacks.values).sorted {
         if $0.isOnScreen != $1.isOnScreen { return $0.isOnScreen }
         return ($0.app.name, $0.title, $0.windowID) < ($1.app.name, $1.title, $1.windowID)
     }

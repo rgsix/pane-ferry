@@ -43,9 +43,9 @@ import Darwin
         precondition(catalog([installed, user, copy], running: [copy.url.path]) == ["Copy"])
 
         func window(_ id: UInt32, _ app: PublishedApp, _ title: String, visible: Bool = true,
-                    width: CGFloat = 800, height: CGFloat = 600) -> WindowListEntry {
+                    width: CGFloat = 800, height: CGFloat = 600, session: String? = "session", openable: Bool = true) -> WindowListEntry {
             WindowListEntry(id: "w-\(id)", windowID: id, app: app, title: title, isOnScreen: visible,
-                size: CGSize(width: width, height: height), sessionID: "session", controlled: false)
+                size: CGSize(width: width, height: height), sessionID: session, controlled: false, openable: openable)
         }
         let list = [
             window(1, installed, "  \n"), window(2, installed, "", visible: false),
@@ -65,6 +65,18 @@ import Darwin
             precondition(value["width"] as? Int == 334 && value["height"] as? Int == 220)
             precondition(value["minimized"] as? Bool == true)
         }
+        // Off-screen unopenable splash windows and off-screen duplicates of on-screen
+        // titles are dropped when they have no active session; real unique minimized
+        // windows and active sessions are preserved.
+        let dedup = [
+            window(20, other, "Feed", visible: true, session: nil),
+            window(21, other, "Feed", visible: false, session: nil),
+            window(22, other, "Splash", visible: false, session: nil, openable: false),
+            window(23, other, "Docked", visible: false, width: 400, height: 300, session: nil),
+            window(24, other, "Docked", visible: false, width: 900, height: 600, session: nil),
+            window(25, other, "Feed", visible: false, session: "active-session", openable: false)
+        ]
+        precondition(filterDisplayableWindows(dedup).map(\.windowID) == [20, 24, 25])
         print("PASS: app bundle filtering, duplicate selection, window visibility, order and metadata")
     }
 
