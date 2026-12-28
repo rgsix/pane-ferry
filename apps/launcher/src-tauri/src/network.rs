@@ -41,7 +41,7 @@ pub fn directory(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 pub fn binary(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     #[cfg(target_os = "linux")]
     {
-        return Ok(crate::linux::runtime::installation(app)?.network);
+        Ok(crate::linux::runtime::installation(app)?.network)
     }
     #[cfg(not(target_os = "linux"))]
     app.path()
