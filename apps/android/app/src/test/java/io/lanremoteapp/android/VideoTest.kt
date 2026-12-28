@@ -72,6 +72,13 @@ class VideoTest {
         assertTrue(afterReconnect.accept(stream, true))
     }
 
+    @Test fun unsignedStreamIdsAndRepeatedCodecsDoNotAlias() {
+        assertEquals(Long.MIN_VALUE, streamBits("9223372036854775808"))
+        assertEquals(-1L, streamBits("18446744073709551615"))
+        assertNotEquals(streamBits("18446744073709551614"), streamBits("18446744073709551615"))
+        assertNotEquals(CodecGeneration(4), CodecGeneration(4))
+    }
+
     @Test fun normalizeThreeAndFourByteAnnexBStartCodes() {
         val data = parameterSets(byteArrayOf(0, 0, 1, 0x67, 0x12, 0, 0, 0, 1, 0x68, 0x56, 0, 0, 1, 0x65, 1))
         assertArrayEquals(byteArrayOf(0, 0, 0, 1, 0x67, 0x12), data.getValue("csd-0").array())

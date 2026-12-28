@@ -82,7 +82,7 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
     private val state = MutableStateFlow(RemoteState())
     val ui = state.asStateFlow()
     private val handle = AtomicLong()
-    private class Command(val epoch: Long, val body: JSONObject, val videoGeneration: Long?)
+    private class Command(val epoch: Long, val body: JSONObject, val videoGeneration: CodecGeneration?)
     private val commands = Channel<Command>(128)
     val decoder = H264SurfaceDecoder(this)
 
@@ -98,7 +98,7 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
                 for (command in commands) {
                     if (closed.get()) break
                     if (command.epoch != epoch.get()) continue
-                    if (command.videoGeneration != null && command.videoGeneration != decoder.generation) continue
+                    if (command.videoGeneration != null && !decoder.current(command.videoGeneration)) continue
                     try {
                         PaneFerryClient.commandOnIo(id, command.body)
                     } catch (e: Exception) {
@@ -200,7 +200,7 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
         }
     }
 
-    private fun send(snapshot: RemoteState, body: JSONObject, videoGeneration: Long? = null) {
+    private fun send(snapshot: RemoteState, body: JSONObject, videoGeneration: CodecGeneration? = null) {
         if (closed.get() || !snapshot.connected || snapshot.epoch != epoch.get()) return
         if (display && body.optString("op") != "ack_frame") return
         if (!commands.trySend(Command(snapshot.epoch, body, videoGeneration)).isSuccess && !closed.get()) {
@@ -252,7 +252,7 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
         }
     }
 
-    override fun acknowledge(frameId: Long, generation: Long) {
+    override fun acknowledge(frameId: Long, generation: CodecGeneration) {
         send(state.value, op("ack_frame").put("frame_id", frameId), generation)
     }
 

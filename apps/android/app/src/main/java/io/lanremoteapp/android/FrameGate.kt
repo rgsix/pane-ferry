@@ -9,6 +9,12 @@ import java.util.concurrent.atomic.AtomicLong
 internal data class VideoTarget(val windowId: Long, val revision: Long, val size: Dimensions)
 internal data class Stream(val target: VideoTarget, val streamId: Long)
 
+// Use identity equality for codec lifetimes, even if a publisher reuses all of the IDs.
+internal class CodecGeneration(val queueEpoch: Long)
+
+// macOS uses random UInt64 stream IDs. Preserve the entire bit pattern, including the sign bit.
+internal fun streamBits(decimal: String): Long = decimal.toULong().toLong()
+
 /** One instance per connection/selected window. The codec thread owns this state. */
 internal class FrameGate(private val target: VideoTarget) {
     var stream: Stream? = null

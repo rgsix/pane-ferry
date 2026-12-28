@@ -3,18 +3,19 @@ package io.lanremoteapp.android
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.util.JsonReader
 import android.view.Surface
 import android.view.SurfaceHolder
+import java.io.StringReader
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
-import org.json.JSONObject
 
 /** All codec access, including release and output draining, belongs to one background thread. */
 internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolder.Callback {
     interface Listener {
-        fun acknowledge(frameId: Long, generation: Long)
+        fun acknowledge(frameId: Long, generation: CodecGeneration)
         fun requestKeyframe(windowId: Long)
         fun picture(target: VideoTarget?)
         fun failed(code: String)
@@ -28,7 +29,7 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
     private var target: VideoTarget? = null
     private var gate: FrameGate? = null
     private var codec: MediaCodec? = null
-    private var codecGeneration = -1L
+    @Volatile private var codecGeneration: CodecGeneration? = null
     private val output = MediaCodec.BufferInfo()
     private val pending = mutableMapOf<Long, Long?>()
     private var pts = 0L
@@ -37,7 +38,8 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
     private var lowLatency = Build.VERSION.SDK_INT >= 30
     private var requestSent = false
 
-    val generation get() = inbox.generation
+    fun current(generation: CodecGeneration) =
+        codecGeneration === generation && generation.queueEpoch == inbox.generation
 
     init {
         thread(name = "PaneFerry-AVC") {
@@ -45,16 +47,14 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
                 while (!stopped.get()) {
                     when (val item = inbox.poll(if (pending.isEmpty()) 250 else 3)) {
                         is FrameQueue.Control -> item.action()
-                        is FrameQueue.Frame -> if (item.generation == generation) decode(item)
+                        is FrameQueue.Frame -> if (item.generation == inbox.generation) decode(item)
                         FrameQueue.Loss -> recover()
                         null -> Unit
                     }
                     if (pending.isNotEmpty()) {
                         try {
                             drain()
-                        } catch (_: MediaCodec.CodecException) {
-                            brokenCodec()
-                        } catch (_: IllegalStateException) {
+                        } catch (_: RuntimeException) {
                             brokenCodec()
                         }
                     }
@@ -136,17 +136,19 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
     private fun recover() {
         gate?.lost()
         release()
+        // The frame lost during congestion may itself have been the requested IDR.
+        requestSent = false
         refresh()
     }
 
     private fun brokenCodec() {
         lowLatency = false
-        requestSent = false
         recover()
         if (surface?.isValid == true && ++failures >= 3) listener.failed("decoder_failed")
     }
 
     private fun release() {
+        codecGeneration = null
         val old = codec
         codec = null
         pending.clear()
@@ -188,13 +190,12 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
         val destination = surface ?: return
         if (attached.get() !== destination || !destination.isValid) return
         val gate = gate ?: return
-        val meta = JSONObject(frame.meta)
-        val size = Dimensions(meta.getInt("width"), meta.getInt("height"))
-        val geometry = VideoTarget(meta.getLong("window_id"), meta.getLong("geometry_revision"), size)
-        if (geometry != target || meta.getInt("encoded_width") != size.encodedWidth ||
-            meta.getInt("encoded_height") != size.encodedHeight) return
-        val next = Stream(geometry, meta.getLong("stream_id"))
-        val key = meta.getBoolean("key_frame")
+        val meta = FrameMeta(frame.meta)
+        val size = meta.stream.target.size
+        if (meta.stream.target != target || meta.encodedWidth != size.encodedWidth ||
+            meta.encodedHeight != size.encodedHeight) return
+        val next = meta.stream
+        val key = meta.key
         val changed = gate.stream != next
         if (!gate.accept(next, key)) {
             if (gate.needsKeyframe) refresh()
@@ -205,7 +206,7 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
         try {
             val decoder = codec ?: start(size, destination, frame.bytes).also {
                 codec = it
-                codecGeneration = frame.generation
+                codecGeneration = CodecGeneration(frame.generation)
             }
             drain()
             val slot = decoder.dequeueInputBuffer(10_000)
@@ -214,14 +215,14 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
                 recover()
                 return
             }
-            if (frame.generation != generation || attached.get() !== destination) {
+            if (frame.generation != inbox.generation || attached.get() !== destination) {
                 recover()
                 return
             }
             buffer.clear()
             buffer.put(frame.bytes)
             pts += 16_667
-            pending[pts] = meta.optLong("frame_id").takeIf { it > 0 }
+            pending[pts] = meta.frameId
             decoder.queueInputBuffer(slot, 0, frame.bytes.size, pts, if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
         } catch (_: Exception) {
             brokenCodec()
@@ -230,22 +231,60 @@ internal class H264SurfaceDecoder(private val listener: Listener) : SurfaceHolde
 
     private fun drain() {
         val decoder = codec ?: return
+        val token = codecGeneration ?: return
         while (true) {
             val index = decoder.dequeueOutputBuffer(output, 0)
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
             if (index < 0) return
             val render = output.size > 0 && output.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 &&
-                codecGeneration == generation && attached.get() === surface && surface?.isValid == true &&
+                current(token) && attached.get() === surface && surface?.isValid == true &&
                 pending.containsKey(output.presentationTimeUs)
             val id = pending.remove(output.presentationTimeUs)
             decoder.releaseOutputBuffer(index, render)
-            if (render && codecGeneration == generation) {
-                if (id != null) listener.acknowledge(id, codecGeneration)
+            if (render && current(token)) {
+                if (id != null) listener.acknowledge(id, token)
                 if (!visible) listener.picture(target)
                 failures = 0
                 visible = true
             }
         }
+    }
+}
+
+// Android's JSONObject parses overflowing integers as doubles. Read the numeric lexeme
+// directly so two distinct UInt64 stream IDs never collapse to Long.MAX_VALUE.
+private class FrameMeta(json: String) {
+    val stream: Stream
+    var frameId: Long? = null
+    var key = false
+    var encodedWidth = 0
+    var encodedHeight = 0
+
+    init {
+        var id = 0L
+        var revision = 0L
+        var streamId = 0L
+        var width = 0
+        var height = 0
+        JsonReader(StringReader(json)).use { reader ->
+            reader.beginObject()
+            while (reader.hasNext()) {
+                when (reader.nextName()) {
+                    "window_id" -> id = reader.nextLong()
+                    "geometry_revision" -> revision = reader.nextLong()
+                    "stream_id" -> streamId = streamBits(reader.nextString())
+                    "frame_id" -> frameId = reader.nextLong()
+                    "key_frame" -> key = reader.nextBoolean()
+                    "width" -> width = reader.nextInt()
+                    "height" -> height = reader.nextInt()
+                    "encoded_width" -> encodedWidth = reader.nextInt()
+                    "encoded_height" -> encodedHeight = reader.nextInt()
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+        }
+        stream = Stream(VideoTarget(id, revision, Dimensions(width, height)), streamId)
     }
 }
 
