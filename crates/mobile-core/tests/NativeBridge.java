@@ -35,7 +35,8 @@ public final class NativeBridge {
         NativeBridge b = new NativeBridge();
         long client = b.nativeCreate(args[1], "JVM 测试");
         String pair = new BufferedReader(new InputStreamReader(System.in)).readLine();
-        if (!b.nativeClient(client, pair).contains(args[2])) throw new AssertionError("pair");
+        if (pair.contains("\"address\"") || !b.nativeClient(client, pair).contains(args[2]))
+            throw new AssertionError("pair without address");
         String open = "{\"peer_id\":\"" + args[2]
             + "\",\"target\":{\"type\":\"resume_session\",\"session_id\":\"existing\"}}";
         b.session = b.nativeOpenWindow(client, open, b);
@@ -58,6 +59,15 @@ public final class NativeBridge {
         }
         b.nativeClose(display);
         if (!b.stopped.await(5, TimeUnit.SECONDS)) throw new AssertionError("stopped callbacks");
+        String nearby = b.nativeClient(client, "{\"op\":\"discover_lan\"}");
+        if (!nearby.startsWith("{\"devices\":[") || !nearby.endsWith("]}"))
+            throw new AssertionError("discover_lan");
+        try {
+            b.nativeClient(client, "{\"op\":\"discover_lan\",\"address\":\"127.0.0.1\"}");
+            throw new AssertionError("unexpected discovery fields");
+        } catch (IllegalStateException e) {
+            if (!"invalid_request".equals(e.getMessage())) throw e;
+        }
         b.nativeClose(client);
     }
 }

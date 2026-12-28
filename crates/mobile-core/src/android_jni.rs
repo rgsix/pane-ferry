@@ -156,10 +156,24 @@ impl SessionCallback for Callbacks {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum ClientRequest {
     Status {},
-    Pair { address: String, invitation: String },
-    UpdatePeerAddress { peer_id: String, address: String },
-    RevokePeer { peer_id: String },
-    ListRemoteOverview { peer_id: String },
+    DiscoverLan {},
+    Pair {
+        invitation: String,
+        #[serde(default)]
+        address: Option<String>,
+        #[serde(default)]
+        addresses: Vec<String>,
+    },
+    UpdatePeerAddress {
+        peer_id: String,
+        address: String,
+    },
+    RevokePeer {
+        peer_id: String,
+    },
+    ListRemoteOverview {
+        peer_id: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -274,10 +288,12 @@ pub extern "system" fn Java_io_lanremoteapp_android_nativebridge_NativeBridge_na
         let client = client(handle)?;
         let result = match parse(env, &request)? {
             Status {} => json!(client.status()),
+            DiscoverLan {} => json!({"devices": client.discover_lan()?}),
             Pair {
-                address,
                 invitation,
-            } => json!(client.pair(address, invitation)?),
+                address,
+                addresses,
+            } => json!(client.pair_candidates(&invitation, address.as_deref(), &addresses)?),
             UpdatePeerAddress { peer_id, address } => {
                 client.update_peer_address(peer_id, address)?;
                 json!({})
@@ -357,4 +373,47 @@ pub extern "system" fn Java_io_lanremoteapp_android_nativebridge_NativeBridge_na
             Some(Resource::Client(_)) | None => Ok(()),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_accepts_legacy_and_address_free_requests_and_discovery_is_strict() {
+        for (fields, expected, count) in [
+            (json!({}), None, 0),
+            (json!({"address":"host.local"}), Some("host.local"), 0),
+            (
+                json!({"address":null,"addresses":["192.0.2.4","192.0.2.5:5555"]}),
+                None,
+                2,
+            ),
+            (json!({"address":""}), Some(""), 0),
+        ] {
+            let mut request = fields;
+            request["op"] = json!("pair");
+            request["invitation"] = json!("placeholder");
+            let ClientRequest::Pair {
+                address, addresses, ..
+            } = serde_json::from_value(request).unwrap()
+            else {
+                panic!("expected pair")
+            };
+            assert_eq!(address.as_deref(), expected);
+            assert_eq!(addresses.len(), count);
+        }
+        assert!(matches!(
+            serde_json::from_value(json!({"op":"discover_lan"})),
+            Ok(ClientRequest::DiscoverLan {})
+        ));
+        for invalid in [
+            json!({"op":"discover_lan","address":"192.0.2.3"}),
+            json!({"op":"pair","addresses":[]}),
+            json!({"op":"pair","invitation":"placeholder","addresses":[1]}),
+            json!({"op":"pair","invitation":"placeholder","unknown":true}),
+        ] {
+            assert!(serde_json::from_value::<ClientRequest>(invalid).is_err());
+        }
+    }
 }

@@ -10,18 +10,13 @@ mod wire;
 mod android_jni;
 
 use anyhow::{ensure, Context, Result};
-use paneferry_network::service::Service;
+use paneferry_network::{lan::resolve_ipv4, service::Service};
 use serde::{Deserialize, Serialize};
-use std::{
-    future::Future,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
 use tokio::runtime::{Builder, Handle, Runtime};
 
 pub use control::{DisplayExtensionSession, WindowSession};
+pub use paneferry_network::discovery::DiscoveredPeer;
 pub use paneferry_protocol::LaunchMode;
 pub use session::SessionCallback as DisplayCallback;
 pub use session::{OpenWindowRequest, SessionCallback, WindowTarget};
@@ -72,54 +67,6 @@ fn check_peer(id: &str) -> Result<()> {
     Ok(())
 }
 
-// The endpoint is IPv4. Resolve names once, then persist the concrete address
-// through Service. A new address never replaces the peer's certificate pin.
-async fn resolve(input: &str) -> Result<SocketAddr> {
-    let (host, port) = match input.split_once(':') {
-        Some((host, port)) => {
-            ensure!(
-                !port.is_empty() && port.bytes().all(|c| c.is_ascii_digit()),
-                "invalid_address"
-            );
-            (host, port.parse::<u16>().ok().context("invalid_address")?)
-        }
-        None => (input, 42424),
-    };
-    ensure!(
-        port != 0
-            && host.len() <= 253
-            && host.split('.').all(|part| {
-                !part.is_empty()
-                    && part.len() <= 63
-                    && !part.starts_with('-')
-                    && !part.ends_with('-')
-                    && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            }),
-        "invalid_address"
-    );
-    let addr = if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        ip
-    } else {
-        let addresses = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::lookup_host((host, port)),
-        )
-        .await??;
-        addresses
-            .filter_map(|addr| match addr {
-                SocketAddr::V4(a) => Some(*a.ip()),
-                _ => None,
-            })
-            .next()
-            .context("invalid_address")?
-    };
-    ensure!(
-        !addr.is_unspecified() && !addr.is_broadcast() && !addr.is_multicast(),
-        "invalid_address"
-    );
-    Ok(SocketAddrV4::new(addr, port).into())
-}
-
 impl MobileClient {
     pub fn new(state_dir: PathBuf, device_name: String) -> Result<Self> {
         ensure!(
@@ -156,13 +103,24 @@ impl MobileClient {
     }
 
     pub fn pair(&self, address: String, invitation: String) -> Result<PeerSummary> {
+        self.pair_candidates(&invitation, Some(&address), &[])
+    }
+
+    pub fn pair_candidates(
+        &self,
+        invitation: &str,
+        address: Option<&str>,
+        addresses: &[String],
+    ) -> Result<PeerSummary> {
         self.run(async {
-            let address = resolve(&address).await?;
             let peer = self
                 .service
-                .pair(&invitation, &address.to_string())
+                .pair_candidates(invitation, address, addresses)
                 .await
-                .map_err(|_| anyhow::anyhow!("pair_failed"))?;
+                .map_err(|error| match error.to_string().as_str() {
+                    "invalid_address" => anyhow::anyhow!("invalid_address"),
+                    _ => anyhow::anyhow!("pair_failed"),
+                })?;
             self.status()
                 .peers
                 .into_iter()
@@ -171,11 +129,17 @@ impl MobileClient {
         })
     }
 
+    /// Each scan uses a temporary socket. This client never advertises its
+    /// identity or keeps a LAN discovery listener running between scans.
+    pub fn discover_lan(&self) -> Result<Vec<DiscoveredPeer>> {
+        self.run(async { Ok(self.service.discover(Duration::from_millis(800)).await) })
+    }
+
     pub fn update_peer_address(&self, peer_id: String, address: String) -> Result<()> {
         check_peer(&peer_id)?;
         self.run(async {
             self.service
-                .update_address(&peer_id, resolve(&address).await?)
+                .update_address(&peer_id, resolve_ipv4(&address).await?)
                 .await
         })
     }
@@ -228,8 +192,8 @@ mod tests {
 
     #[tokio::test]
     async fn only_accept_concrete_ipv4_endpoints_or_host_names() {
-        assert_eq!(resolve("127.0.0.1").await.unwrap().port(), 42424);
-        assert_eq!(resolve("localhost:1234").await.unwrap().port(), 1234);
+        assert_eq!(resolve_ipv4("127.0.0.1").await.unwrap().port(), 42424);
+        assert_eq!(resolve_ipv4("localhost:1234").await.unwrap().port(), 1234);
         for bad in [
             "",
             "-opt",
@@ -243,7 +207,7 @@ mod tests {
             "a/b",
             "tcp://localhost",
         ] {
-            assert!(resolve(bad).await.is_err());
+            assert!(resolve_ipv4(bad).await.is_err());
         }
     }
 }

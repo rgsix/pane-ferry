@@ -673,7 +673,7 @@ fn jvm_calls_every_export_over_quic() -> Result<()> {
         .arg(f.peer())
         .stdin(Stdio::piped())
         .spawn()?;
-    let pair = json!({"op":"pair","address":f.source.address().to_string(),"invitation":f._runtime.block_on(f.source.invite())?});
+    let pair = json!({"op":"pair","invitation":f._runtime.block_on(f.source.invite())?});
     writeln!(java.stdin.take().unwrap(), "{pair}")?;
     let publisher = f.attach();
     publisher.expect("window.focus");
@@ -749,5 +749,37 @@ fn launch_mode_defaults_to_the_original_desktop_and_isolation_is_explicit() -> R
     assert!(source.launch.as_ref().unwrap().get("launch_mode").is_none());
     session.detach()?;
     source.expect("session.detach");
+    Ok(())
+}
+
+#[test]
+fn mobile_pair_without_address_and_bounded_extra_candidates() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    let phone = MobileClient::new(f.root.path().join("another-phone"), "phone".into())?;
+    let invite = f._runtime.block_on(f.source.invite())?;
+    let too_many = vec![f.source.address().to_string(); 9];
+    assert!(phone.pair_candidates(&invite, None, &too_many).is_err());
+    assert!(phone.status().peers.is_empty());
+
+    let paired = phone.pair_candidates(&invite, None, &[])?;
+    assert_eq!(paired.device_id, f.peer());
+    assert_eq!(paired.address, f.source.address().to_string());
+    assert!(paired.connected);
+    let before = std::fs::read(f.root.path().join("another-phone/peers.json"))?;
+    let devices = phone.discover_lan()?;
+    assert!(devices.len() <= 64);
+    for device in devices {
+        assert_ne!(device.device_id, phone.status().device_id);
+        assert_eq!(device.fingerprint.len(), 16);
+        let value = serde_json::to_value(device)?;
+        assert_eq!(value.as_object().unwrap().len(), 5);
+        for key in ["device_id", "name", "address", "fingerprint", "paired"] {
+            assert!(value.get(key).is_some());
+        }
+    }
+    assert_eq!(
+        std::fs::read(f.root.path().join("another-phone/peers.json"))?,
+        before
+    );
     Ok(())
 }

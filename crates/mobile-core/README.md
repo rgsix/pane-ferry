@@ -41,12 +41,28 @@ object NativeBridge {
 | op | 其余字段 | 结果 |
 | --- | --- | --- |
 | `status` | 无 | `device_id, name, fingerprint, peers[]` |
-| `pair` | `address, invitation` | 单个已配对设备 |
+| `discover_lan` | 无 | `{"devices":[…]}`，每项含 `device_id, name, address, fingerprint, paired` |
+| `pair` | 必填 `invitation`，可选 `address` 和 `addresses` | 单个已配对设备 |
 | `update_peer_address` | `peer_id, address` | 保存新地址，保留原证书绑定 |
 | `revoke_peer` | `peer_id` | 撤销信任并断开现有连接 |
 | `list_remote_overview` | `peer_id` | `apps[], windows[], desktops[], sessions[], extension` |
 
-设备条目含 `device_id, name, address, fingerprint, connected`。地址接受 IPv4 或可解析到 IPv4 的主机名，可选 `:port`，默认 UDP 42424。每项只读查询分别握手。缺失的目录返回空数组。目录保留 UI 文本、ID 和必要属性，省略图标、可执行路径与参数。副屏不支持时 `extension` 为 null，支持时含可空的 `offer` 和 `pending_ms`。只在用户确认接受后用该设备的邀请打开副屏。
+已配对设备条目含 `device_id, name, address, fingerprint, connected`，其中 `fingerprint` 是完整证书的 SHA-256 十六进制指纹。每项只读目录查询分别握手。缺失的目录返回空数组。目录保留 UI 文本、ID 和必要属性，省略图标、可执行路径与参数。副屏不支持时 `extension` 为 null，支持时含可空的 `offer` 和 `pending_ms`。只在用户确认接受后用该设备的邀请打开副屏。
+
+### 免填地址配对与附近设备
+
+以下每行是一次独立的 `nativeClient` 请求。调用方可以只提交可信渠道收到的原始邀请，也可以把离线二维码中的多个地址单独传入。
+
+```jsonl
+{"op":"discover_lan"}
+{"op":"pair","invitation":"<邀请>"}
+{"op":"pair","invitation":"<邀请>","address":"office.local","addresses":["192.168.1.20:42424","10.0.0.8:42424"]}
+```
+
+- `address` 可省略、传 `null` 或空字符串。手填地址支持 IPv4 或可解析到 IPv4 的主机名，省略端口时使用 UDP 42424。`addresses` 默认为空数组，最多 8 个 IP 地址字符串，可附端口。不要把数组写入邀请内部。
+- 网络层先尝试手填地址，再尝试匹配邀请 UUID 和证书短指纹的发现地址、额外地址以及邀请自带地址。仅在 QUIC 完成 TLS 1.3 握手并精确匹配邀请证书后发送一次性凭据。配对成功返回实际连通的地址。
+- `discover_lan` 用临时 UDP 端口探测约 800 ms，合并最近 20 秒的缓存，按设备 UUID 去重。没有结果时返回 `{"devices":[]}`。客户端不常驻监听发现端口，也不广播自己的身份、邀请、令牌、私钥或应用目录。
+- 发现结果中的 `fingerprint` 只有 16 位十六进制字符。`paired` 仅表示 UUID 和短指纹与本地记录相符，不能作为授权依据。重连时旧地址无响应，网络层可再探测约 600 ms。只有原证书通过完整 TLS 校验且对端接受 QUIC 连接上的 `auth` 后，才自动更新持久地址。扫描本身不修改配对记录。
 
 ## 会话和回调
 
@@ -94,11 +110,11 @@ object NativeBridge {
 
 ```sh
 cargo test -p paneferry-mobile-core
-cargo test -p paneferry-mobile-core --features host-jni --test loopback jvm_calls
+cargo test -p paneferry-mobile-core --features host-jni
 ANDROID_HOME="$HOME/Library/Android/sdk" \
 ANDROID_NDK_HOME="$HOME/Library/Android/sdk/ndk/27.3.13750724" \
 PATH="$HOME/.cargo/bin:$PATH" \
 cargo ndk -t arm64-v8a -P 26 build --release -p paneferry-mobile-core
 ```
 
-Android 产物位于 `target/aarch64-linux-android/release/libpaneferry_mobile.so`。JVM 测试覆盖 JNI 调用和帧数据交付，MediaCodec 解码、实际绘制与 Android 生命周期仍需在应用阶段实机验收。
+Android 产物位于 `target/aarch64-linux-android/release/libpaneferry_mobile.so`。JVM 测试覆盖无地址配对、附近设备查询和帧数据交付。不同 Wi-Fi 环境下的发现、MediaCodec 解码、实际绘制与 Android 生命周期仍需实机验收。
