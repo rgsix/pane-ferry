@@ -72,6 +72,7 @@ impl Drop for Receiver {
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Offer,
+    SetInput,
     Stop,
     Accept,
     Detach,
@@ -198,9 +199,12 @@ impl Service {
 
 pub fn forget(app: &AppHandle, peer: &str) {
     #[cfg(target_os = "macos")]
-    if let Ok(status) = source(app, "local", peer, None) {
+    if let Ok(status) = source_status(app, peer) {
         if let Some(id) = status["offer"].as_str() {
-            if source(app, "stop", peer, Some(id)).is_err() {
+            if source_change(peer, Action::Stop, Some(id), None)
+                .and_then(|body| crate::local_node::screen_extension(app, body))
+                .is_err()
+            {
                 eprintln!("撤销配对后停止屏幕扩展失败。");
             }
         }
@@ -218,12 +222,42 @@ pub fn forget(app: &AppHandle, peer: &str) {
 }
 
 #[cfg(target_os = "macos")]
-fn source(app: &AppHandle, action: &str, peer: &str, offer: Option<&str>) -> Result<Value, String> {
-    let mut body = json!({"type":format!("display.extension.{action}"),"peer_id":peer});
-    if let Some(offer) = offer {
-        body["offer"] = json!(offer);
+fn source_status(app: &AppHandle, peer: &str) -> Result<Value, String> {
+    crate::local_node::screen_extension(
+        app,
+        json!({"type":"display.extension.local","peer_id":peer}),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn source_change(
+    peer: &str,
+    action: Action,
+    offer: Option<&str>,
+    allow_input: Option<bool>,
+) -> Result<Value, String> {
+    match action {
+        Action::Offer if offer.is_none() => {
+            let mut body = json!({"type":"display.extension.offer","peer_id":peer});
+            // Older nodes reject unknown fields. Their default is view-only.
+            if allow_input == Some(true) {
+                body["allow_input"] = json!(true);
+            }
+            Ok(body)
+        }
+        Action::SetInput => {
+            let id = offer_id(offer)?;
+            let allow = allow_input.ok_or("请选择是否允许副屏触控。")?;
+            Ok(
+                json!({"type":"display.extension.input","peer_id":peer,"offer":id,"allow_input":allow}),
+            )
+        }
+        Action::Stop if allow_input.is_none() => {
+            let id = offer_id(offer)?;
+            Ok(json!({"type":"display.extension.stop","peer_id":peer,"offer":id}))
+        }
+        _ => Err("屏幕扩展操作无效。".into()),
     }
-    crate::local_node::screen_extension(app, body)
 }
 
 async fn peer_status(
@@ -244,7 +278,7 @@ pub async fn display_extension_status(app: AppHandle, endpoint: Device) -> Resul
     #[cfg(target_os = "macos")]
     let local = {
         let (app, peer) = (app.clone(), endpoint.peer_id.clone());
-        blocking(move || source(&app, "local", &peer, None))
+        blocking(move || source_status(&app, &peer))
             .await
             .unwrap_or(Value::Null)
     };
@@ -287,21 +321,20 @@ pub async fn display_extension_action(
     endpoint: Device,
     action: Action,
     offer: Option<String>,
+    allow_input: Option<bool>,
 ) -> Result<(), String> {
     endpoint.validate().map_err(|e| e.to_string())?;
+    if allow_input.is_some() && !matches!(action, Action::Offer | Action::SetInput) {
+        return Err("此操作不能更改副屏触控权限。".into());
+    }
     match action {
         #[cfg(target_os = "macos")]
-        Action::Offer => {
-            if !peer_status(&app, &endpoint).await?.receive {
+        Action::Offer | Action::Stop | Action::SetInput => {
+            if matches!(action, Action::Offer) && !peer_status(&app, &endpoint).await?.receive {
                 return Err("所选设备暂不支持接收扩展画面。".into());
             }
-            blocking(move || source(&app, "offer", &endpoint.peer_id, None)).await?;
-            Ok(())
-        }
-        #[cfg(target_os = "macos")]
-        Action::Stop => {
-            let id = offer_id(offer.as_deref())?.to_owned();
-            blocking(move || source(&app, "stop", &endpoint.peer_id, Some(&id))).await?;
+            let body = source_change(&endpoint.peer_id, action, offer.as_deref(), allow_input)?;
+            blocking(move || crate::local_node::screen_extension(&app, body)).await?;
             Ok(())
         }
         #[cfg(any(target_os = "linux", windows))]
@@ -351,6 +384,35 @@ pub async fn display_extension_action(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extension_touch_is_local_explicit_and_bound_to_the_offer() {
+        let id = uuid::Uuid::new_v4().to_string();
+        for allow in [None, Some(false)] {
+            assert_eq!(
+                source_change("peer", Action::Offer, None, allow).unwrap(),
+                json!({"type":"display.extension.offer","peer_id":"peer"})
+            );
+        }
+        assert_eq!(
+            source_change("peer", Action::Offer, None, Some(true)).unwrap()["allow_input"],
+            true
+        );
+        for allow in [false, true] {
+            let action: Action = serde_json::from_str(r#""set_input""#).unwrap();
+            assert_eq!(
+                source_change("peer", action, Some(&id), Some(allow)).unwrap(),
+                json!({"type":"display.extension.input","peer_id":"peer","offer":id,"allow_input":allow})
+            );
+        }
+        assert!(source_change("peer", Action::SetInput, None, Some(true)).is_err());
+        assert!(source_change("peer", Action::SetInput, Some("bad"), Some(true)).is_err());
+        assert!(source_change("peer", Action::SetInput, Some(&id), None).is_err());
+        for action in [Action::Accept, Action::Detach, Action::Stop] {
+            assert!(source_change("peer", action, Some(&id), Some(true)).is_err());
+        }
+    }
+
     #[test]
     fn receiver_slot_is_unlocked_while_detach_waits_for_exit() {
         let dir = tempfile::tempdir().unwrap();

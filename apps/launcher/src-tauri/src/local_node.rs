@@ -136,6 +136,9 @@ fn exchange(path: &Path, body: Value) -> Result<Value, String> {
     let result = request(&mut connect(path)?, body)?;
     if result["type"] == "error" {
         if display {
+            if result["code"] == "accessibility_required" {
+                return Err("开启副屏触控需要辅助功能权限。请在 Mac「系统设置 → 隐私与安全性 → 辅助功能」中允许窗渡的本机共享组件，或关闭触控仅显示画面。".into());
+            }
             return Err(paneferry_transport::remote_error_message(
                 result["code"].as_str().unwrap_or("capture_failed"),
             ));
@@ -492,6 +495,31 @@ mod tests {
         let pid = peer_pid(&client).unwrap();
         assert_eq!(pid as u32, std::process::id());
         assert!(!is_node_executable(pid));
+    }
+
+    #[test]
+    fn touch_permission_error_explains_how_to_keep_viewing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("management.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            for reply in [
+                json!({"type":"hello"}),
+                json!({"type":"error","code":"accessibility_required"}),
+            ] {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                writeln!(stream.get_mut(), "{reply}").unwrap();
+            }
+        });
+        let error = exchange(
+            &path,
+            json!({"type":"display.extension.input","allow_input":true}),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(error.contains("辅助功能") && error.contains("仅显示画面"));
     }
 
     #[test]

@@ -793,6 +793,13 @@ fn main() {
             }
         })
         .invoke_handler(|invoke| {
+            // Only the local workbench may grant control of an extension.
+            #[cfg(target_os = "macos")]
+            if invoke.message.command() == "display_extension_action"
+                && invoke.message.webview_ref().label() != "main"
+            {
+                return false;
+            }
             // Passive display windows have no application, input, clipboard,
             // network management or invitation commands.
             #[cfg(windows)]
