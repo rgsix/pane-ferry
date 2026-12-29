@@ -48,13 +48,16 @@ func desktopDisplayAvailable(_ id: CGDirectDisplayID) -> Bool {
     var extensionID: CGDirectDisplayID? { screenExtension?.activeDisplayID }
     var isolationID: CGDirectDisplayID?
     func makeIsolation() -> ExtensionDisplay? {
+        // Use a fresh serial per hot-plug so macOS WindowServer does not
+        // auto-teleport previously isolated windows back onto this output.
+        let serial = UInt32.random(in: 2...UInt32.max)
         // 1680 x 1050 points at 2x fits even a full-screen window under the
         // encoder's 8 MP limit. PFExtensionDisplay itself falls back to 1x
         // on mode rejection. Also cover failure to create the larger output.
-        PFExtensionDisplay(width:3360, height:2100, refreshRate:60, hiDPI:true,
-                           name:"窗渡并发隔离屏", productID:2, serialNum:2)
+        return PFExtensionDisplay(width:3360, height:2100, refreshRate:60, hiDPI:true,
+                                  name:"窗渡并发隔离屏", productID:2, serialNum:serial)
             ?? PFExtensionDisplay(width:1920, height:1080, refreshRate:60, hiDPI:false,
-                                  name:"窗渡并发隔离屏", productID:2, serialNum:2)
+                                  name:"窗渡并发隔离屏", productID:2, serialNum:serial)
     }
     func isolationScreen(_ id: CGDirectDisplayID) -> WindowScreen? {
         guard id == isolationID, id != extensionID, id != mainDisplayID,

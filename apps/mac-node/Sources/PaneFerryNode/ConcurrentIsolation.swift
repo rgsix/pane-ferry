@@ -93,13 +93,13 @@ enum LaunchMode: String {
     // reuse an AX element across a suspension, or retry a revoked permission.
     private func withWindow<T>(_ key: WindowIdentity, ticket: UInt64, allowed: () -> Bool,
                                _ action: (AdaptiveTarget) throws -> T) async throws -> T {
-        for attempt in 0..<3 {
-            if attempt > 0 { try await Task.sleep(nanoseconds:40_000_000) }
+        for attempt in 0..<15 {
+            if attempt > 0 { try await Task.sleep(nanoseconds:50_000_000) }
             try authorize(ticket)
             do {
                 guard allowed(), let current = try windows.currentTarget(key) else { throw NodeError.window_unavailable }
                 return try action(current)
-            } catch NodeError.window_unavailable where attempt < 2 { continue }
+            } catch NodeError.window_unavailable where attempt < 14 { continue }
         }
         throw NodeError.window_unavailable
     }
@@ -132,6 +132,8 @@ enum LaunchMode: String {
                     guard confirmed(destination) else { throw NodeError.window_unavailable }
                     return
                 }
+                let alreadyOnDestination = system.physicalScreen(actual.frame) == nil
+                    && destination.bounds.contains(CGPoint(x:actual.frame.midX, y:actual.frame.midY))
                 if system.physicalScreen(actual.frame) != nil {
                     // AX may have accepted just our resize while the Space
                     // switch is pending. Still reject an unrelated local drag.
@@ -141,11 +143,11 @@ enum LaunchMode: String {
                         throw NodeError.window_unavailable
                     }
                 } else {
-                    // Only correct a partial move onto our own screen.
-                    guard original != nil, destination.bounds.contains(CGPoint(x:actual.frame.midX, y:actual.frame.midY))
-                    else { throw NodeError.window_unavailable }
+                    // Accept either a retry of our own partial move or macOS
+                    // WindowServer auto-remembering the isolation output on hot-plug.
+                    guard alreadyOnDestination else { throw NodeError.window_unavailable }
                 }
-                let home = original ?? actual.frame
+                let home = original ?? (alreadyOnDestination ? before : actual.frame)
                 if original == nil {
                     try windows.beginIsolation(session, identity:key, frame:home)
                     original = home
