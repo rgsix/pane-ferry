@@ -121,6 +121,9 @@ pub fn sharing(app: &tauri::AppHandle, enabled: bool) -> Result<Value, String> {
     )?;
     info(app)
 }
+pub fn reclaim_audio(app: &tauri::AppHandle) -> Result<Value, String> {
+    exchange(&ensure(app)?, json!({"type":"audio.reclaim"}))
+}
 pub fn permissions(app: &tauri::AppHandle) -> Result<Value, String> {
     info(app)
 }

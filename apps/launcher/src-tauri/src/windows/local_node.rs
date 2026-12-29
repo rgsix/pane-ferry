@@ -98,6 +98,10 @@ pub fn reclaim_isolated_windows(app: &tauri::AppHandle) -> Result<Value, String>
     management(app, json!({"type":"isolation.reclaim"}))
 }
 
+pub fn reclaim_audio(_: &tauri::AppHandle) -> Result<Value, String> {
+    Err("Windows 本机共享暂不支持声音接管。".into())
+}
+
 pub fn on_launcher_exit(_: &tauri::AppHandle) {
     if let Ok(mut exiting) = EXITING.lock() {
         *exiting = true;

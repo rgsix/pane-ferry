@@ -38,6 +38,29 @@ async fn local_node_info(app: tauri::AppHandle) -> Result<serde_json::Value, Str
     blocking(move || local_node::info(&app)).await
 }
 #[tauri::command]
+async fn reclaim_audio(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    blocking(move || {
+        let reply = local_node::reclaim_audio(&app)?;
+        confirmed_audio_reclaim(reply, || local_node::info(&app))
+    })
+    .await
+}
+fn confirmed_audio_reclaim(
+    reply: serde_json::Value,
+    refresh: impl FnOnce() -> Result<serde_json::Value, String>,
+) -> Result<serde_json::Value, String> {
+    let info = if reply["type"] == "audio.reclaimed" && reply["active"] == false {
+        // Linux acknowledges the operation separately from the node snapshot.
+        refresh()?
+    } else {
+        reply
+    };
+    if info["type"] != "node.info" || info["audio_takeover_active"] != false {
+        return Err("本机尚未确认恢复外放，请重试。".into());
+    }
+    Ok(info)
+}
+#[tauri::command]
 async fn set_local_sharing(
     app: tauri::AppHandle,
     enabled: bool,
@@ -139,6 +162,28 @@ mod network_action_tests {
     }
 
     #[test]
+    fn reclaim_requires_a_confirmed_idle_snapshot_on_both_platforms() {
+        let info = json!({"type":"node.info","audio_takeover_active":false,"audio_takeover_supported":true});
+        assert_eq!(
+            super::confirmed_audio_reclaim(info.clone(), || unreachable!()).unwrap(),
+            info
+        );
+        let ack = json!({"type":"audio.reclaimed","version":1,"active":false});
+        assert_eq!(
+            super::confirmed_audio_reclaim(ack.clone(), || Ok(info.clone())).unwrap(),
+            info
+        );
+        for invalid in [
+            json!({"type":"node.info"}),
+            json!({"type":"node.info","audio_takeover_active":true}),
+            json!({"type":"audio.reclaimed","active":true}),
+        ] {
+            assert!(super::confirmed_audio_reclaim(invalid.clone(), || unreachable!()).is_err());
+            assert!(super::confirmed_audio_reclaim(ack.clone(), || Ok(invalid)).is_err());
+        }
+    }
+
+    #[test]
     fn discovery_does_not_expose_other_management_operations() {
         for request in [
             json!({}),
@@ -146,6 +191,7 @@ mod network_action_tests {
             json!({"op":"discover_lan"}),
             json!({"op":"isolation.set","enabled":true}),
             json!({"op":"isolation.reclaim"}),
+            json!({"op":"audio.reclaim"}),
         ] {
             assert!(checked_network_request(request).is_err());
         }
@@ -845,6 +891,13 @@ fn main() {
             }
         })
         .invoke_handler(|invoke| {
+            if matches!(
+                invoke.message.command(),
+                "reclaim_audio" | "set_device_audio" | "set_audio_mode"
+            ) && invoke.message.webview_ref().label() != "main"
+            {
+                return false;
+            }
             // Only the local workbench may manage private displays.
             #[cfg(any(windows, target_os = "macos"))]
             if matches!(
@@ -880,6 +933,7 @@ fn main() {
                 screen_extension::display_extension_action,
                 audio::device_audio_status,
                 audio::set_device_audio,
+                audio::set_audio_mode,
                 display_settings::picture_mode,
                 display_settings::set_picture_mode,
                 display_settings::video_color,
@@ -896,6 +950,7 @@ fn main() {
                 auto_connect::set_device_window_takeover,
                 auto_connect::disconnect_device_windows,
                 local_node_info,
+                reclaim_audio,
                 lan::local_lan_addresses,
                 set_local_sharing,
                 set_concurrent_isolation,

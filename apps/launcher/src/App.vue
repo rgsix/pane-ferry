@@ -112,6 +112,7 @@ type StartingApp = { endpoint: string; appId: string; name: string; requestKey: 
 const startingApps = ref<StartingApp[]>([]), launchingAppId = ref<string | null>(null);
 type LocalNode = {
   device_id: string; name: string; platform?: string; sharing_enabled: boolean;
+  audio_takeover_active?: boolean; audio_takeover_supported?: boolean;
   display_extension_source?: boolean; display_extension_receive?: boolean; display_extension_hint?: string;
   concurrent_isolation_supported?: boolean;
   isolation_available?: boolean; isolation_enabled?: boolean; isolated_window_count?: number;
@@ -229,29 +230,58 @@ function changeAutomaticApplication(id: string, event: Event) {
   void saveAutomatic({ mode: "selected", applications: [...applications] });
 }
 const addressEdits=ref<Record<string,string>>({});
-type AudioStatus = { enabled: boolean; state: string; message: string };
+type AudioMode = "listen" | "takeover";
+type AudioStatus = {
+  enabled: boolean; state: string; message: string;
+  active?: boolean; mode?: AudioMode; takeover_supported?: boolean; notice?: string | null;
+};
 const deviceAudio = ref<Record<string, AudioStatus>>({});
 const audioSaving = ref<Record<string, boolean>>({});
 const audioErrors = ref<Record<string, string>>({});
+const audioReclaimError = ref("");
 let audioRevision = 0;
 async function readAudio() {
-  const revision = audioRevision;
+  if (Object.values(audioSaving.value).some(Boolean)) return;
+  const revision = ++audioRevision;
   try {
     const status = await invoke<Record<string, AudioStatus>>("device_audio_status");
-    if (!disposed && revision === audioRevision) deviceAudio.value = status;
+    if (!disposed && status && revision === audioRevision) deviceAudio.value = status;
   } catch { /* Keep the last known setting; an update reports a visible error. */ }
+}
+// A host may yield without a click here. Refresh just the in-process audio
+// snapshot while the relevant controls are visible, without probing peers.
+watch(() => activePage.value === "devices" && Object.values(deviceAudio.value).some(s => s.enabled),
+  (watching, _, cleanup) => {
+    if (!watching) return;
+    const timer = setInterval(() => { if (!document.hidden) void readAudio(); }, 1000);
+    cleanup(() => clearInterval(timer));
+  });
+function canSwitchAudio(id: string) {
+  const status = deviceAudio.value[id];
+  return status?.enabled && status.active === true && status.takeover_supported === true;
 }
 function audioLabel(id: string) {
   const status = deviceAudio.value[id];
   if (!status?.enabled) return "已关闭";
+  if (status.active) return status.mode === "takeover" ? "接管中 · 对方已静音" : "双端收听中";
   return ({ connecting: "正在连接声音…", playing: "已接收系统声音", unavailable: "声音暂不可用，自动重试中", unsupported: "发布端需要更新" } as Record<string, string>)[status.state] || "正在连接声音…";
+}
+async function setAudioMode(id: string, mode: AudioMode) {
+  if (audioSaving.value[id] || !canSwitchAudio(id) || deviceAudio.value[id].mode === mode) return;
+  audioSaving.value[id] = true; audioErrors.value[id] = ""; audioRevision++;
+  try {
+    // The command resolves with the host's actual mode, including a refusal.
+    deviceAudio.value[id] = await invoke<AudioStatus>("set_audio_mode", { peerId: id, mode });
+  } catch (error) {
+    audioErrors.value[id] = typeof error === "string" ? error : "声音模式切换失败，请重试。";
+  } finally { audioSaving.value[id] = false; audioRevision++; }
 }
 async function setAudio(id: string, event: Event) {
   const input = event.target as HTMLInputElement;
   const enabled = input.checked;
   if (audioSaving.value[id]) return;
   audioSaving.value[id] = true; audioErrors.value[id] = ""; audioRevision++;
-  try { deviceAudio.value[id] = await invoke<AudioStatus>("set_device_audio", { endpoint: { peerId: id }, enabled }); }
+  try { deviceAudio.value[id] = await invoke<AudioStatus>("set_device_audio", { endpoint: { peerId: id }, enabled, mode: "listen" }); }
   catch (error) { audioErrors.value[id] = typeof error === "string" ? error : "声音设置保存失败，请重试。"; }
   finally { input.checked = deviceAudio.value[id]?.enabled ?? false; audioSaving.value[id] = false; audioRevision++; }
 }
@@ -459,6 +489,7 @@ async function readLocal() {
     const info = await invoke<LocalNode>("local_node_info");
     if (disposed || revision !== localRevision) return;
     localNode.value = info; localWarning.value = "";
+    if (!info.audio_takeover_active) audioReclaimError.value = "";
     if (info.platform === "linux" && !platformDefaultsApplied) {
       platformDefaultsApplied = true;
       try {
@@ -489,6 +520,17 @@ async function toggleSharing() {
   localBusy.value=true;
   try {localNode.value=await invoke<LocalNode>("set_local_sharing",{enabled:!localNode.value?.sharing_enabled});
   } catch {localWarning.value="共享状态未能更新，请重试。";} finally {localBusy.value=false;}
+}
+async function reclaimAudio() {
+  if (localBusy.value || localNode.value?.audio_takeover_active !== true) return;
+  ++localRevision;
+  localBusy.value = true;
+  audioReclaimError.value = "";
+  try {
+    localNode.value = await invoke<LocalNode>("reclaim_audio");
+  } catch (error) {
+    audioReclaimError.value = typeof error === "string" ? error : "未能恢复本机外放，请重试。";
+  } finally { localBusy.value = false; }
 }
 async function changeIsolation(action: "toggle" | "reclaim") {
   const info = localNode.value;
@@ -1080,6 +1122,11 @@ onUnmounted(() => {
         <div v-if="activePage === 'apps'" class="workspace-search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 5 5" /></svg><input v-model="search" type="search" placeholder="搜索应用或窗口…" aria-label="搜索应用或窗口" /></div>
       </header>
 
+      <div v-if="localNode?.audio_takeover_active === true" class="audio-banner alert notice">
+        <strong role="status">远端设备正在接管本机声音（本机已静音）</strong>
+        <button type="button" :disabled="localBusy" @click="reclaimAudio">恢复本机外放</button>
+        <span v-if="audioReclaimError" class="alert error" role="alert">{{ audioReclaimError }}</span>
+      </div>
       <div v-if="localNode && isolationHost && (localNode.isolated_window_count ?? 0) > 0" class="isolation-banner alert notice">
         <strong role="status">当前有 {{ localNode.isolated_window_count }} 个窗口正在并发隔离屏运行</strong>
         <button type="button" :disabled="localBusy" @click="changeIsolation('reclaim')">收回全部窗口</button>
@@ -1292,7 +1339,17 @@ onUnmounted(() => {
             <p class="hint">每台设备保存一项；再次保存会更新名称和地址。点击“切换连接”时使用保存的地址，已打开的远端窗口继续保留。</p>
             <p class="fingerprint" :title="peer.fingerprint">设备指纹 <code>{{ peer.fingerprint }}</code></p>
             <div v-if="localNode?.platform === 'macos' || localNode?.platform === 'windows' || localNode?.platform === 'linux'" class="setting-row">
-              <div><label :for="'audio-' + peer.device_id">接收这台设备的系统声音</label><p class="hint">默认关闭，需要支持系统声音的发布端。接收设备播放的声音，不采集麦克风。多个窗口只播放一份；关闭画面后仍可收听，关闭此开关停止。</p><p class="hint" role="status">{{ audioLabel(peer.device_id) }}</p></div>
+              <div>
+                <label :for="'audio-' + peer.device_id">接收这台设备的系统声音</label>
+                <p class="hint">默认关闭。接收所有应用的声音，不采集麦克风。多个窗口共用一路声音，关闭画面后仍可收听。</p>
+                <div v-if="canSwitchAudio(peer.device_id)" class="audio-modes" role="group" :aria-label="peer.name + '的声音模式'">
+                  <button type="button" :aria-pressed="deviceAudio[peer.device_id].mode === 'listen'"
+                    :disabled="audioSaving[peer.device_id] || pairing" @click="setAudioMode(peer.device_id, 'listen')">双端收听</button>
+                  <button type="button" :aria-pressed="deviceAudio[peer.device_id].mode === 'takeover'"
+                    :disabled="audioSaving[peer.device_id] || pairing" @click="setAudioMode(peer.device_id, 'takeover')">接管（静音对方）</button>
+                </div>
+                <p class="hint" role="status">{{ deviceAudio[peer.device_id]?.notice || audioLabel(peer.device_id) }}</p>
+              </div>
               <input :id="'audio-' + peer.device_id" type="checkbox" :checked="deviceAudio[peer.device_id]?.enabled ?? false" :disabled="audioSaving[peer.device_id] || pairing" @change="setAudio(peer.device_id, $event)" />
             </div>
             <p v-if="audioErrors[peer.device_id] || deviceAudio[peer.device_id]?.message" class="hint" role="status">{{ audioErrors[peer.device_id] || deviceAudio[peer.device_id]?.message }}</p>
@@ -1381,6 +1438,7 @@ onUnmounted(() => {
             <div><h3>{{ localNode?.name || "这台设备" }}</h3><p class="hint">{{ localNode?.sharing_enabled ? "已配对设备可以读取并打开本机应用。" : "开启后，已配对设备可以读取并打开本机应用。" }}</p></div>
             <button :class="{ 'primary-action': !localNode?.sharing_enabled }" :disabled="localBusy || !localNode" @click="toggleSharing">{{ localNode?.sharing_enabled ? "停止共享" : "开启共享" }}</button>
           </div>
+          <p v-if="localNode?.audio_takeover_supported" class="hint">共享开启时，已配对设备可以接管本机声音。接管期间可随时在这里恢复本机外放。</p>
           <div v-if="localNode && isolationHost" class="setting-row separated">
             <div>
               <h3 id="isolation-label">双人并发隔离屏</h3>

@@ -187,8 +187,12 @@ main { margin-left: 184px; width: calc(100% - 184px); max-width: 1450px; min-hei
 .invite-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; }
 .invite-box textarea { margin-top: 8px; font-family: ui-monospace, monospace; font-size: 11px; }
 .sharing-summary { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin: 25px 0; }
-.isolation-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
-.isolation-banner .error { flex-basis: 100%; margin: 0; }
+.isolation-banner, .audio-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.isolation-banner .error, .audio-banner .error { flex-basis: 100%; margin: 0; }
+.audio-banner { margin: 0 0 16px; }
+.audio-modes { display: inline-flex; max-width: 100%; padding: 3px; gap: 3px; margin-top: 10px; border-radius: 10px; background: var(--surface-muted); }
+.audio-modes button { padding: 6px 11px; border-color: transparent; border-radius: 7px; background: transparent; color: var(--muted); font-size: 12px; white-space: normal; }
+.audio-modes button[aria-pressed="true"] { background: var(--surface); color: var(--accent); border-color: var(--border); font-weight: 600; }
 .isolation-switch { flex: 0 0 42px; padding: 3px; border-radius: 20px; background: var(--control-border); }
 .isolation-switch:hover:not(:disabled) { background: var(--muted); }
 .isolation-switch[aria-checked="true"] { background: var(--accent); border-color: var(--accent); }

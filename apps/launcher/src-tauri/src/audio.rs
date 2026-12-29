@@ -1,6 +1,7 @@
 //! One player per paired device, owned by the launcher rather than WindowHosts.
 use crate::network::Device;
 use crate::runtime::{blocking, resolve_target, MutexExt};
+use paneferry_protocol::AudioMode;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,19 +10,46 @@ use std::{
     time::Duration,
 };
 use tauri::Manager;
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, oneshot, Notify};
+
+mod stream;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Status {
     enabled: bool,
     state: String,
     message: String,
+    active: bool,
+    mode: AudioMode,
+    takeover_supported: bool,
+    notice: Option<String>,
+}
+impl Status {
+    fn initial(enabled: bool) -> Self {
+        Self {
+            enabled,
+            state: if enabled { "connecting" } else { "off" }.into(),
+            ..Self::default()
+        }
+    }
+}
+struct Change {
+    mode: AudioMode,
+    reply: oneshot::Sender<Status>,
+}
+struct Task {
+    worker: tauri::async_runtime::JoinHandle<()>,
+    changes: mpsc::Sender<Change>,
 }
 #[derive(Default)]
 struct Inner {
     enabled: BTreeSet<String>,
+    // Only the on/off preference is durable. A fresh subscription is passive
+    // unless this particular enable action explicitly requested takeover.
+    start_modes: BTreeMap<String, AudioMode>,
     statuses: BTreeMap<String, Status>,
-    tasks: BTreeMap<String, tauri::async_runtime::JoinHandle<()>>,
+    tasks: BTreeMap<String, Task>,
     generations: BTreeMap<String, u64>,
 }
 pub struct Service {
@@ -47,7 +75,7 @@ impl Service {
             wake: Arc::new(Notify::new()),
         }
     }
-    fn set(&self, id: String, enabled: bool) -> Result<Status, String> {
+    fn set(&self, id: String, enabled: bool, mode: AudioMode) -> Result<Status, String> {
         let _write = self.writes.lock_recover();
         let mut settings = self.inner.lock_recover().enabled.clone();
         if enabled {
@@ -61,30 +89,55 @@ impl Service {
         *inner.generations.entry(id.clone()).or_default() += 1;
         // Cancelling drops the IPC subscription and the playback stop guard.
         if let Some(task) = inner.tasks.remove(&id) {
-            task.abort();
+            task.worker.abort();
         }
-        let status = Status {
-            enabled,
-            state: if enabled { "connecting" } else { "off" }.into(),
-            message: String::new(),
-        };
+        if enabled {
+            inner.start_modes.insert(id.clone(), mode);
+        } else {
+            inner.start_modes.remove(&id);
+        }
+        let status = Status::initial(enabled);
         inner.statuses.insert(id, status.clone());
         self.wake.notify_one();
         Ok(status)
     }
+    fn change_mode(
+        &self,
+        peer: &str,
+        mode: AudioMode,
+    ) -> Result<oneshot::Receiver<Status>, String> {
+        let inner = self.inner.lock_recover();
+        let task = inner
+            .tasks
+            .get(peer)
+            .ok_or("请先开启这台设备的系统声音。")?;
+        if !inner
+            .statuses
+            .get(peer)
+            .is_some_and(|s| s.active && s.takeover_supported)
+        {
+            return Err("当前声音连接暂不支持接管。".into());
+        }
+        let (reply, confirmed) = oneshot::channel();
+        task.changes
+            .try_send(Change { mode, reply })
+            .map_err(|_| "声音模式切换中，请稍后重试。")?;
+        Ok(confirmed)
+    }
     pub fn stop(&self) {
         for (_, task) in std::mem::take(&mut self.inner.lock_recover().tasks) {
-            task.abort();
+            task.worker.abort();
         }
     }
     pub fn forget(&self, peer: &str) {
-        if self.set(peer.into(), false).is_err() {
+        if self.set(peer.into(), false, AudioMode::Listen).is_err() {
             eprintln!("撤销配对后清理声音设置失败。");
             let mut inner = self.inner.lock_recover();
             inner.enabled.remove(peer);
+            inner.start_modes.remove(peer);
             inner.statuses.remove(peer);
             if let Some(task) = inner.tasks.remove(peer) {
-                task.abort();
+                task.worker.abort();
             }
         }
     }
@@ -111,22 +164,18 @@ impl Service {
                         continue;
                     }
                     if let Some(task) = state.tasks.remove(&id) {
-                        task.abort();
+                        task.worker.abort();
                     }
-                    state.statuses.insert(
-                        id.clone(),
-                        Status {
-                            enabled: true,
-                            state: "connecting".into(),
-                            message: String::new(),
-                        },
-                    );
+                    state.statuses.insert(id.clone(), Status::initial(true));
+                    let mode = state.start_modes.get(&id).copied().unwrap_or_default();
+                    let (changes, requests) = mpsc::channel(1);
                     let generation = *state.generations.entry(id.clone()).or_default();
                     let app = app.clone();
                     let shared = inner.clone();
                     let peer = id.clone();
-                    let task = tauri::async_runtime::spawn(async move {
-                        let result = receive(&app, &peer, &shared, generation).await;
+                    let worker = tauri::async_runtime::spawn(async move {
+                        let result =
+                            receive(&app, &peer, &shared, generation, mode, requests).await;
                         let mut state = shared.lock_recover();
                         if state.enabled.contains(&peer)
                             && state.generations.get(&peer) == Some(&generation)
@@ -146,11 +195,12 @@ impl Service {
                                     }
                                     .into(),
                                     message,
+                                    ..Status::default()
                                 },
                             );
                         }
                     });
-                    state.tasks.insert(id, task);
+                    state.tasks.insert(id, Task { worker, changes });
                 }
                 tokio::select! { _ = wake.notified() => {}, _ = tokio::time::sleep(Duration::from_secs(3)) => {} }
             }
@@ -163,11 +213,9 @@ pub fn device_audio_status(app: tauri::AppHandle) -> BTreeMap<String, Status> {
     let inner = service.inner.lock_recover();
     let mut statuses = inner.statuses.clone();
     for id in &inner.enabled {
-        statuses.entry(id.clone()).or_insert_with(|| Status {
-            enabled: true,
-            state: "connecting".into(),
-            message: String::new(),
-        });
+        statuses
+            .entry(id.clone())
+            .or_insert_with(|| Status::initial(true));
     }
     statuses
 }
@@ -176,6 +224,7 @@ pub async fn set_device_audio(
     app: tauri::AppHandle,
     endpoint: Device,
     enabled: bool,
+    mode: Option<AudioMode>,
 ) -> Result<Status, String> {
     endpoint
         .validate()
@@ -185,7 +234,25 @@ pub async fn set_device_audio(
             .await
             .map_err(|_| "请先配对这台设备。".to_string())?;
     }
-    blocking(move || app.state::<Service>().set(endpoint.peer_id, enabled)).await
+    blocking(move || {
+        app.state::<Service>()
+            .set(endpoint.peer_id, enabled, mode.unwrap_or_default())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_audio_mode(
+    app: tauri::AppHandle,
+    peer_id: String,
+    mode: AudioMode,
+) -> Result<Status, String> {
+    // A mode command can only target an already active, paired subscription.
+    let confirmed = app.state::<Service>().change_mode(&peer_id, mode)?;
+    tokio::time::timeout(Duration::from_secs(3), confirmed)
+        .await
+        .map_err(|_| "对方尚未确认声音模式，请稍后重试。")?
+        .map_err(|_| "声音连接已变化，请稍后重试。".into())
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -194,6 +261,8 @@ async fn receive(
     _: &str,
     _: &Arc<Mutex<Inner>>,
     _: u64,
+    _: AudioMode,
+    _: mpsc::Receiver<Change>,
 ) -> Result<(), String> {
     Err("本机暂不支持接收系统声音。".into())
 }
@@ -204,49 +273,13 @@ async fn receive(
     peer: &str,
     shared: &Arc<Mutex<Inner>>,
     generation: u64,
+    mode: AudioMode,
+    requests: mpsc::Receiver<Change>,
 ) -> Result<(), String> {
     use base64::Engine;
-    use serde_json::{json, Value};
+    use serde_json::json;
     use std::time::Instant;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    async fn read<R: tokio::io::AsyncBufRead + Unpin>(read: &mut R) -> Result<Value, String> {
-        let mut data = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let bytes = read.fill_buf().await.map_err(|_| "声音连接已断开。")?;
-                if bytes.is_empty() {
-                    return Err("声音连接已断开。");
-                }
-                let count = bytes
-                    .iter()
-                    .position(|b| *b == b'\n')
-                    .map_or(bytes.len(), |i| i + 1);
-                if data.len() + count > 8192 {
-                    return Err("声音数据无效。");
-                }
-                data.extend_from_slice(&bytes[..count]);
-                read.consume(count);
-                if data.last() == Some(&b'\n') {
-                    break;
-                }
-            }
-            serde_json::from_slice(&data).map_err(|_| "声音数据无效。")
-        })
-        .await
-        .map_err(|_| "声音连接超时，将自动重试。".to_string())?
-        .map_err(str::to_string)
-    }
-    async fn send<W: tokio::io::AsyncWrite + Unpin>(
-        write: &mut W,
-        value: Value,
-    ) -> Result<(), String> {
-        let mut data = serde_json::to_vec(&value).map_err(|_| "声音请求无效。")?;
-        data.push(b'\n');
-        tokio::time::timeout(Duration::from_millis(500), write.write_all(&data))
-            .await
-            .map_err(|_| "声音连接超时。".to_string())?
-            .map_err(|_| "声音连接已断开。".to_string())
-    }
+    use tokio::io::BufReader;
     let target = resolve_target(
         app,
         &Device {
@@ -264,45 +297,23 @@ async fn receive(
     .map_err(|_| "设备声音连接失败，将自动重试。")?;
     let (read_half, mut write) = socket.into_split();
     let mut reader = BufReader::new(read_half);
-    send(&mut write, json!({"type":"hello","version":1})).await?;
-    let hello = read(&mut reader).await?;
-    if hello["type"] != "hello" {
-        return Err("设备声音连接失败，将自动重试。".into());
-    }
-    if !hello["capabilities"]
-        .as_array()
-        .is_some_and(|v| v.iter().any(|c| c == paneferry_audio::CAPABILITY))
-    {
-        return Err("发布端尚不支持系统声音，请更新发布端。".into());
-    }
+    let capable = stream::hello(&mut reader, &mut write).await?;
     let player = tauri::async_runtime::spawn_blocking(paneferry_audio::Player::start)
         .await
         .map_err(|_| "声音播放器启动失败。")?
         .map_err(|_| "本机播放设备不可用，请检查音频输出。")?;
-    send(&mut write, json!({"type":"audio.subscribe","version":1})).await?;
-    let format = read(&mut reader).await?;
-    if format["type"] != "audio.format"
-        || format["codec"] != "opus"
-        || format["sample_rate"] != 48000
-        || format["channels"] != 2
-        || format["frame_samples"] != 480
-    {
-        return Err("远端系统声音暂不可用，请检查默认播放设备和共享开关。".into());
-    }
-    {
+    let mut subscription =
+        stream::Subscription::open(reader, write, capable, mode, requests).await?;
+    let publish = |status: &Status| {
         let mut inner = shared.lock_recover();
         if !inner.enabled.contains(peer) || inner.generations.get(peer) != Some(&generation) {
-            return Ok(());
+            return Err("声音连接已结束。".to_string());
         }
-        inner.statuses.insert(
-            peer.into(),
-            Status {
-                enabled: true,
-                state: "playing".into(),
-                message: String::new(),
-            },
-        );
-    }
+        inner.start_modes.remove(peer);
+        inner.statuses.insert(peer.into(), status.clone());
+        Ok(())
+    };
+    publish(&subscription.status)?;
     // Compare source elapsed time to local elapsed time, without assuming clocks
     // are synchronized. A minimum arrival offset detects queued reliable packets.
     let clock = Instant::now();
@@ -313,7 +324,7 @@ async fn receive(
     let mut arrival_max_ms = 0;
     let mut stale_packets = 0;
     loop {
-        let value = read(&mut reader).await?;
+        let value = subscription.next(&publish).await?;
         if !player.healthy() {
             return Err("本机播放设备已变化，正在重新连接。".into());
         }
@@ -357,7 +368,7 @@ async fn receive(
                     arrival_max_ms = 0;
                     stale_packets = 0;
                 }
-                send(&mut write, ack).await?;
+                subscription.ack(ack).await?;
             }
             Some("error") => return Err("远端声音暂时中断，正在恢复。".into()),
             _ => return Err("声音数据无效。".into()),
@@ -397,10 +408,19 @@ mod tests {
         assert!(service.inner.lock().unwrap().enabled.is_empty());
         let first = uuid::Uuid::new_v4().to_string();
         let second = uuid::Uuid::new_v4().to_string();
-        service.set(first.clone(), true).unwrap();
-        service.set(second.clone(), true).unwrap();
-        service.set(first.clone(), false).unwrap();
+        service
+            .set(first.clone(), true, AudioMode::Takeover)
+            .unwrap();
+        service
+            .set(second.clone(), true, AudioMode::Takeover)
+            .unwrap();
+        service
+            .set(first.clone(), false, AudioMode::Listen)
+            .unwrap();
         let loaded = Service::open(path);
+        assert!(loaded.inner.lock().unwrap().start_modes.is_empty());
+        assert!(service.change_mode(&first, AudioMode::Takeover).is_err());
+        assert!(service.change_mode(&second, AudioMode::Takeover).is_err());
         assert_eq!(
             loaded.inner.lock().unwrap().enabled,
             BTreeSet::from([second])
@@ -414,11 +434,11 @@ mod tests {
         let path = dir.path().join("audio.json");
         let service = Service::open(path.clone());
         let id = uuid::Uuid::new_v4().to_string();
-        service.set(id.clone(), true).unwrap();
+        service.set(id.clone(), true, AudioMode::Listen).unwrap();
         paneferry_platform::storage::check_private_file(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(service.set(id.clone(), false).is_err());
+        assert!(service.set(id.clone(), false, AudioMode::Listen).is_err());
         assert!(service.inner.lock().unwrap().enabled.contains(&id));
         service.forget(&id);
         assert!(service.inner.lock().unwrap().enabled.is_empty());

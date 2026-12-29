@@ -36,6 +36,7 @@ fn same_bundle(actual: &Path, expected: &Path) -> bool {
 
 fn idle(info: &Value) -> bool {
     info["session_count"].as_u64().unwrap_or(0) == 0
+        && info["audio_takeover_active"] != true
         && info
             .get("isolated_window_count")
             .is_none_or(|count| count.as_u64() == Some(0))
@@ -137,15 +138,31 @@ fn connect(path: &Path) -> Result<BufReader<UnixStream>, String> {
 }
 
 fn exchange(path: &Path, body: Value) -> Result<Value, String> {
-    let isolation = matches!(
-        body["type"].as_str(),
-        Some("isolation.set" | "isolation.reclaim")
+    let kind = body["type"].as_str().unwrap_or_default();
+    let isolation = matches!(kind, "isolation.set" | "isolation.reclaim");
+    let display = matches!(
+        kind,
+        "display.extension.local"
+            | "display.extension.offer"
+            | "display.extension.input"
+            | "display.extension.stop"
+            | "display.extension.shutdown"
     );
-    let display = body["type"]
-        .as_str()
-        .is_some_and(|kind| kind.starts_with("display.extension."));
+    if !isolation
+        && !display
+        && !matches!(
+            kind,
+            "node.info" | "sharing.set" | "permissions.request" | "audio.reclaim"
+        )
+    {
+        return Err("本机管理请求无效。".into());
+    }
+    let reclaim_audio = kind == "audio.reclaim";
     let result = request(&mut connect(path)?, body)?;
     if result["type"] == "error" {
+        if reclaim_audio {
+            return Err("未能恢复本机外放，请检查本机共享组件和音频输出。".into());
+        }
         if isolation {
             return Err(match result["code"].as_str() {
                 Some("display_extension_unavailable") => "这台 Mac 暂不支持并发隔离屏。",
@@ -427,6 +444,10 @@ pub fn reclaim_isolated_windows(app: &tauri::AppHandle) -> Result<Value, String>
     local_request(app, json!({"type":"isolation.reclaim"}))
 }
 
+pub fn reclaim_audio(app: &tauri::AppHandle) -> Result<Value, String> {
+    local_request(app, json!({"type":"audio.reclaim"}))
+}
+
 pub fn permissions(app: &tauri::AppHandle) -> Result<Value, String> {
     local_request(app, json!({"type":"permissions.request"}))
 }
@@ -523,6 +544,44 @@ mod tests {
         assert!(should_shutdown_on_exit(&info));
         info["isolated_window_count"] = json!(1);
         assert!(!idle(&info));
+    }
+
+    #[test]
+    fn audio_reclaim_only_uses_the_local_management_socket_and_retains_audio_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("management.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut info = status(0, true, true);
+        info["audio_takeover_active"] = json!(true);
+        info["audio_takeover_supported"] = json!(true);
+        assert!(!idle(&info));
+        assert_eq!(
+            sanitize_public_info(info.clone())["audio_takeover_active"],
+            true
+        );
+        info["audio_takeover_active"] = json!(false);
+        let server = std::thread::spawn(move || {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            for (kind, reply) in [("hello", json!({"type":"hello"})), ("audio.reclaim", info)] {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&line).unwrap(),
+                    json!({"type":kind,"version":1})
+                );
+                writeln!(stream.get_mut(), "{reply}").unwrap();
+            }
+        });
+        let returned =
+            sanitize_public_info(exchange(&socket, json!({"type":"audio.reclaim"})).unwrap());
+        server.join().unwrap();
+        assert_eq!(returned["audio_takeover_active"], false);
+        assert_eq!(returned["audio_takeover_supported"], true);
+        assert!(returned.get("pid").is_none() && returned.get("bundle_path").is_none());
+        assert_eq!(
+            exchange(&socket, json!({"type":"audio.mode","mode":"takeover"})).unwrap_err(),
+            "本机管理请求无效。"
+        );
     }
 
     #[test]
