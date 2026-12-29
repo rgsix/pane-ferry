@@ -1,8 +1,10 @@
 //! Only the publisher IPC endpoint is a fixture. Both endpoints run the
 //! production QUIC/TLS, invitation, control watermark and media stack.
 use anyhow::{ensure, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use paneferry_audio::{MAX_PACKET, RATE, SAMPLES};
 use paneferry_mobile::{
-    LaunchMode, MobileClient, OpenWindowRequest, SessionCallback, WindowTarget,
+    AudioCallback, LaunchMode, MobileClient, OpenWindowRequest, SessionCallback, WindowTarget,
 };
 use paneferry_network::{
     framing::{self, LocalMessage},
@@ -32,6 +34,7 @@ const IDR: &[u8] = &[
 ];
 const P: &[u8] = &[0, 0, 0, 1, 0x41, 0x9a, 0x38, 0x13, 0xe5, 0x80];
 const FULL: &[&str] = &[
+    "audio.system.opus.v1",
     "native.h264",
     "app.launch_mode",
     "session.resume",
@@ -61,6 +64,28 @@ struct Publisher {
 }
 
 impl Publisher {
+    fn audio(&self, mut value: Value) {
+        value["version"] = json!(1);
+        self.events.send(LocalMessage::Json(value)).unwrap();
+    }
+    fn audio_ready(&self) {
+        assert_eq!(self.attach, json!({"type":"audio.subscribe","version":1}));
+        self.audio(json!({"type":"audio.format","codec":"opus","sample_rate":48000,"channels":2,"frame_samples":480}));
+        self.audio(json!({"type":"audio.heartbeat"}));
+    }
+    fn audio_packet(&self, sequence: u64, packet: &[u8]) {
+        self.audio(json!({"type":"audio.frame","sequence":sequence,"timestamp_ms":sequence * 10,"data":STANDARD.encode(packet)}));
+        assert_eq!(
+            self.expect("audio.ack"),
+            json!({"version":1,"type":"audio.ack","sequence":sequence})
+        );
+    }
+    fn disconnected(&self) {
+        assert!(matches!(
+            self.requests.recv_timeout(WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
     fn grant(&self, seq: u64, enabled: bool) {
         self.events
             .send(LocalMessage::Json(json!({
@@ -159,12 +184,17 @@ async fn serve(socket: LocalStream, caps: &[&str], tx: mpsc::Sender<Publisher>) 
                 launch = Some(request);
                 started
             }
-            Some("session.resume" | "display.extension.attach") => {
+            Some("session.resume" | "display.extension.attach" | "audio.subscribe") => {
+                let audio = request["type"] == "audio.subscribe";
                 let display = request["type"] == "display.extension.attach";
-                let session_id = request[if display { "offer" } else { "session_id" }]
-                    .as_str()
-                    .unwrap()
-                    .to_owned();
+                let session_id = if audio {
+                    String::new()
+                } else {
+                    request[if display { "offer" } else { "session_id" }]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                };
                 let mut snapshot = json!({"version":1,"type":"session.snapshot","session_id":session_id,"seq":12,
                     "mode":if display {"extension"} else {"app"},
                     "windows":[{"window_id":1,"width":32,"height":24,"geometry_revision":1,"visible":true,
@@ -187,7 +217,7 @@ async fn serve(socket: LocalStream, caps: &[&str], tx: mpsc::Sender<Publisher>) 
                     window["input_enabled"] = json!(request["attempt"] != 2);
                 }
                 let lost = caps.contains(&"lost-snapshot") && request["attempt"] == 1;
-                if !lost {
+                if !lost && !audio {
                     framing::json(&mut write, &snapshot).await?;
                 }
                 let (events, mut outgoing) = asynchronous::unbounded_channel();
@@ -509,6 +539,7 @@ fn missing_capabilities_degrade_and_unlisted_launch_is_rejected() -> Result<()> 
     let overview = f.client.list_remote_overview(f.peer())?;
     assert_eq!(overview.apps.len(), 1);
     assert!(!overview.concurrent_window);
+    assert!(!overview.system_audio);
     assert!(overview.apps[0].get("launch_modes").is_none());
     assert!(
         overview.sessions.is_empty()
@@ -1123,6 +1154,161 @@ fn revoked_peer_terminates_active_channel_without_relaunch() -> Result<()> {
     f.client.revoke_peer(f.peer())?;
     output.status("reconnecting");
     assert_eq!(output.status("stopped")["code"], "unpaired_device");
+    Ok(())
+}
+
+struct AudioSink {
+    events: mpsc::Sender<Value>,
+    pcm: mpsc::Sender<Vec<u8>>,
+}
+impl AudioCallback for AudioSink {
+    fn on_event(&self, event: &Value) {
+        let _ = self.events.send(event.clone());
+    }
+    fn on_audio_frame(&self, pcm: &[u8]) {
+        let _ = self.pcm.send(pcm.to_vec());
+    }
+}
+
+fn audio_sink() -> (
+    Arc<AudioSink>,
+    mpsc::Receiver<Value>,
+    mpsc::Receiver<Vec<u8>>,
+) {
+    let (events, states) = mpsc::channel();
+    let (pcm, frames) = mpsc::channel();
+    (Arc::new(AudioSink { events, pcm }), states, frames)
+}
+
+fn tone() -> Result<Vec<Vec<u8>>> {
+    let mut encoder = paneferry_audio::encoder()?;
+    (0..4)
+        .map(|frame| {
+            let samples: Vec<_> = (frame * SAMPLES..(frame + 1) * SAMPLES)
+                .flat_map(|i| {
+                    let phase = i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32;
+                    [phase.sin() * 0.25, phase.cos() * 0.35]
+                })
+                .collect();
+            let mut packet = [0; MAX_PACKET];
+            let size = encoder.encode_float(&samples, &mut packet)?;
+            Ok(packet[..size].to_vec())
+        })
+        .collect()
+}
+
+#[test]
+fn system_audio_is_opt_in_and_reconnects_on_an_independent_quic_stream() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    assert!(f.client.list_remote_overview(f.peer())?.system_audio);
+    assert!(f.publisher.try_recv().is_err());
+    let (video, out) = callbacks();
+    let window = f.client.open_window_session(
+        f.request(WindowTarget::ResumeSession {
+            session_id: "existing".into(),
+        }),
+        video,
+    )?;
+    let view = f.attach();
+    assert_eq!(out.connected("connected")["system_audio"], true);
+
+    let (sink, states, frames) = audio_sink();
+    let handle = f.client.open_audio(f.peer(), sink)?;
+    let source = f.attach();
+    source.audio_ready();
+    assert_eq!(states.recv_timeout(WAIT)?["state"], "connected");
+    let packets = tone()?;
+    let mut decoder = paneferry_audio::Decoder::new()?;
+    let mut reference = Vec::new();
+    for (index, packet) in packets.iter().enumerate() {
+        source.audio_packet(index as u64 + 1, packet);
+    }
+    for (index, packet) in packets.iter().enumerate() {
+        decoder.decode(index as u64 + 1, packet, false, &mut reference)?;
+        let pcm = frames.recv_timeout(WAIT)?;
+        assert_eq!(pcm.len(), 1920);
+        assert!(reference.iter().any(|s| s.abs() > 0.1));
+        for (sample, bytes) in reference.iter().zip(pcm.chunks_exact(2)) {
+            assert_eq!(
+                i16::from_le_bytes([bytes[0], bytes[1]]),
+                (sample * 32768.0).round() as i16
+            );
+        }
+    }
+    // The source may restart its encoder and sequence after changing outputs.
+    drop(source);
+    assert_eq!(states.recv_timeout(WAIT)?["state"], "reconnecting");
+    let source = f.attach();
+    source.audio_ready();
+    assert_eq!(states.recv_timeout(WAIT)?["state"], "reconnected");
+    source.audio_packet(1, &packets[0]);
+    assert_eq!(frames.recv_timeout(WAIT)?.len(), 1920);
+    handle.close();
+    handle.close();
+    assert_eq!(states.recv_timeout(WAIT)?["state"], "stopped");
+    source.disconnected();
+    assert!(matches!(
+        frames.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    view.frame(1, 1, true, IDR);
+    out.frame(1, IDR);
+    window.detach()?;
+    view.expect("session.detach");
+    Ok(())
+}
+
+#[test]
+fn audio_bad_format_no_capability_and_cancel_during_handshake() -> Result<()> {
+    let legacy = Fixture::new(&[])?;
+    let (sink, states, _) = audio_sink();
+    let _legacy_handle = legacy.client.open_audio(legacy.peer(), sink)?;
+    assert_eq!(states.recv_timeout(WAIT)?["code"], "unsupported_capability");
+    assert!(legacy.publisher.try_recv().is_err());
+
+    let f = Fixture::new(FULL)?;
+    let (sink, states, frames) = audio_sink();
+    let handle = f.client.open_audio(f.peer(), sink)?;
+    let source = f.attach();
+    source.audio(json!({"type":"audio.format","codec":"opus","sample_rate":48000,"channels":1,"frame_samples":480}));
+    assert_eq!(states.recv_timeout(WAIT)?["code"], "invalid_audio");
+    source.disconnected();
+    handle.close();
+    assert!(frames.try_recv().is_err());
+
+    let (sink, states, _) = audio_sink();
+    let handle = f.client.open_audio(f.peer(), sink)?;
+    let waiting = f.attach();
+    drop(handle);
+    assert_eq!(states.recv_timeout(WAIT)?["state"], "stopped");
+    waiting.disconnected();
+    Ok(())
+}
+
+#[test]
+fn audio_protocol_failure_and_revoke_stop_receiving() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    let (sink, states, _) = audio_sink();
+    let handle = f.client.open_audio(f.peer(), sink)?;
+    let source = f.attach();
+    source.audio_ready();
+    assert_eq!(states.recv_timeout(WAIT)?["state"], "connected");
+    let packets = tone()?;
+    source.audio_packet(5, &packets[0]);
+    source.audio(json!({"type":"audio.frame","sequence":5,"timestamp_ms":60,"data":STANDARD.encode(&packets[1])}));
+    assert_eq!(states.recv_timeout(WAIT)?["code"], "invalid_audio");
+    source.disconnected();
+    handle.close();
+
+    let (sink, states, _) = audio_sink();
+    let _handle = f.client.open_audio(f.peer(), sink)?;
+    let source = f.attach();
+    source.audio_ready();
+    assert_eq!(states.recv_timeout(WAIT)?["state"], "connected");
+    f.client.revoke_peer(f.peer())?;
+    assert_eq!(states.recv_timeout(WAIT)?["state"], "reconnecting");
+    assert_eq!(states.recv_timeout(WAIT)?["code"], "unpaired_device");
+    source.disconnected();
     Ok(())
 }
 

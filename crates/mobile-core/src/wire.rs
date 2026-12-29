@@ -31,6 +31,7 @@ pub(crate) fn receiver_reply(query: ReceiverQuery, id: &str, name: &str) -> Valu
 #[derive(Default, Serialize)]
 pub struct RemoteOverview {
     pub apps: Vec<Value>,
+    pub system_audio: bool,
     pub windows: Vec<Value>,
     pub concurrent_window: bool,
     pub desktops: Vec<Value>,
@@ -75,6 +76,10 @@ impl Capabilities {
 
     pub fn concurrent_window(&self) -> bool {
         self.has("window.concurrent.v1")
+    }
+
+    pub fn system_audio(&self) -> bool {
+        self.has(paneferry_audio::CAPABILITY)
     }
 
     fn supports(&self, request: &str) -> bool {
@@ -239,6 +244,7 @@ async fn query(link: &Link, request: &str) -> Result<Option<Value>> {
 pub(crate) struct Listing {
     pub items: Vec<Value>,
     pub concurrent_window: bool,
+    pub system_audio: bool,
 }
 
 impl Listing {
@@ -250,10 +256,12 @@ impl Listing {
 pub(crate) async fn list(service: &Arc<Service>, peer: &str, request: &str) -> Result<Listing> {
     let link = Link::hello(service, peer).await?;
     let concurrent_window = link.caps.concurrent_window();
+    let system_audio = link.caps.system_audio();
     let Some(mut reply) = query(&link, request).await? else {
         return Ok(Listing {
             items: Vec::new(),
             concurrent_window,
+            system_audio,
         });
     };
     let (key, id, limit) = match request {
@@ -300,6 +308,7 @@ pub(crate) async fn list(service: &Arc<Service>, peer: &str, request: &str) -> R
     Ok(Listing {
         items: std::mem::take(items),
         concurrent_window,
+        system_audio,
     })
 }
 
@@ -330,6 +339,7 @@ pub(crate) async fn overview(service: &Arc<Service>, peer: &str) -> Result<Remot
     });
     Ok(RemoteOverview {
         apps: apps.items,
+        system_audio: apps.system_audio,
         windows: windows.items,
         concurrent_window: windows.concurrent_window,
         desktops: desktops.items,

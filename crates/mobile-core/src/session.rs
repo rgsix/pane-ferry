@@ -550,6 +550,7 @@ async fn drive(
             "state":connected,
             "clipboard_remote_only":current.link.caps.has("clipboard.remote-only"),
             "adaptive_window":current.link.caps.adaptive_window(),
+            "system_audio":current.link.caps.system_audio(),
             "concurrent_window":current.link.caps.concurrent_window(),
             "launch_mode":if current.link.caps.fixed_surface { LaunchMode::Desktop }
                 else { plan.launch_mode.unwrap_or(LaunchMode::Desktop) },

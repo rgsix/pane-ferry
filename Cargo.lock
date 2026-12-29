@@ -927,7 +927,9 @@ name = "paneferry-mobile-core"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64",
  "jni",
+ "paneferry-audio",
  "paneferry-network",
  "paneferry-platform",
  "paneferry-protocol",

@@ -1,6 +1,7 @@
 //! PaneFerry's in-process receiver. Operations that open a channel, persist
 //! identity or wait for clipboard text are synchronous and belong on an IO
 //! thread. Session input and frame acknowledgements only enqueue bounded work.
+mod audio;
 mod control;
 mod display;
 mod session;
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::{future::Future, io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::runtime::{Builder, Handle, Runtime};
 
+pub use audio::{AudioCallback, AudioSession};
 pub use control::{DisplayExtensionSession, WindowSession};
 pub use paneferry_network::discovery::DiscoveredPeer;
 pub use paneferry_protocol::LaunchMode;

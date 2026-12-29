@@ -3,7 +3,7 @@
 use crate::{RATE, SAMPLES};
 use anyhow::{ensure, Result};
 
-pub(crate) struct Decoder {
+pub struct Decoder {
     codec: opus::Decoder,
     sequence: Option<u64>,
     pcm: [f32; SAMPLES * 2],
@@ -52,7 +52,7 @@ impl Decoder {
     }
 }
 
-pub(crate) struct Prebuffer {
+pub struct Prebuffer {
     pub milliseconds: u32,
     stable_frames: usize,
     rate: u32,
