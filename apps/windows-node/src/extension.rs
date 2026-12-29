@@ -11,7 +11,13 @@ use uuid::Uuid;
 
 const UNAVAILABLE: &str = "display_extension_unavailable";
 const EXPIRED: &str = "session_expired";
-pub(super) const HINT: &str = "Windows 需要空闲的扩展屏。请将第二块屏幕设为「扩展」，或安装开源虚拟显示器驱动（Virtual Display Driver）。";
+pub(super) fn unavailable_hint(outputs: &[Output]) -> &'static str {
+    if select(outputs, |_| true).is_some() {
+        "扩展屏正在使用中。请先结束该屏幕上的桌面共享、屏幕扩展或并发隔离。"
+    } else {
+        "Windows 需要空闲的扩展屏。请将第二块屏幕设为「扩展」，或安装开源虚拟显示器驱动（Virtual Display Driver）。"
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
@@ -319,6 +325,7 @@ impl State {
             value["peer_id"] = json!(o.peer.to_string());
             value["state"] = json!(phase);
             value["display_backend"] = json!(o.output().backend);
+            value["display_name"] = json!(o.output().target.name);
         }
         value
     }
@@ -419,9 +426,10 @@ impl State {
             let outputs = system.outputs().unwrap_or_default();
             if let Some(spare) = self.spare(&outputs) {
                 value["display_backend"] = json!(spare.backend);
+                value["display_name"] = json!(spare.target.name);
             } else {
                 value["unavailable_reason"] = json!(UNAVAILABLE);
-                value["display_extension_hint"] = json!(HINT);
+                value["display_extension_hint"] = json!(unavailable_hint(&outputs));
             }
         }
         Ok(value)
@@ -430,9 +438,17 @@ impl State {
 
 impl Client {
     pub(super) fn extension_disconnect(&mut self) {
+        // Release before joining the WGC worker. Keep the owner until detach
+        // finishes so the next capture still waits for its exclusive lease.
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(o) = state.extension.as_mut().filter(|o| o.owns(self.id)) {
+                o.release_buttons(self.system.as_mut());
+            }
+        }
+        self.system.detach();
         let mut state = self.state.lock().unwrap();
         if let Some(o) = state.extension.as_mut().filter(|o| o.owns(self.id)) {
-            o.release_buttons(self.system.as_mut());
             o.owner = None;
             o.deadline = Some(Instant::now() + Duration::from_secs(20));
         }

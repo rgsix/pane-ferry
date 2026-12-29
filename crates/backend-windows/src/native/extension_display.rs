@@ -168,6 +168,7 @@ pub(super) fn activate(output: &Output, requested: Mode) -> Result<Display> {
         .closest(std::iter::once(current).chain(modes))
         .context(UNAVAILABLE)?;
     let mut display = Display::new(original.clone(), None);
+    let mut expected = current;
     if size != current {
         // Only change the enumerated resolution. Leave orientation, position,
         // color depth and global scaling alone.
@@ -178,6 +179,7 @@ pub(super) fn activate(output: &Output, requested: Mode) -> Result<Display> {
         (next.dmPelsWidth, next.dmPelsHeight) = size;
         check(&original)?;
         if change(name, &next) {
+            expected = size;
             display = Display::new(
                 original.clone(),
                 Some(Box::new(move || restore(original, saved))),
@@ -188,7 +190,8 @@ pub(super) fn activate(output: &Output, requested: Mode) -> Result<Display> {
     for _ in 0..20 {
         if let Ok(live) = resolve(&display.output) {
             let size = (live.bounds.width, live.bounds.height);
-            if Mode::supported(size.0, size.1)
+            if size == expected
+                && Mode::supported(size.0, size.1)
                 && mode(name, ENUM_CURRENT_SETTINGS).as_ref().map(dimensions) == Some(size)
             {
                 display.output = live;
@@ -211,10 +214,13 @@ pub(super) fn pointer(output: &Output, input: Input) -> Result<()> {
         bail!("input_unsupported")
     };
     ensure!(button <= 7, "invalid_request");
-    check(output)?;
     if (1..=3).contains(&button) && !pressed {
+        // Only the lease owner's tracked presses reach here. A hot unplug
+        // must not leave the user's button held or move the physical pointer.
+        desktop_ready()?;
         return mouse_button(button, false);
     }
+    check(output)?;
     if button >= 4 && !pressed {
         return Ok(());
     }

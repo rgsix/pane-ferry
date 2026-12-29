@@ -71,11 +71,15 @@ async fn paired_extension_is_bound_paced_reconnectable_and_revocable() {
     send(&mut command, json!({"type":"node.info"})).await;
     assert!(read_value(&mut admin).await["display_extension_hint"].is_string());
     desktop().lock().unwrap().spare = true;
+    send(&mut command, json!({"type":"display.extension.status"})).await;
+    let available = read_value(&mut admin).await;
+    assert_eq!(available["display_name"], "Windows fixture");
     send(&mut command, invite).await;
     let pending = read_value(&mut admin).await;
     assert_eq!(pending["type"], "display.extension.offered");
     assert_eq!(pending["pending_ms"], 120000);
     assert_eq!(pending["display_backend"], "virtual");
+    assert_eq!(pending["display_name"], available["display_name"]);
     let offer = pending["offer"].clone();
     send(
         &mut command,
@@ -126,6 +130,14 @@ async fn paired_extension_is_bound_paced_reconnectable_and_revocable() {
         "desktop_monitor_unavailable"
     );
     drop((reader, writer));
+    // Pairing wakes an asynchronous route reconciler. Wait for that listener
+    // before using the one-shot transport API, and verify the peer projection.
+    let (mut query, mut request) = handshake(connect(&route).await).await;
+    send(&mut request, json!({"type":"display.extension.query"})).await;
+    let remote = read_value(&mut query).await;
+    assert_eq!(remote["offer"], offer);
+    assert!(remote.get("display_name").is_none());
+    drop((query, request));
     let status = paneferry_transport::display_extension_peer(&paneferry_transport::Target {
         socket: route.clone(),
     })

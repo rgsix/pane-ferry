@@ -74,6 +74,11 @@ async fn isolated_handoff_adaptive_reclaim_local_drag_and_restart() -> Result<()
     let id = started.session_id;
     let isolated = system.placement(&target())?.outer;
     assert!(isolated.x < 0 && isolated.width == 640);
+    send(&mut command, json!({"type":"display.extension.status"})).await;
+    assert!(read_value(&mut admin).await["display_extension_hint"]
+        .as_str()
+        .unwrap()
+        .contains("正在使用"));
     let journal = root.path().join("mobile_window_restore.json");
     storage::check_private_file(&journal)?;
     let saved: Value = serde_json::from_reader(storage::options().read(true).open(&journal)?)?;

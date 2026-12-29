@@ -195,11 +195,11 @@ struct Client {
 }
 impl Drop for Client {
     fn drop(&mut self) {
-        self.system.detach();
         if self.extension {
             self.extension_disconnect();
             return;
         }
+        self.system.detach();
         if let Some((id, target)) = &self.session {
             if self.isolated {
                 let mut state = self.state.lock().unwrap();
@@ -433,7 +433,7 @@ impl Client {
             let outputs = self.system.outputs().unwrap_or_default();
             state.isolation_info(&mut value, &outputs);
             if state.extension.is_none() && state.spare(&outputs).is_none() {
-                value["display_extension_hint"] = json!(extension::HINT);
+                value["display_extension_hint"] = json!(extension::unavailable_hint(&outputs));
             }
         }
         value
