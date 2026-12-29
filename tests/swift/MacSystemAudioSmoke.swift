@@ -186,6 +186,122 @@ private final class TestAudioSource: SystemAudioSource {
     }
 }
 
+private final class TestAudioOutput: AudioOutputBackend {
+    private let lock = NSLock()
+    private let journal: URL
+    private var selected = "speaker"
+    private var devices: [String: AudioOutputState]
+    private var unavailable = false
+    private var listener: (() -> Void)?
+    private(set) var writes = 0
+    var failNextWrite = false
+
+    init(_ directory: URL, mute: [UInt32] = [0]) {
+        journal = directory.appendingPathComponent("audio_takeover_restore.json")
+        devices = ["speaker": AudioOutputState(uid: "speaker", mute: mute, volume: 0.625),
+                   "usb": AudioOutputState(uid: "usb", mute: [0], volume: 0.5)]
+    }
+
+    func defaultOutput() throws -> AudioOutputState {
+        try lock.withLock {
+            guard !unavailable else { throw NodeError.audio_unavailable }
+            return devices[selected]!
+        }
+    }
+
+    func output(uid: String) throws -> AudioOutputState {
+        try lock.withLock {
+            guard let device = devices[uid] else { throw NodeError.audio_unavailable }
+            return device
+        }
+    }
+
+    func apply(_ target: AudioOutputState, replacing current: AudioOutputState) throws {
+        let attrs = try FileManager.default.attributesOfItem(atPath: journal.path)
+        precondition((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        let previous = try JSONDecoder().decode(AudioOutputState.self, from: Data(contentsOf: journal))
+        precondition(previous.uid == target.uid)
+        try lock.withLock {
+            precondition(devices[target.uid] == current)
+            writes += 1
+            devices[target.uid] = target
+            listener?() // delivered asynchronously like CoreAudio's own-write notification
+            if failNextWrite { failNextWrite = false; throw NodeError.audio_unavailable }
+        }
+    }
+
+    func observe(_ output: AudioOutputState, on queue: DispatchQueue, changed: @escaping () -> Void) throws {
+        lock.withLock { listener = { queue.async { changed() } } }
+    }
+
+    func stopObserving() { lock.withLock { listener = nil } }
+    func setUnavailable(_ value: Bool) { lock.withLock { unavailable = value } }
+    func change(device: String = "speaker", mute: [UInt32]? = nil, volume: Float? = nil) {
+        lock.withLock {
+            selected = device
+            if let mute { devices[device]!.mute = mute }
+            if let volume { devices[device]!.volume = volume }
+            listener?()
+        }
+    }
+
+    func expect(_ muted: Bool) {
+        let actual = lock.withLock { devices["speaker"]! }
+        precondition((actual.mute.isEmpty ? actual.volume == 0 : actual.mute.allSatisfy { $0 == 1 }) == muted)
+        precondition(FileManager.default.fileExists(atPath: journal.path) == muted)
+    }
+}
+
+private func checkRecovery(_ directory: URL) throws {
+    try privateDirectory(directory)
+    let journal = directory.appendingPathComponent("audio_takeover_restore.json")
+    for mute: [UInt32] in [[0], [1], [1, 0], []] {
+        let output = TestAudioOutput(directory, mute: mute)
+        let saved = try output.defaultOutput()
+        let controller = AudioTakeoverController(directory: directory, backend: output)
+        let id = UUID()
+        controller.request(.takeover, from: id) { mode, reason in
+            precondition(mode == .takeover && reason == nil)
+        }
+        output.expect(true)
+        controller.disconnect(UUID())
+        precondition(controller.active)
+        controller.disconnect(id)
+        let restored = try output.defaultOutput()
+        precondition(restored == saved && !FileManager.default.fileExists(atPath: journal.path))
+        if mute == [1] { precondition(output.writes == 0) }
+
+        // Simulate a crash after the write, then a different default at startup.
+        try savePrivateData(JSONEncoder().encode(saved), to: journal)
+        try output.apply(saved.silent, replacing: saved)
+        output.change(device: "usb")
+        let usb = try output.defaultOutput()
+        _ = AudioTakeoverController(directory: directory, backend: output)
+        let original = try output.output(uid: saved.uid), now = try output.defaultOutput()
+        precondition(original == saved && now == usb && !FileManager.default.fileExists(atPath: journal.path))
+    }
+    let output = TestAudioOutput(directory, mute: [])
+    let controller = AudioTakeoverController(directory: directory, backend: output)
+    output.failNextWrite = true
+    controller.request(.takeover, from: UUID()) { mode, reason in
+        precondition(mode == .listen && reason == "unsupported")
+    }
+    output.expect(false)
+    controller.request(.takeover, from: UUID()) { mode, reason in
+        precondition(mode == .takeover || reason == "local_override")
+    }
+    output.change(volume: 0.25)
+    precondition(!controller.active)
+    let changed = try output.defaultOutput()
+    precondition(changed.volume == 0.25)
+    let missing = AudioOutputState(uid: "disconnected", mute: [0], volume: nil)
+    try savePrivateData(JSONEncoder().encode(missing), to: journal)
+    let pending = AudioTakeoverController(directory: directory, backend: output)
+    precondition(!pending.supported && FileManager.default.fileExists(atPath: journal.path))
+    try FileManager.default.removeItem(at: journal)
+    print("PASS: private write-ahead audio journal, UID recovery, pre-muted/channel/volume restore, failed write and local slider override")
+}
+
 private final class AudioPeer {
     let wire: Wire
 
@@ -195,7 +311,8 @@ private final class AudioPeer {
         setsockopt(wire.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
         try send("hello")
         let hello = try expect("hello")
-        precondition((hello["capabilities"] as! [String]).contains("audio.system.opus.v1"))
+        let caps = hello["capabilities"] as! [String]
+        precondition(caps.contains("audio.system.opus.v1") && caps.contains("audio.takeover.v1"))
     }
 
     func send(_ type: String, _ fields: [String: Any] = [:], version: Int = 1) throws {
@@ -218,10 +335,17 @@ private final class AudioPeer {
         precondition(body["code"] as? String == code, "expected \(code)")
     }
 
-    func subscribe() throws {
-        try send("audio.subscribe")
+    func state(_ mode: String, _ reason: String? = nil) throws {
+        let event = try expect("audio.state")
+        precondition(event["mode"] as? String == mode)
+        precondition(reason == nil ? event["reason"] is NSNull : event["reason"] as? String == reason)
+    }
+
+    func subscribe(_ mode: String? = nil, granted: String? = nil) throws {
+        try send("audio.subscribe", mode.map { ["mode": $0] } ?? [:])
         let format = try expect("audio.format")
-        precondition(format.count == 6 && format["codec"] as? String == "opus" &&
+        precondition(format.count == 8 && format["mode"] as? String == (granted ?? mode ?? "listen") &&
+            wireBoolean(format["takeover_supported"]) == true && format["codec"] as? String == "opus" &&
             format["sample_rate"] as? Int == 48_000 && format["channels"] as? Int == 2 &&
             format["frame_samples"] as? Int == 480)
     }
@@ -264,9 +388,10 @@ enum MacSystemAudioSmoke {
 
         let directory = URL(fileURLWithPath: "/tmp/pf-audio-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
-        let desktop = AudioDesktop(), source = TestAudioSource()
+        try checkRecovery(directory)
+        let desktop = AudioDesktop(), source = TestAudioSource(), output = TestAudioOutput(directory)
         var terminated = false
-        let node = try Node(directory, desktopSystem: desktop, systemAudio: SystemAudio(makeSource: source.attach)) {
+        let node = try Node(directory, desktopSystem: desktop, systemAudio: SystemAudio(directory: directory, backend: output, makeSource: source.attach)) {
             terminated = true
         }
         // Test the session guard independently of the video negotiation flag.
@@ -392,8 +517,77 @@ enum MacSystemAudioSmoke {
             }
             print("PASS: active heartbeat, strict ack type/version/range/order, last-disconnect cleanup")
 
+            try video.send("audio.reclaim")
+            try video.expectError("invalid_request")
+            let owner = try AudioPeer(remote), listener = try AudioPeer(remote)
+            for bad in ["invalid", true, NSNull()] as [Any] {
+                try owner.send("audio.subscribe", ["mode":bad])
+                try owner.expectError("invalid_request")
+            }
+            try owner.subscribe("takeover")
+            output.expect(true)
+            try manager.send("node.info")
+            let status = try manager.expect("node.info")
+            precondition(wireBoolean(status["audio_takeover_active"]) == true &&
+                         wireBoolean(status["audio_takeover_supported"]) == true)
+            try listener.subscribe("takeover", granted: "listen")
+            try listener.state("listen", "busy")
+            source.publish(data)
+            try listener.frame(1, data)
+            try listener.ack(1)
+            try owner.frame(1, data)
+            try owner.ack(1)
+            try owner.send("audio.mode", ["mode":"listen"])
+            try owner.state("listen")
+            output.expect(false)
+            try listener.send("audio.mode", ["mode":"takeover"])
+            try listener.state("takeover")
+            output.change(mute: [0])
+            try listener.state("listen", "local_override")
+            output.expect(false)
+            try owner.send("audio.mode", ["mode":"takeover"])
+            try owner.state("takeover")
+            output.change(device: "usb")
+            try owner.state("listen", "local_override")
+            output.expect(false)
+            output.change()
+            try owner.send("audio.mode", ["mode":"takeover"])
+            try owner.state("takeover")
+            try manager.send("audio.reclaim")
+            let reclaimed = try manager.expect("node.info")
+            precondition(wireBoolean(reclaimed["audio_takeover_active"]) == false)
+            try owner.state("listen", "reclaimed")
+            output.expect(false)
+            output.setUnavailable(true)
+            try owner.send("audio.mode", ["mode":"takeover"])
+            try owner.state("listen", "unsupported")
+            output.setUnavailable(false)
+            try owner.send("audio.mode")
+            try owner.expectError("invalid_request")
+            source.publish(data)
+            try owner.frame(2, data)
+            try owner.ack(2)
+            try listener.frame(2, data)
+            try listener.ack(2)
+            try owner.send("audio.mode", ["mode":"takeover"])
+            try owner.state("takeover")
+            owner.wire.finish()
+            for _ in 0..<100 {
+                if !FileManager.default.fileExists(atPath: directory.appendingPathComponent("audio_takeover_restore.json").path) { break }
+                usleep(5_000)
+            }
+            output.expect(false)
+            try listener.send("audio.mode", ["mode":"takeover"])
+            try listener.state("takeover")
+            try share(false)
+            try listener.expectClosed()
+            source.expectStopped()
+            output.expect(false)
+            try share(true)
+            print("PASS: takeover hot switch, busy, local unmute/output switch, local-only reclaim, unsupported, continuous frames and disconnect/sharing restore")
+
             let stalled = try AudioPeer(remote)
-            try stalled.subscribe()
+            try stalled.subscribe("takeover")
             let sent = ProcessInfo.processInfo.systemUptime
             source.publish(data)
             try stalled.frame(1, data)
@@ -402,6 +596,7 @@ enum MacSystemAudioSmoke {
             precondition(ProcessInfo.processInfo.systemUptime - sent >= 0.49)
             source.expectStopped()
 
+            output.expect(false)
             source.failNextStart()
             let failed = try AudioPeer(remote)
             try failed.send("audio.subscribe")
@@ -433,10 +628,11 @@ enum MacSystemAudioSmoke {
             print("PASS: sharing disabled during startup, serialized restart and recording permission revoked")
 
             let stopping = try AudioPeer(remote)
-            try stopping.subscribe()
+            try stopping.subscribe("takeover")
             try manager.send("node.shutdown")
             try manager.expect("node.stopping")
             try stopping.expectClosed()
+            output.expect(false)
             source.expectStopped()
         }.value
         precondition(terminated && !node.systemAudio.active)

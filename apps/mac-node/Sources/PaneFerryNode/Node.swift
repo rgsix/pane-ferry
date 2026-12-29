@@ -92,10 +92,10 @@ final class Client {
         self.terminate = terminate
         self.desktopSystem = desktopSystem ?? DesktopSystem()
         self.screenExtension = ScreenExtension(system: self.desktopSystem)
-        self.systemAudio = systemAudio ?? SystemAudio()
         try privateDirectory(directory)
         instanceLock=open(directory.appendingPathComponent(".service.lock").path,O_RDWR|O_CREAT|O_NOFOLLOW,0o600)
         guard instanceLock>=0,flock(instanceLock,LOCK_EX|LOCK_NB)==0 else { throw NodeError.invalid_request }
+        self.systemAudio = systemAudio ?? SystemAudio(directory: directory)
         publisher=try Publisher(directory:directory)
         adaptive = try AdaptiveWindows(directory:directory, recoveryScreen:self.desktopSystem.recoveryScreen,
                                        resolve:self.desktopSystem.resolveWindow)
@@ -119,7 +119,7 @@ final class Client {
         adaptive.releaseAll()
     }
     private var capabilities: [String] {
-        var values = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos","audio.system.opus.v1",
+        var values = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos","audio.system.opus.v1","audio.takeover.v1",
                       "input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list",
                       "app.discovery","window.list","window.adaptive.v1","desktop.list","desktop.start"]
         if ScreenExtension.available {
@@ -180,7 +180,8 @@ final class Client {
                             // After subscription the reader belongs exclusively to audio.
                             // Process 100 acknowledgments/s without waiting for AppKit.
                             if let audio = client.audio {
-                                while let ack = try wire.read() { try audio.acknowledge(ack, from: client.id) }
+                                defer { audio.remove(client.id) }
+                                while let message = try wire.read() { try audio.handle(message, from: client.id) }
                                 break
                             }
                         }
@@ -385,6 +386,8 @@ final class Client {
 
     private func nodeInfo(_ client: Client) -> [String:Any] {
         var info = publisher.info()
+        info["audio_takeover_active"] = systemAudio.takeover.active
+        info["audio_takeover_supported"] = systemAudio.takeover.supported
         info["display_extension_source"] = ScreenExtension.available
         if client.local {
             info["bundle_path"] = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
@@ -397,7 +400,7 @@ final class Client {
 
     func handle(_ request:[String:Any],_ client:Client) async throws {
         guard let type=request["type"] as? String else { throw NodeError.invalid_request }
-        if let audio = client.audio { try audio.acknowledge(request, from: client.id); return }
+        if let audio = client.audio { try audio.handle(request, from: client.id); return }
         if type == "local.binary_frame.enable" {
             try client.wire.enableBinaryFrames(request)
             return
@@ -412,7 +415,7 @@ final class Client {
             "display.extension.release":["peer_id","offer","receiver_id"],
             "node.info":[],"node.shutdown":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":[],"session.list":[],
             "isolation.set":["enabled"],"isolation.reclaim":[],
-            "audio.subscribe":[],
+            "audio.subscribe":["mode"],"audio.reclaim":[],
             "desktop.list":[], "desktop.start":["monitor_id","request_id"],
             "video.enable":["codec","max_fps","feedback"],"video.configure":["max_fps"],"video.feedback":["frame_id"],"video.keyframe":["window_id"],
             "app.launch":["app_id","request_id","backend","attach","scale_factor","launch_mode"],"session.resume":["session_id"],"session.detach":[],
@@ -491,11 +494,16 @@ final class Client {
             return
         }
         switch type {
+        case "audio.reclaim":
+            guard client.local else { throw NodeError.invalid_request }
+            systemAudio.takeover.reclaim()
+            client.wire.send(nodeInfo(client))
         case "audio.subscribe":
+            let mode = try request["mode"].map { try AudioMode.parse($0) } ?? .listen
             guard publisher.sharing else { throw NodeError.sharing_disabled }
             guard client.session == nil, !client.video else { throw NodeError.audio_unavailable }
             try desktopSystem.ensureView()
-            try systemAudio.subscribe(client)
+            try systemAudio.subscribe(client, mode: mode)
         case "node.info":
             client.wire.send(nodeInfo(client))
         case "isolation.set":

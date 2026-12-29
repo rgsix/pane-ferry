@@ -144,13 +144,35 @@ private final class AudioSubscriber {
     private var lastAck: UInt64 = 0, lastSent: UInt64 = 0, sequence: UInt64 = 0
     private var outstanding = [(sequence: UInt64, sent: TimeInterval)]()
 
-    init(_ wire: Wire) { self.wire = wire }
+    let id: UUID
+    let initialMode: AudioMode
+    private let takeover: AudioTakeoverController
+
+    init(_ client: Client, mode: AudioMode, takeover: AudioTakeoverController) {
+        id = client.id
+        wire = client.wire
+        initialMode = mode
+        self.takeover = takeover
+    }
+
+    func change(_ mode: AudioMode) {
+        takeover.request(mode, from: id, notify: notify)
+    }
+
+    private func notify(_ mode: AudioMode, _ reason: String?) {
+        if !wire.sendAudio(["type":"audio.state", "mode":mode.rawValue, "reason":reason as Any? ?? NSNull()]) {
+            wire.finish()
+        }
+    }
 
     func begin() {
         started = ProcessInfo.processInfo.systemUptime
         heartbeat = started
-        if !wire.sendAudio(["type":"audio.format", "codec":"opus", "sample_rate":OpusAudioEncoder.rate,
-                            "channels":2, "frame_samples":OpusAudioEncoder.frames]) { wire.finish() }
+        takeover.request(initialMode, from: id, format: { [self] granted, supported in
+            if !wire.sendAudio(["type":"audio.format", "codec":"opus", "sample_rate":OpusAudioEncoder.rate,
+                                "channels":2, "frame_samples":OpusAudioEncoder.frames,
+                                "mode":granted.rawValue, "takeover_supported":supported]) { wire.finish() }
+        }, notify: notify)
     }
 
     func send(_ data: String, created: TimeInterval, now: TimeInterval) {
@@ -178,7 +200,7 @@ private final class AudioSubscriber {
     }
 
     func maintain(_ now: TimeInterval) {
-        if stalled(now) { wire.finish(); return }
+        if stalled(now) { takeover.disconnect(id); wire.finish(); return }
         if now - heartbeat >= 1 {
             heartbeat = now
             if !wire.sendAudio(["type":"audio.heartbeat"]) { wire.finish() }
@@ -193,23 +215,41 @@ final class AudioBroadcast {
     private var subscribers = [UUID: AudioSubscriber]()
     private var ready = false, failed = false
 
-    func add(_ client: Client) throws {
+    private let takeover: AudioTakeoverController
+
+    init(_ takeover: AudioTakeoverController) { self.takeover = takeover }
+
+    func add(_ client: Client, mode: AudioMode) throws {
         try lock.withLock {
             guard !failed else { throw NodeError.audio_unavailable }
-            let subscriber = AudioSubscriber(client.wire)
+            let subscriber = AudioSubscriber(client, mode: mode, takeover: takeover)
             subscribers[client.id] = subscriber
             if ready { subscriber.begin() }
         }
     }
 
-    func remove(_ id: UUID) -> Bool {
+    // Release independently of AppKit (e.g. a busy main thread on EOF).
+    @discardableResult func remove(_ id: UUID) -> Bool {
         lock.withLock {
+            takeover.disconnect(id)
             subscribers.removeValue(forKey: id)
             return subscribers.isEmpty
         }
     }
 
-    func acknowledge(_ request: [String: Any], from id: UUID) throws {
+    func handle(_ request: [String: Any], from id: UUID) throws {
+        if request["type"] as? String == "audio.mode" {
+            // Wire.read already validated version and type.
+            try lock.withLock {
+                guard ready, !failed, let subscriber = subscribers[id] else { throw NodeError.audio_unavailable }
+                guard request.count == 3, let mode = try? AudioMode.parse(request["mode"]) else {
+                    subscriber.wire.sendAudio(["type":"error", "code":"invalid_request"])
+                    return
+                }
+                subscriber.change(mode)
+            }
+            return
+        }
         guard request["type"] as? String == "audio.ack",
               let version = request["version"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
               version.stringValue == "1",
@@ -254,6 +294,7 @@ final class AudioBroadcast {
         lock.withLock {
             failed = true
             for subscriber in subscribers.values {
+                takeover.disconnect(subscriber.id)
                 let wire = subscriber.wire
                 if error {
                     wire.sendAudio(["type":"error", "code":"audio_unavailable"])
@@ -328,13 +369,17 @@ private final class ScreenAudioSource: NSObject, SystemAudioSource, SCStreamOutp
     private var worker: Task<Void, Never>?
     var active: Bool { current != nil }
 
-    init(makeSource: @escaping (AudioBroadcast) -> SystemAudioSource = { ScreenAudioSource($0) }) {
+    let takeover: AudioTakeoverController
+
+    init(directory: URL, backend: AudioOutputBackend = CoreAudioOutputBackend(),
+         makeSource: @escaping (AudioBroadcast) -> SystemAudioSource = { ScreenAudioSource($0) }) {
+        takeover = AudioTakeoverController(directory: directory, backend: backend)
         self.makeSource = makeSource
     }
 
-    func subscribe(_ client: Client) throws {
-        let output = current ?? AudioBroadcast()
-        try output.add(client)
+    func subscribe(_ client: Client, mode: AudioMode) throws {
+        let output = current ?? AudioBroadcast(takeover)
+        try output.add(client, mode: mode)
         client.audio = output
         current = output
         startIfNeeded()
