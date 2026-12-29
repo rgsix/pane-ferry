@@ -123,6 +123,7 @@ private final class TestDisplay: ExtensionDisplay {
 @MainActor private final class ExtensionFixture: DesktopSystem {
     var creations = [ExtensionMode]()
     var fallback = false
+    var sendFrame = false
     var isLocked = false, canControl = true, active = true
     var events = [CGEvent]()
     var rect = CGRect(x: -1280, y: 100, width: 1280, height: 800)
@@ -143,6 +144,19 @@ private final class TestDisplay: ExtensionDisplay {
     override func startExtension(_ capture: WindowCapture, display: ExtensionDisplay,
                                  beforeStart: () throws -> Void) async throws {
         try beforeStart()
+        guard sendFrame else { return }
+        // Exercise the production encoder even on CI without recording access.
+        var buffer: CVPixelBuffer?
+        let mode = display.mode
+        guard CVPixelBufferCreate(nil, mode.width, mode.height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                  [kCVPixelBufferIOSurfacePropertiesKey:[:]] as CFDictionary, &buffer) == kCVReturnSuccess,
+              let buffer, CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { throw NodeError.capture_failed }
+        for plane in 0..<2 {
+            let length = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) * CVPixelBufferGetHeightOfPlane(buffer, plane)
+            memset(CVPixelBufferGetBaseAddressOfPlane(buffer, plane), plane == 0 ? 16 : 128, length)
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        capture.enqueue(buffer, revision: 1)
     }
 }
 
@@ -418,15 +432,17 @@ private func connection(local: Bool = false) -> (Client, Wire) {
     precondition(active() == before)
 }
 
-// Exercise the real virtual-output capture without saving any pixels.
-@MainActor private func checkCapture(mode: ExtensionMode? = nil) async throws {
+// The same assertions cover a synthetic frame and optional live capture.
+@MainActor private func checkCapture(mode: ExtensionMode? = nil, synthetic: Bool = false) async throws {
     var sockets = [Int32](repeating: -1, count: 2)
     precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
     let client = Client(Wire(sockets[0]), local: false), reader = sockets[1]
     client.video = true
     client.rate.configure(cap: 60, feedback: true)
     defer { close(reader) }
-    let source = ScreenExtension(), peer = UUID()
+    let fixture = ExtensionFixture()
+    fixture.sendFrame = true
+    let source = ScreenExtension(system: synthetic ? fixture : nil), peer = UUID()
     try source.offer(to: peer)
     defer { source.stop() }
     let id = source.status(for: peer)["offer"] as! String
@@ -444,8 +460,14 @@ private func connection(local: Bool = false) -> (Client, Wire) {
                 pending.removeSubrange(...newline)
                 guard object?["session_id"] as? String == id else { return false }
                 if object?["type"] as? String == "session.snapshot" {
-                    snapshot = object?["mode"] as? String == "extension"
+                    let window = (object?["windows"] as? [[String:Any]])?.first
+                    snapshot = object?["mode"] as? String == "extension" &&
+                        window?["width"] as? Int == expected.width && window?["height"] as? Int == expected.height &&
+                        (!synthetic || window?["scale"] as? Int == expected.scale)
                 } else if object?["type"] as? String == "frame" {
+                    guard let text = object?["data"] as? String, let h264 = Data(base64Encoded: text),
+                          h264.count > 5, h264.starts(with: [0,0,0,1]), h264[4] & 31 == 7, h264[5] == 66
+                    else { return false }
                     return snapshot && object?["codec"] as? String == "h264" &&
                         object?["width"] as? Int == expected.width && object?["height"] as? Int == expected.height &&
                         object?["encoded_width"] as? Int == expected.width && object?["encoded_height"] as? Int == expected.height &&
@@ -465,7 +487,7 @@ private func connection(local: Bool = false) -> (Client, Wire) {
     precondition(source.status(for: peer)["state"] as? String == "reconnecting")
     try source.stop(peer: peer, id: id)
     precondition(source.status(for: peer)["state"] as? String == "idle")
-    print("PASS ScreenCaptureKit virtual display, H.264 keyframe and disconnect")
+    print("PASS \(synthetic ? "synthetic NV12" : "ScreenCaptureKit") \(expected.width)x\(expected.height) H.264 Baseline keyframe and disconnect")
 }
 
 @main struct ScreenExtensionSmoke {
@@ -486,6 +508,7 @@ private func connection(local: Bool = false) -> (Client, Wire) {
         try checkModes()
         try await checkNegotiation()
         try await checkTouch()
+        try await checkCapture(mode: ExtensionMode(width:2560, height:1600, scale:2), synthetic: true)
         let env = ProcessInfo.processInfo.environment
         guard env["PANEFERRY_TEST_VIRTUAL_DISPLAY"] == "1" || env["PANEFERRY_TEST_EXTENSION_CAPTURE"] == "1" else { return }
         let app = NSApplication.shared

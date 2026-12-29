@@ -376,7 +376,23 @@ import Darwin
                 precondition(hello["type"] as? String == "hello")
                 let capabilities = Set(hello["capabilities"] as! [String])
                 precondition(capabilities.isSuperset(of: ["desktop.list", "desktop.start", "window.list", "session.resume"]))
+                for capability in ["display.extension.source.v1", "display.extension.mode.v1", "display.extension.touch.v1"] {
+                    precondition(capabilities.contains(capability) == ScreenExtension.available)
+                }
             }
+            let target = ["peer_id":peer.uuidString]
+            let pending = try request(manager, "display.extension.local", fields: target)
+            let id = pending["offer"] as! String
+            precondition(pending["state"] as? String == "pending" && wireBoolean(pending["allow_input"]) == false)
+            let grant: [String:Any] = ["peer_id":peer.uuidString, "offer":id, "allow_input":true]
+            for wire in [publisher, manager] {
+                let invalid = try request(wire, "display.extension.input",
+                                          fields: wire === publisher ? grant : grant.merging(["allow_input":1]) { _,new in new })
+                precondition(invalid["type"] as? String == "error" && invalid["code"] as? String == "invalid_request")
+            }
+            let query = try request(publisher, "display.extension.query", fields: target)
+            precondition(query["offer"] as? String == id && query["state"] == nil && wireBoolean(query["allow_input"]) == false)
+            print("PASS: extension hello, management-only grants and strict booleans over publisher sockets")
             let denied = try request(publisher, "node.shutdown")
             precondition(denied["type"] as? String == "error" && denied["code"] as? String == "invalid_request")
             let publicInfo = try request(publisher, "node.info")
