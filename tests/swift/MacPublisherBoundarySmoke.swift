@@ -1106,6 +1106,17 @@ private final class IsolationDisplay: ExtensionDisplay {
         }
         precondition(frameCount == 24)
         print("PASS: strict binary enable and legacy JSON/Base64 until negotiated")
+        for (frames, limit) in [(240, 0.040), (480, 0.050)] {
+            precondition(OpusAudioEncoder.ageLimit(for: frames) == limit)
+            let frame: [String: Any] = ["type":"audio.frame", "sequence":1, "timestamp_ms":0, "data":"AQID"]
+            precondition(sender.sendAudio(frame, expiresAt: ProcessInfo.processInfo.systemUptime - 0.001))
+            precondition(sender.sendAudio(["type":"audio.heartbeat"]))
+            precondition(sender.sendAudio(frame, expiresAt: ProcessInfo.processInfo.systemUptime + 1))
+            let control = try receiver.read(), fresh = try receiver.read()
+            precondition(control?["type"] as? String == "audio.heartbeat" && control?["seq"] == nil)
+            precondition(fresh?["type"] as? String == "audio.frame" && fresh?["sequence"] as? Int == 1)
+        }
+        print("PASS: expired audio skipped by the socket writer without disturbing control or video")
         sender.finish(); receiver.finish()
     }
     @MainActor static func main() async throws {

@@ -3,12 +3,19 @@ import CoreMedia
 import Foundation
 import ScreenCaptureKit
 
-/// One encoder per capture, confined to the serial audio sample queue.
-/// Only an incomplete 10 ms frame survives between callbacks.
+/// One encoder per active frame size, confined to the serial sample queue.
 final class OpusAudioEncoder {
     static let rate = 48_000
-    static let frames = 480
+    static let defaultFrames = 480
+    static let lowLatencyFrames = 240
     static let maxBytes = 1_275
+    static func supports(_ frames: Int) -> Bool {
+        frames == lowLatencyFrames || frames == defaultFrames
+    }
+    static func ageLimit(for frames: Int) -> TimeInterval {
+        frames == lowLatencyFrames ? 0.040 : 0.050
+    }
+    let frames: Int
     private let converter: AudioConverterRef
     private var frame = [SIMD2<Float>]()
     private var previous = SIMD2<Float>.zero
@@ -19,19 +26,21 @@ final class OpusAudioEncoder {
     // against the smaller wire limit after conversion.
     private var compressed = [UInt8](repeating: 0, count: 2_048)
 
-    init() throws {
+    init(frames: Int = OpusAudioEncoder.defaultFrames) throws {
+        guard Self.supports(frames) else { throw NodeError.invalid_request }
+        self.frames = frames
         var input = AudioStreamBasicDescription(mSampleRate: Double(Self.rate), mFormatID: kAudioFormatLinearPCM,
             mFormatFlags: kAudioFormatFlagsNativeFloatPacked, mBytesPerPacket: 8, mFramesPerPacket: 1,
             mBytesPerFrame: 8, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
         var output = AudioStreamBasicDescription(mSampleRate: Double(Self.rate), mFormatID: kAudioFormatOpus,
-            mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: UInt32(Self.frames),
+            mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: UInt32(frames),
             mBytesPerFrame: 0, mChannelsPerFrame: 2, mBitsPerChannel: 0, mReserved: 0)
         var ref: AudioConverterRef?
         guard AudioConverterNew(&input, &output, &ref) == noErr, let ref else { throw NodeError.audio_unavailable }
         converter = ref
         var bitrate: UInt32 = 128_000
         _ = AudioConverterSetProperty(ref, kAudioConverterEncodeBitRate, UInt32(MemoryLayout.size(ofValue: bitrate)), &bitrate)
-        frame.reserveCapacity(Self.frames)
+        frame.reserveCapacity(frames)
     }
 
     deinit { AudioConverterDispose(converter) }
@@ -51,7 +60,7 @@ final class OpusAudioEncoder {
         // A paused output device can leave a partial frame. Don't splice old
         // samples into the first packet after a gap or rate change.
         let pts = sample.presentationTimeStamp.seconds
-        let discontinuity = inputRate != format.mSampleRate || pts - nextPTS > audioAgeLimit
+        let discontinuity = inputRate != format.mSampleRate || pts - nextPTS > Self.ageLimit(for: frames)
         if discontinuity {
             frame.removeAll(keepingCapacity: true)
             inputRate = format.mSampleRate
@@ -110,7 +119,7 @@ final class OpusAudioEncoder {
 
     private func push(_ stereo: SIMD2<Float>, emit: (Data) -> Void) throws {
         frame.append(stereo)
-        guard frame.count == Self.frames else { return }
+        guard frame.count == frames else { return }
         defer { frame.removeAll(keepingCapacity: true) }
         var packets: UInt32 = 1
         var description = AudioStreamPacketDescription()
@@ -139,6 +148,9 @@ final class OpusAudioEncoder {
 /// All methods are called under the broadcast lock. Wire owns the actual socket I/O.
 private final class AudioSubscriber {
     let wire: Wire
+    let frameSamples: Int
+    private let maxOutstanding: Int
+    private let ageLimit: TimeInterval
     private var started: TimeInterval = 0
     private var heartbeat: TimeInterval = 0
     private var lastAck: UInt64 = 0, lastSent: UInt64 = 0, sequence: UInt64 = 0
@@ -148,9 +160,12 @@ private final class AudioSubscriber {
     let initialMode: AudioMode
     private let takeover: AudioTakeoverController
 
-    init(_ client: Client, mode: AudioMode, takeover: AudioTakeoverController) {
+    init(_ client: Client, mode: AudioMode, frameSamples: Int, takeover: AudioTakeoverController) {
         id = client.id
         wire = client.wire
+        self.frameSamples = frameSamples
+        maxOutstanding = frameSamples == OpusAudioEncoder.lowLatencyFrames ? 10 : 8
+        ageLimit = OpusAudioEncoder.ageLimit(for: frameSamples)
         initialMode = mode
         self.takeover = takeover
     }
@@ -170,7 +185,7 @@ private final class AudioSubscriber {
         heartbeat = started
         takeover.request(initialMode, from: id, format: { [self] granted, supported in
             if !wire.sendAudio(["type":"audio.format", "codec":"opus", "sample_rate":OpusAudioEncoder.rate,
-                                "channels":2, "frame_samples":OpusAudioEncoder.frames,
+                                "channels":2, "frame_samples":frameSamples,
                                 "mode":granted.rawValue, "takeover_supported":supported]) { wire.finish() }
         }, notify: notify)
     }
@@ -178,11 +193,12 @@ private final class AudioSubscriber {
     func send(_ data: String, created: TimeInterval, now: TimeInterval) {
         // Keep gaps after a drop so receivers can apply short Opus loss concealment.
         if lastSent != 0 { sequence += 1 }
-        guard outstanding.count < 16, now - created <= audioAgeLimit else { return }
+        let expiry = created + ageLimit
+        guard outstanding.count < maxOutstanding, now <= expiry else { return }
         if lastSent == 0 { sequence = 1 }
         let timestamp = UInt64(max(0, created - started) * 1000)
         guard wire.sendAudio(["type":"audio.frame", "sequence":sequence, "timestamp_ms":timestamp,
-                              "data":data], created:created) else { wire.finish(); return }
+                              "data":data], expiresAt: expiry) else { wire.finish(); return }
         lastSent = sequence
         outstanding.append((sequence, now))
     }
@@ -219,10 +235,11 @@ final class AudioBroadcast {
 
     init(_ takeover: AudioTakeoverController) { self.takeover = takeover }
 
-    func add(_ client: Client, mode: AudioMode) throws {
+    func add(_ client: Client, mode: AudioMode, frameSamples: Int) throws {
         try lock.withLock {
             guard !failed else { throw NodeError.audio_unavailable }
-            let subscriber = AudioSubscriber(client, mode: mode, takeover: takeover)
+            guard OpusAudioEncoder.supports(frameSamples) else { throw NodeError.invalid_request }
+            let subscriber = AudioSubscriber(client, mode: mode, frameSamples: frameSamples, takeover: takeover)
             subscribers[client.id] = subscriber
             if ready { subscriber.begin() }
         }
@@ -263,12 +280,21 @@ final class AudioBroadcast {
         }
     }
 
-    func publish(_ packet: Data, created: TimeInterval) {
+    func demandedFrameSizes() -> Set<Int> {
+        lock.withLock {
+            guard ready, !failed else { return [] }
+            return Set(subscribers.values.map(\.frameSamples))
+        }
+    }
+
+    func publish(_ packet: Data, frameSamples: Int, created: TimeInterval) {
         lock.withLock {
             guard ready, !failed else { return }
             let now = ProcessInfo.processInfo.systemUptime
             let data = packet.base64EncodedString()
-            for subscriber in subscribers.values { subscriber.send(data, created: created, now: now) }
+            for subscriber in subscribers.values where subscriber.frameSamples == frameSamples {
+                subscriber.send(data, created: created, now: now)
+            }
         }
     }
 
@@ -311,11 +337,32 @@ protocol SystemAudioSource: AnyObject {
     func stop() async
 }
 
+/// Used only on the source's serial sample queue. Drop partial PCM along with
+/// an idle encoder so a later subscriber cannot inherit an old packet tail.
+final class SystemAudioEncoders {
+    private var encoders = [Int: OpusAudioEncoder]()
+
+    func append(_ sample: CMSampleBuffer, to output: AudioBroadcast) throws {
+        let created = ProcessInfo.processInfo.systemUptime
+        let demand = output.demandedFrameSizes()
+        for frames in [OpusAudioEncoder.lowLatencyFrames, OpusAudioEncoder.defaultFrames] {
+            guard demand.contains(frames) else {
+                encoders.removeValue(forKey: frames)
+                continue
+            }
+            if encoders[frames] == nil { encoders[frames] = try OpusAudioEncoder(frames: frames) }
+            try encoders[frames]?.append(sample) { packet in
+                output.publish(packet, frameSamples: frames, created: created)
+            }
+        }
+    }
+}
+
 private final class ScreenAudioSource: NSObject, SystemAudioSource, SCStreamOutput, SCStreamDelegate {
     private let output: AudioBroadcast
     private let queue = DispatchQueue(label: "paneferry.system-audio", qos: .userInitiated)
     private var stream: SCStream?
-    private var encoder: OpusAudioEncoder?
+    private let encoders = SystemAudioEncoders()
 
     init(_ output: AudioBroadcast) { self.output = output }
 
@@ -337,7 +384,6 @@ private final class ScreenAudioSource: NSObject, SystemAudioSource, SCStreamOutp
         if #available(macOS 15, *) { config.captureMicrophone = false }
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
-        encoder = try OpusAudioEncoder()
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
         self.stream = stream
         try Task.checkCancellation()
@@ -353,8 +399,7 @@ private final class ScreenAudioSource: NSObject, SystemAudioSource, SCStreamOutp
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio, sample.isValid, sample.dataReadiness == .ready, sample.numSamples > 0 else { return }
-        let created = ProcessInfo.processInfo.systemUptime
-        do { try encoder?.append(sample) { output.publish($0, created: created) } }
+        do { try encoders.append(sample, to: output) }
         catch { output.fail() }
     }
 
@@ -377,9 +422,9 @@ private final class ScreenAudioSource: NSObject, SystemAudioSource, SCStreamOutp
         self.makeSource = makeSource
     }
 
-    func subscribe(_ client: Client, mode: AudioMode) throws {
+    func subscribe(_ client: Client, mode: AudioMode, frameSamples: Int = OpusAudioEncoder.defaultFrames) throws {
         let output = current ?? AudioBroadcast(takeover)
-        try output.add(client, mode: mode)
+        try output.add(client, mode: mode, frameSamples: frameSamples)
         client.audio = output
         current = output
         startIfNeeded()

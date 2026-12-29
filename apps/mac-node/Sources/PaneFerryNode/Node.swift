@@ -119,7 +119,8 @@ final class Client {
         adaptive.releaseAll()
     }
     private var capabilities: [String] {
-        var values = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos","audio.system.opus.v1","audio.takeover.v1",
+        var values = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos",
+                      "audio.system.opus.v1","audio.takeover.v1","audio.low_latency.v1",
                       "input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list",
                       "app.discovery","window.list","window.adaptive.v1","desktop.list","desktop.start"]
         if ScreenExtension.available {
@@ -178,7 +179,7 @@ final class Client {
                             }
                             finished.wait()
                             // After subscription the reader belongs exclusively to audio.
-                            // Process 100 acknowledgments/s without waiting for AppKit.
+                            // Process up to 200 acknowledgments/s without waiting for AppKit.
                             if let audio = client.audio {
                                 defer { audio.remove(client.id) }
                                 while let message = try wire.read() { try audio.handle(message, from: client.id) }
@@ -415,7 +416,7 @@ final class Client {
             "display.extension.release":["peer_id","offer","receiver_id"],
             "node.info":[],"node.shutdown":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":[],"session.list":[],
             "isolation.set":["enabled"],"isolation.reclaim":[],
-            "audio.subscribe":["mode"],"audio.reclaim":[],
+            "audio.subscribe":["mode","frame_samples"],"audio.reclaim":[],
             "desktop.list":[], "desktop.start":["monitor_id","request_id"],
             "video.enable":["codec","max_fps","feedback"],"video.configure":["max_fps"],"video.feedback":["frame_id"],"video.keyframe":["window_id"],
             "app.launch":["app_id","request_id","backend","attach","scale_factor","launch_mode"],"session.resume":["session_id"],"session.detach":[],
@@ -500,10 +501,16 @@ final class Client {
             client.wire.send(nodeInfo(client))
         case "audio.subscribe":
             let mode = try request["mode"].map { try AudioMode.parse($0) } ?? .listen
+            let frames = try request["frame_samples"].map { value -> Int in
+                guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      !CFNumberIsFloatType(number), let frames = Int(number.stringValue),
+                      OpusAudioEncoder.supports(frames) else { throw NodeError.invalid_request }
+                return frames
+            } ?? OpusAudioEncoder.defaultFrames
             guard publisher.sharing else { throw NodeError.sharing_disabled }
             guard client.session == nil, !client.video else { throw NodeError.audio_unavailable }
             try desktopSystem.ensureView()
-            try systemAudio.subscribe(client, mode: mode)
+            try systemAudio.subscribe(client, mode: mode, frameSamples: frames)
         case "node.info":
             client.wire.send(nodeInfo(client))
         case "isolation.set":

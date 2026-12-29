@@ -3,7 +3,6 @@ import Darwin
 
 let wireLimit = 16 * 1024 * 1024
 let pixelLimit = 8_000_000
-let audioAgeLimit: TimeInterval = 0.060
 enum NodeError: String, Error {
     case invalid_request, sharing_disabled, screen_recording_required, accessibility_required
     case app_not_approved, session_exited, session_controlled, session_expired
@@ -46,7 +45,7 @@ final class Wire {
     private let writer = DispatchQueue(label: "paneferry.publisher.writer")
     private struct Record {
         let prefix: Data, payload: Data
-        var audioCreated: TimeInterval?
+        var audioExpiry: TimeInterval?
         var count: Int { prefix.count + payload.count }
     }
     private var pending = [Record](), queuedBytes = 0, writing = false
@@ -114,13 +113,13 @@ final class Wire {
         return enqueue(&prepared)
     }
     // Device audio carries its own sequence, independent of video session metadata.
-    @discardableResult func sendAudio(_ message: [String: Any], created: TimeInterval? = nil) -> Bool {
+    @discardableResult func sendAudio(_ message: [String: Any], expiresAt: TimeInterval? = nil) -> Bool {
         var body = message
         body["version"] = 1
         guard var data = try? JSONSerialization.data(withJSONObject: body) else { return false }
         data.append(10)
         return lock.withLock {
-            !ended && appendLocked(Record(prefix: data, payload: Data(), audioCreated: created))
+            !ended && appendLocked(Record(prefix: data, payload: Data(), audioExpiry: expiresAt))
         }
     }
     func enqueue(_ message: inout Prepared, rate: VideoRateController? = nil) -> Bool {
@@ -162,24 +161,29 @@ final class Wire {
             guard !ended, !pending.isEmpty else { pending.removeAll(); queuedBytes=0; writing=false; lock.unlock(); return }
             let record=pending.removeFirst(); lock.unlock()
             let now = ProcessInfo.processInfo.systemUptime
-            let stale = record.audioCreated.map { now - $0 > audioAgeLimit } ?? false
-            let deadline = now + (record.audioCreated == nil ? 3 : 0.250)
-            let success = stale || (write(record.prefix, until: deadline) && write(record.payload, until: deadline))
+            let deadline = now + (record.audioExpiry == nil ? 3 : 0.250)
+            let success = write(record.prefix, until: deadline, expiresAt: record.audioExpiry)
+                && write(record.payload, until: deadline)
             lock.lock(); queuedBytes-=record.count; lock.unlock()
             if !success { finish() }
         }
     }
-    private func write(_ data: Data, until deadline: TimeInterval) -> Bool {
+    private func write(_ data: Data, until deadline: TimeInterval, expiresAt: TimeInterval? = nil) -> Bool {
         data.withUnsafeBytes { bytes in
             var offset = 0
             while offset < bytes.count {
-                if ProcessInfo.processInfo.systemUptime >= deadline { return false }
+                let now = ProcessInfo.processInfo.systemUptime
+                // Recheck after backpressure, but never truncate a partial JSON line.
+                if offset == 0, let expiresAt, now > expiresAt { return true }
+                if now >= deadline { return false }
                 let count = Darwin.send(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset, MSG_DONTWAIT)
                 if count > 0 { offset += count; continue }
                 if count < 0 && errno == EINTR { continue }
                 if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                     var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                    if poll(&descriptor, 1, 100) < 0 && errno != EINTR { return false }
+                    let wait = offset == 0 ? min(expiresAt ?? deadline, deadline) : deadline
+                    let timeout = Int32(min(100, ceil((wait - now) * 1000)))
+                    if poll(&descriptor, 1, timeout) < 0 && errno != EINTR { return false }
                     continue
                 }
                 return false
