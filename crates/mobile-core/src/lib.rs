@@ -84,7 +84,13 @@ impl MobileClient {
             .map_err(|_| anyhow::anyhow!("client_init_failed"))?;
         let service = {
             let _guard = runtime.enter();
-            Service::new_client_only(state_dir, device_name, None).map_err(|error| {
+            Service::new_client_with_responder(
+                state_dir,
+                device_name,
+                None,
+                Some(wire::receiver_reply),
+            )
+            .map_err(|error| {
                 if error
                     .downcast_ref::<io::Error>()
                     .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock)

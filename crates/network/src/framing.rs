@@ -288,6 +288,12 @@ impl Packet {
             .await?
             .ok_or_else(|| anyhow::anyhow!("connection closed"))
     }
+    pub(crate) async fn read_query<R: AsyncRead + Unpin>(
+        reader: &mut R,
+        peer: &std::sync::Arc<tokio::sync::Semaphore>,
+    ) -> Result<Option<Self>> {
+        Self::read_bounded(reader, 64 * 1024, 0, true, true, Some(peer)).await
+    }
     async fn read_bounded<R: AsyncRead + Unpin>(
         reader: &mut R,
         limit: usize,

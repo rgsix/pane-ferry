@@ -144,6 +144,8 @@ Windows 发布器继续使用 RWP/1 与 RWN/2，hello 声明 `platform.windows`�
 
 角色按会话协商。RWP hello 的 `display.extension.source.v1` 表示能提供扩展桌面，`display.extension.receive.v1` 表示具备副屏接收组件。普通窗口共享与屏幕扩展分别使用自己的 QUIC 控制连接。未声明相应能力的旧设备只处理已有功能。
 
+Android 仅在自己建立的已认证 QUIC 连接上响应反向 RWP 查询。它的 `hello` 只声明 `platform.android` 和 `display.extension.receive.v1`，`node.info` 报告不支持发布，`display.extension.query` 返回空闲且无邀请。四种目录查询返回 `sharing_disabled`，其他操作返回 `invalid_request`。错误响应沿用同一控制流的递增水位。手机仍主动向源端查询和接受邀请，无需开放监听端口或本地发布接口。
+
 源端用户在本机管理接口对选定配对设备发起 `display.extension.offer`。显示端以 `display.extension.query` 查询发给自己的邀请，用户接受后，先启用 H.264，再发 `display.extension.attach {offer}`。网络组件使用已经认证的设备身份填写本地 IPC 的 `peer_id`。源设备的本机管理接口负责发起和取消邀请，扩展会话独立于应用和整桌面目录。
 
 等待接受期间，`display.extension.status` 可随 `offer` 返回 `pending_ms`，表示源端单调时钟计算的剩余毫秒数，初始值为 120000。只有目标设备及源端对应的本地查询能读到该值。重复查询或重复发起同一有效邀请不会续期。旧版未返回该字段时，接收端仍可按原流程接受邀请。源端在查询、发起和接入时检查期限，过期后重发会生成新邀请。

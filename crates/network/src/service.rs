@@ -116,9 +116,24 @@ struct State {
     dialers: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     media: HashMap<(usize, String), mpsc::Sender<Packet>>,
 }
+/// The in-process responder can only describe the receiver. It never sees
+/// untrusted command arguments, a publisher socket or a media stream.
+pub enum ReceiverQuery {
+    Hello,
+    NodeInfo,
+    DisplayExtension,
+}
+pub type ReceiverResponder = fn(ReceiverQuery, &str, &str) -> Value;
+
+#[derive(Clone, Copy)]
+enum EndpointRole {
+    Desktop,
+    Client(Option<ReceiverResponder>),
+}
+
 pub struct Service {
     config: Config,
-    client_only: bool,
+    role: EndpointRole,
     identity: Identity,
     endpoint: quinn::Endpoint,
     state: Mutex<State>,
@@ -143,7 +158,7 @@ fn route_path(state: &Path, id: &str) -> PathBuf {
 }
 impl Service {
     pub fn new(config: Config) -> Result<Arc<Self>> {
-        Self::create(config, false)
+        Self::create(config, EndpointRole::Desktop)
     }
 
     /// An outbound-only endpoint. Pair and authenticated redials both start
@@ -154,6 +169,16 @@ impl Service {
         name: String,
         device_id: Option<String>,
     ) -> Result<Arc<Self>> {
+        Self::new_client_with_responder(state, name, device_id, None)
+    }
+
+    /// Only paired peers on a connection dialed by this client can query it.
+    pub fn new_client_with_responder(
+        state: PathBuf,
+        name: String,
+        device_id: Option<String>,
+        responder: Option<ReceiverResponder>,
+    ) -> Result<Arc<Self>> {
         Self::create(
             Config {
                 state,
@@ -163,11 +188,11 @@ impl Service {
                 publisher: PathBuf::new(),
                 bulk_agent: None,
             },
-            true,
+            EndpointRole::Client(responder),
         )
     }
 
-    fn create(config: Config, client_only: bool) -> Result<Arc<Self>> {
+    fn create(config: Config, role: EndpointRole) -> Result<Arc<Self>> {
         paneferry_core::node::private_directory(&config.state)?;
         let lock_path = config.state.join("service.lock");
         ensure!(!lock_path.is_symlink(), "invalid service lock");
@@ -202,15 +227,14 @@ impl Service {
         } else {
             None
         };
-        let endpoint = if client_only {
-            quinn::Endpoint::client(config.listen)?
-        } else {
-            quinn::Endpoint::server(identity.server()?, config.listen)?
+        let endpoint = match role {
+            EndpointRole::Client(_) => quinn::Endpoint::client(config.listen)?,
+            EndpointRole::Desktop => quinn::Endpoint::server(identity.server()?, config.listen)?,
         };
         let diagnostics = Diagnostics::new(&config.state);
         Ok(Arc::new(Self {
             config,
-            client_only,
+            role,
             identity,
             endpoint,
             state: Mutex::new(State {
@@ -462,7 +486,10 @@ impl Service {
         })
     }
     pub async fn run(self: Arc<Self>) -> Result<()> {
-        ensure!(!self.client_only, "client-only service");
+        ensure!(
+            matches!(self.role, EndpointRole::Desktop),
+            "client-only service"
+        );
         let listener = bind(&self.config.state.join("control.sock"))?;
         self.diagnostics.record("service_started", None, None);
         // Optional tasks are cancelled with run(), but a port conflict or a
@@ -727,9 +754,13 @@ impl Service {
             .await??
             .into_value();
         match head["op"].as_str() {
-            Some("rwp") if !self.client_only => {
+            Some("rwp") => {
                 let channel = head["channel"].as_str().context("missing channel")?;
                 uuid::Uuid::parse_str(channel)?;
+                if let EndpointRole::Client(responder) = self.role {
+                    let responder = responder.context("client-only service")?;
+                    return self.answer_queries(responder, send, recv, &quota).await;
+                }
                 let socket = UnixStream::connect(&self.config.publisher).await?;
                 PublishChannel {
                     connection,
@@ -782,7 +813,7 @@ impl Service {
                 }
                 result
             }
-            Some("bulk-upload" | "bulk-download") if !self.client_only => {
+            Some("bulk-upload" | "bulk-download") if matches!(self.role, EndpointRole::Desktop) => {
                 let _device = quota
                     .bulk
                     .clone()
@@ -797,6 +828,45 @@ impl Service {
             }
             _ => bail!("unknown operation"),
         }
+    }
+    async fn answer_queries(
+        &self,
+        responder: ReceiverResponder,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        quota: &DeviceQuota,
+    ) -> Result<()> {
+        send.set_priority(CONTROL_PRIORITY)?;
+        let mut barrier = 0u64;
+        let mut greeted = false;
+        while let Some(packet) =
+            tokio::time::timeout(TIMEOUT, Packet::read_query(&mut recv, &quota.control)).await??
+        {
+            let request = packet.value();
+            let kind = request["type"].as_str().filter(|_| {
+                request["version"] == 1 && request.as_object().is_some_and(|o| o.len() == 2)
+            });
+            let reply = |query| responder(query, self.id(), &self.config.name);
+            let value = match kind {
+                Some("hello") => {
+                    greeted = true;
+                    reply(ReceiverQuery::Hello)
+                }
+                Some("node.info") if greeted => reply(ReceiverQuery::NodeInfo),
+                Some("display.extension.query") if greeted => {
+                    reply(ReceiverQuery::DisplayExtension)
+                }
+                Some("app.list" | "window.list" | "desktop.list" | "session.list") if greeted => {
+                    json!({"version":1,"type":"error","code":"sharing_disabled"})
+                }
+                _ => json!({"version":1,"type":"error","code":"invalid_request"}),
+            };
+            // Even rejections advance RWN/2's control watermark exactly once.
+            barrier = barrier.checked_add(1).context("sequence overflow")?;
+            tokio::time::timeout(TIMEOUT, Packet::new(value, barrier)?.write(&mut send)).await??;
+        }
+        send.finish()?;
+        Ok(())
     }
     async fn routes(self: Arc<Self>) {
         let mut tasks = JoinSet::new();

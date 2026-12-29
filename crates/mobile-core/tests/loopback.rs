@@ -350,6 +350,104 @@ impl Output {
 }
 
 #[test]
+fn desktop_queries_receive_only_phone_over_the_paired_quic_connection() -> Result<()> {
+    use paneferry_transport as transport;
+    let f = Fixture::new(FULL)?;
+    let phone = f.client.status();
+    let id = &phone.device_id;
+    let path = f.source.status()["peers"][0]["socket"]
+        .as_str()
+        .unwrap()
+        .into();
+    let target = transport::Target { socket: path };
+    f._runtime.block_on(async {
+        tokio::time::timeout(WAIT, async {
+            // Exercise RWN/2 directly first, before the desktop IPC route
+            // decorates hello with its local binary framing capability.
+            let channel = f.source.open_in_process_channel(id).await?;
+            for (kind, expected) in [
+                (
+                    "hello",
+                    json!({"version":1,"type":"hello","capabilities":[
+                    "platform.android","display.extension.receive.v1"]}),
+                ),
+                (
+                    "node.info",
+                    json!({"version":1,"type":"node.info","device_id":id,"name":phone.name,
+                    "platform":"android","publishing_supported":false,"receiving_supported":true,
+                    "sharing_enabled":false,"display_extension_source":false,
+                    "display_extension_receive":true,"session_count":0}),
+                ),
+                (
+                    "app.list",
+                    json!({"version":1,"type":"error","code":"sharing_disabled"}),
+                ),
+                (
+                    "input.pointer",
+                    json!({"version":1,"type":"error","code":"invalid_request"}),
+                ),
+                (
+                    "display.extension.query",
+                    json!({"version":1,"type":"display.extension.status",
+                    "state":"idle","offer":null}),
+                ),
+            ] {
+                channel.send(&json!({"version":1,"type":kind})).await?;
+                let LocalMessage::Json(reply) = channel.recv().await? else {
+                    panic!("binary reply")
+                };
+                assert_eq!(reply, expected);
+            }
+            // Use the launcher's actual local route, including requests that
+            // an in-process sender would reject before writing to the wire.
+            let socket = loop {
+                if let Ok(socket) = LocalStream::connect(&target.socket).await {
+                    break socket;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let (read, mut write) = socket.into_split();
+            let mut read = BufReader::new(read);
+            framing::json(&mut write, &json!({"type":"hello","version":1})).await?;
+            assert_eq!(framing::line(&mut read).await?["type"], "hello");
+            for request in [
+                json!({"type":"app.launch","version":1,"app_id":"editor"}),
+                json!({"type":"sharing.set","version":1,"enabled":true}),
+                json!({"type":"display.extension.query","version":1,"peer_id":id}),
+                json!({"type":"display.extension.attach","version":1}),
+                json!({"type":"node.info","version":2}),
+                json!({"type":"unknown","version":1}),
+            ] {
+                framing::json(&mut write, &request).await?;
+                assert_eq!(
+                    framing::line(&mut read).await?,
+                    json!({"version":1,"type":"error","code":"invalid_request"})
+                );
+            }
+            framing::json(&mut write, &json!({"type":"node.info","version":1})).await?;
+            assert_eq!(framing::line(&mut read).await?["device_id"], *id);
+            let peer = transport::display_extension_peer(&target).await?;
+            assert!(peer.receive && !peer.source && peer.offer.is_none());
+            for error in [
+                transport::catalog(&target).await.unwrap_err(),
+                transport::desktop_windows(&target).await.unwrap_err(),
+                transport::desktop_monitors(&target).await.unwrap_err(),
+                transport::sessions(&target).await.unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, transport::Error::Remote(code) if code == "sharing_disabled")
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    })?;
+    assert!(f.client.status().peers[0].connected);
+    assert!(f.client.list_remote_overview(f.peer())?.concurrent_window);
+    Ok(())
+}
+
+#[test]
 fn private_identity_pair_update_discovery_restart_and_revoke() -> Result<()> {
     let f = Fixture::new(FULL)?;
     let path = f.root.path().join("client");

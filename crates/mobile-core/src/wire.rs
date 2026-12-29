@@ -1,7 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use paneferry_network::{
     framing::LocalMessage,
-    service::{InProcessChannel, Service},
+    service::{InProcessChannel, ReceiverQuery, Service},
 };
 use paneferry_protocol::{identifier, LaunchMode};
 use serde::Serialize;
@@ -10,6 +10,23 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(crate) fn receiver_reply(query: ReceiverQuery, id: &str, name: &str) -> Value {
+    match query {
+        ReceiverQuery::Hello => json!({
+            "version":1, "type":"hello",
+            "capabilities":["platform.android", "display.extension.receive.v1"]
+        }),
+        ReceiverQuery::NodeInfo => json!({
+            "version":1, "type":"node.info", "device_id":id, "name":name, "platform":"android",
+            "publishing_supported":false, "receiving_supported":true, "sharing_enabled":false,
+            "display_extension_source":false, "display_extension_receive":true, "session_count":0
+        }),
+        ReceiverQuery::DisplayExtension => json!({
+            "version":1, "type":"display.extension.status", "state":"idle", "offer":null
+        }),
+    }
+}
 
 #[derive(Default, Serialize)]
 pub struct RemoteOverview {
