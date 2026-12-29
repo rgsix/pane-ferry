@@ -269,6 +269,9 @@ async fn serve(socket: LocalStream, caps: &[&str], tx: mpsc::Sender<Publisher>) 
                 let output_loop = async {
                     while let Some(value) = outgoing.recv().await {
                         match value {
+                            LocalMessage::BinaryAudio { .. } => {
+                                anyhow::bail!("unexpected binary audio on IPC")
+                            }
                             LocalMessage::Json(v) => framing::json(&mut write, &v).await?,
                             LocalMessage::BinaryFrame { meta, payload } => {
                                 framing::write_local_binary_frame(&mut write, &meta, &payload)

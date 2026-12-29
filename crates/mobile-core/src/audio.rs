@@ -4,7 +4,7 @@ use crate::{wire, AudioMode, MobileClient};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use paneferry_audio::{Decoder, MAX_PACKET, RATE, SAMPLES};
-use paneferry_network::{framing::LocalMessage, service::Service};
+use paneferry_network::service::Service;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -298,7 +298,7 @@ async fn receive(
             }
             result = timeout_at(deadline, link.channel.recv()) => result??,
         };
-        let LocalMessage::Json(value) = message else {
+        let Some(value) = message.into_audio_json() else {
             bail!("invalid_protocol")
         };
         deadline = Instant::now() + IDLE;

@@ -422,6 +422,7 @@ impl Attachment {
         let mut last_input_seq = self.snapshot["seq"].as_u64().unwrap_or(0);
         loop {
             match self.link.channel.recv().await? {
+                LocalMessage::BinaryAudio { .. } => bail!("invalid_protocol"),
                 LocalMessage::BinaryFrame { meta, payload } => {
                     ensure!(&meta["session_id"] == session, "invalid_protocol");
                     if controls.frame(&meta, &payload)? {

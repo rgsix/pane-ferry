@@ -141,6 +141,8 @@ fn transport() -> Arc<quinn::TransportConfig> {
     config
         .max_concurrent_bidi_streams(128u32.into())
         .max_concurrent_uni_streams(0u32.into())
+        .datagram_receive_buffer_size(Some(65_536))
+        .datagram_send_buffer_size(65_536)
         .max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into().unwrap()))
         .keep_alive_interval(Some(std::time::Duration::from_secs(5)))
         .stream_receive_window((4u32 * 1024 * 1024).into())

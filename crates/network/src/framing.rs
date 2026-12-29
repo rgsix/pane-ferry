@@ -15,7 +15,34 @@ const MESSAGE_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Debug)]
 pub enum LocalMessage {
     Json(Value),
-    BinaryFrame { meta: Value, payload: Vec<u8> },
+    BinaryFrame {
+        meta: Value,
+        payload: Vec<u8>,
+    },
+    /// Raw Opus from a negotiated QUIC DATAGRAM. Never a local IPC record.
+    BinaryAudio {
+        sequence: u64,
+        timestamp_ms: u64,
+        payload: Vec<u8>,
+    },
+}
+
+impl LocalMessage {
+    /// Adapt raw Opus for RWP/1 consumers that still expect JSON audio.
+    pub fn into_audio_json(self) -> Option<Value> {
+        match self {
+            Self::Json(value) => Some(value),
+            Self::BinaryAudio {
+                sequence,
+                timestamp_ms,
+                payload,
+            } => Some(serde_json::json!({
+                "version":1, "type":"audio.frame", "sequence":sequence,
+                "timestamp_ms":timestamp_ms, "data":STANDARD.encode(payload)
+            })),
+            Self::BinaryFrame { .. } => None,
+        }
+    }
 }
 
 /// The first byte may arrive after an arbitrary idle period. Keep one deadline

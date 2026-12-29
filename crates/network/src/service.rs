@@ -33,8 +33,10 @@ use tokio::{
     time::Instant,
 };
 
+mod audio_datagram;
 mod dialing;
 pub use crate::discovery::DiscoveredPeer;
+use audio_datagram::AudioDatagram;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const PEER_LIMIT: usize = 32;
@@ -108,13 +110,16 @@ impl Default for DeviceQuota {
         }
     }
 }
+type RouteKey = (usize, [u8; 16]);
+
 struct State {
     peers: HashMap<String, Peer>,
     pending: Option<Pending>,
     quotas: HashMap<String, Arc<DeviceQuota>>,
     connections: HashMap<String, Vec<Connection>>,
     dialers: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
-    media: HashMap<(usize, String), mpsc::Sender<Packet>>,
+    media: HashMap<RouteKey, mpsc::Sender<Packet>>,
+    audio_datagrams: HashMap<RouteKey, mpsc::Sender<AudioDatagram>>,
 }
 /// The in-process responder can only describe the receiver. It never sees
 /// untrusted command arguments, a publisher socket or a media stream.
@@ -244,6 +249,7 @@ impl Service {
                 connections: HashMap::new(),
                 dialers: HashMap::new(),
                 media: HashMap::new(),
+                audio_datagrams: HashMap::new(),
             }),
             persistence: Arc::new(tokio::sync::Mutex::new(())),
             routes_changed: Notify::new(),
@@ -699,11 +705,25 @@ impl Service {
         let timing_enabled = std::env::var("PANEFERRY_VIDEO_TIMING").as_deref() == Ok("1");
         let mut sampled_at = Instant::now();
         let mut previous_stats = connection.stats();
+        let datagrams_enabled = connection.max_datagram_size().is_some();
         let mut sample_timer =
             tokio::time::interval_at(sampled_at + Duration::from_secs(2), Duration::from_secs(2));
         sample_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let reason = loop {
             tokio::select! {
+                result = connection.read_datagram(), if datagrams_enabled => {
+                    let bytes = match result {
+                        Ok(bytes) => bytes,
+                        Err(error) => break error.to_string(),
+                    };
+                    if let Some((channel, audio)) = AudioDatagram::decode(&bytes) {
+                        let state = self.state.lock().unwrap();
+                        if let Some(tx) = state.audio_datagrams.get(&(connection.stable_id(), channel)) {
+                            // No stream credit or waiting on a slow audio consumer.
+                            let _ = tx.try_send(audio);
+                        }
+                    }
+                }
                 result = connection.accept_bi() => {
                     let (send,recv) = match result { Ok(streams) => streams, Err(error) => break error.to_string() };
                     if tasks.len() >= 128 || !self.trusted(&id,&identity::remote_certificate(&connection).unwrap_or_default()) { connection.close(1u32.into(),b"device limit or revoked"); break "device limit or revoked".into(); }
@@ -735,6 +755,7 @@ impl Service {
         let closed = connection.stable_id();
         let mut state = self.state.lock().unwrap();
         state.media.retain(|(cid, _), _| *cid != closed);
+        state.audio_datagrams.retain(|(cid, _), _| *cid != closed);
         if let Some(list) = state.connections.get_mut(id) {
             list.retain(|c| c.stable_id() != closed);
             if list.is_empty() {
@@ -756,15 +777,18 @@ impl Service {
         match head["op"].as_str() {
             Some("rwp") => {
                 let channel = head["channel"].as_str().context("missing channel")?;
-                uuid::Uuid::parse_str(channel)?;
+                let channel_uuid = uuid::Uuid::parse_str(channel)?;
                 if let EndpointRole::Client(responder) = self.role {
                     let responder = responder.context("client-only service")?;
                     return self.answer_queries(responder, send, recv, &quota).await;
                 }
                 let socket = UnixStream::connect(&self.config.publisher).await?;
+                let audio_datagram =
+                    head["audio_datagram"] == true && AudioDatagram::supported(&connection);
                 PublishChannel {
                     connection,
                     channel: channel.to_owned(),
+                    audio_channel: audio_datagram.then_some(channel_uuid.into_bytes()),
                     quota,
                     peer,
                 }
@@ -773,12 +797,13 @@ impl Service {
             }
             Some("media") => {
                 let channel = head["channel"].as_str().context("missing channel")?;
+                let channel = uuid::Uuid::parse_str(channel)?.into_bytes();
                 let sender = self
                     .state
                     .lock()
                     .unwrap()
                     .media
-                    .get(&(connection.stable_id(), channel.to_owned()))
+                    .get(&(connection.stable_id(), channel))
                     .context("unknown channel")?
                     .clone();
                 send.finish()?;
@@ -1024,6 +1049,7 @@ enum PublisherRequest {
 struct PublishChannel<'a> {
     connection: Connection,
     channel: String,
+    audio_channel: Option<[u8; 16]>,
     quota: Arc<DeviceQuota>,
     peer: &'a str,
 }
@@ -1037,6 +1063,7 @@ impl PublishChannel<'_> {
         let Self {
             connection,
             channel,
+            audio_channel,
             quota,
             peer,
         } = self;
@@ -1110,7 +1137,16 @@ impl PublishChannel<'_> {
                 let (mut value, payload) = match message {
                     LocalMessage::Json(value) => (value, None),
                     LocalMessage::BinaryFrame { meta, payload } => (meta, Some(payload)),
+                    LocalMessage::BinaryAudio { .. } => bail!("unexpected binary audio on IPC"),
                 };
+                if value["type"] == "audio.frame" {
+                    if let Some(channel) = audio_channel {
+                        if AudioDatagram::send(&connection, channel, &value)? {
+                            // DATAGRAM has no reliable control watermark.
+                            continue;
+                        }
+                    }
+                }
                 if value["type"] == "frame" {
                     let window = value["window_id"].as_u64().context("missing window")?;
                     ensure!(
@@ -1225,6 +1261,12 @@ enum RouteOutput {
     EnableBinary,
 }
 
+enum RouteEvent {
+    Packet(Packet),
+    Audio(AudioDatagram),
+    EnableBinary,
+}
+
 /// A full-duplex RWP channel. Reads are cancellation-safe: the separate
 /// control reader owns partially read packets, including their deadlines.
 pub struct InProcessChannel {
@@ -1253,18 +1295,25 @@ impl InProcessChannel {
 
     pub async fn recv(&self) -> Result<LocalMessage> {
         let mut reader = self.reader.lock().await;
-        let mut packet = reader.next().await?.context("unexpected local handshake")?;
-        reader.merge.assign_sequence(&mut packet)?;
-        packet.into_local()
+        match reader.next().await? {
+            RouteEvent::Packet(mut packet) => {
+                reader.merge.assign_sequence(&mut packet)?;
+                packet.into_local()
+            }
+            RouteEvent::Audio(audio) => Ok(audio.into_local()),
+            RouteEvent::EnableBinary => bail!("unexpected local handshake"),
+        }
     }
 }
 
 struct RouteReader {
     service: Arc<Service>,
-    key: (usize, String),
+    key: RouteKey,
     control: mpsc::Receiver<RouteOutput>,
     task: tokio::task::JoinHandle<()>,
     media: mpsc::Receiver<Packet>,
+    audio_datagram_rx: Option<mpsc::Receiver<AudioDatagram>>,
+    last_audio: Option<(u64, u64)>,
     pending: Vec<Packet>,
     merge: Merge,
 }
@@ -1272,13 +1321,28 @@ struct RouteReader {
 impl Drop for RouteReader {
     fn drop(&mut self) {
         self.task.abort();
-        self.service.state.lock().unwrap().media.remove(&self.key);
+        let mut state = self.service.state.lock().unwrap();
+        state.media.remove(&self.key);
+        state.audio_datagrams.remove(&self.key);
     }
 }
 
 impl RouteReader {
-    /// None is the desktop-only local binary negotiation boundary.
-    async fn next(&mut self) -> Result<Option<Packet>> {
+    // Do not let reordering across transports break a strict JSON receiver.
+    // A reused sequence with a *different* timestamp is a publisher protocol
+    // error, not a duplicate datagram. Leave that visible to the consumer.
+    fn accept_audio(&mut self, sequence: u64, timestamp_ms: u64) -> bool {
+        let Some(last) = &mut self.last_audio else {
+            return true;
+        };
+        if sequence < last.0 || (sequence, timestamp_ms) == *last {
+            return false;
+        }
+        *last = (sequence, timestamp_ms);
+        true
+    }
+
+    async fn next(&mut self) -> Result<RouteEvent> {
         loop {
             while let Some(i) = self
                 .pending
@@ -1287,19 +1351,35 @@ impl RouteReader {
             {
                 let packet = self.pending.remove(i);
                 if self.merge.current(&packet) {
-                    return Ok(Some(packet));
+                    return Ok(RouteEvent::Packet(packet));
                 }
             }
             tokio::select! {
                 biased;
                 event = self.control.recv() => match event.context("control ended")? {
-                    RouteOutput::EnableBinary => return Ok(None),
+                    RouteOutput::EnableBinary => return Ok(RouteEvent::EnableBinary),
                     RouteOutput::Control(packet) => {
                         let packet = packet?;
                         self.merge.accept_control(&packet)?;
-                        return Ok(Some(packet));
+                        let value = packet.value();
+                        if value["type"] == "audio.format" {
+                            self.last_audio = Some((0, 0));
+                        } else if value["type"] == "audio.frame" {
+                            // A reliable MTU fallback can arrive behind a newer datagram.
+                            if let (Some(sequence), Some(stamp)) = (value["sequence"].as_u64(), value["timestamp_ms"].as_u64()) {
+                                if !self.accept_audio(sequence, stamp) { continue; }
+                            }
+                        }
+                        return Ok(RouteEvent::Packet(packet));
                     }
                 },
+                // A datagram can beat the format on the independent control stream.
+                // Hold it in the bounded queue until that format has been delivered.
+                Some(audio) = async { self.audio_datagram_rx.as_mut()?.recv().await }, if self.last_audio.is_some() => {
+                    if self.accept_audio(audio.sequence, audio.timestamp_ms) {
+                        return Ok(RouteEvent::Audio(audio));
+                    }
+                }
                 Some(packet) = self.media.recv(), if self.pending.len() < 8 => {
                     // An independent media reset restarts at an IDR. Never
                     // terminate the control stream or other windows for it.
@@ -1335,19 +1415,30 @@ impl Service {
         control_tx: mpsc::Sender<RouteOutput>,
         control: mpsc::Receiver<RouteOutput>,
     ) -> Result<(SendStream, RouteReader)> {
-        let channel = uuid::Uuid::new_v4().to_string();
+        let channel = uuid::Uuid::new_v4();
         let deadline = Instant::now() + TIMEOUT;
         let connection = self.connection(peer).await?;
         let (mut send, mut recv) =
             within(deadline, "open control stream", connection.open_bi()).await?;
         send.set_priority(CONTROL_PRIORITY)?;
-        let key = (connection.stable_id(), channel.clone());
+        let key = (connection.stable_id(), channel.into_bytes());
+        let supports_datagram = AudioDatagram::supported(&connection);
+        let mut header = json!({"op":"rwp","channel":channel.to_string()});
         let (tx, media) = mpsc::channel(8);
-        let quota = {
+        let (quota, audio_datagram_rx) = {
             let mut state = self.state.lock().unwrap();
             ensure!(state.peers.contains_key(peer), "unpaired device");
-            state.media.insert(key.clone(), tx);
-            state.quotas.entry(peer.to_owned()).or_default().clone()
+            state.media.insert(key, tx);
+            let audio_datagram_rx = supports_datagram.then(|| {
+                header["audio_datagram"] = json!(true);
+                let (tx, rx) = mpsc::channel::<AudioDatagram>(16);
+                state.audio_datagrams.insert(key, tx);
+                rx
+            });
+            (
+                state.quotas.entry(peer.to_owned()).or_default().clone(),
+                audio_datagram_rx,
+            )
         };
         let task = tokio::spawn(async move {
             loop {
@@ -1367,13 +1458,15 @@ impl Service {
             task,
             control,
             media,
+            audio_datagram_rx,
+            last_audio: None,
             pending: Vec::new(),
             merge: Merge::default(),
         };
         within(
             deadline,
             "write control header",
-            Packet::new(json!({"op":"rwp","channel":channel}), 0)?.write(&mut send),
+            Packet::new(header, 0)?.write(&mut send),
         )
         .await?;
         Ok((send, reader))
@@ -1444,11 +1537,22 @@ impl Service {
         let output = async {
             let mut local_binary = false;
             loop {
-                let Some(mut packet) = reader.next().await? else {
-                    let ready = local_handshake(LOCAL_BINARY_FRAME_READY);
-                    tokio::time::timeout(TIMEOUT, framing::json(&mut write, &ready)).await??;
-                    local_binary = true;
-                    continue;
+                let mut packet = match reader.next().await? {
+                    RouteEvent::Packet(packet) => packet,
+                    RouteEvent::Audio(audio) => {
+                        let value = audio
+                            .into_local()
+                            .into_audio_json()
+                            .context("expected audio")?;
+                        tokio::time::timeout(TIMEOUT, framing::json(&mut write, &value)).await??;
+                        continue;
+                    }
+                    RouteEvent::EnableBinary => {
+                        let ready = local_handshake(LOCAL_BINARY_FRAME_READY);
+                        tokio::time::timeout(TIMEOUT, framing::json(&mut write, &ready)).await??;
+                        local_binary = true;
+                        continue;
+                    }
                 };
                 let hello = packet.value()["type"] == "hello";
                 if hello {
@@ -1852,6 +1956,7 @@ pub async fn receive_bulk<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWr
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod audio_datagrams;
     mod lan_pairing;
 
     #[test]
@@ -2209,6 +2314,7 @@ mod tests {
         let channel = PublishChannel {
             connection: server,
             channel: "test".into(),
+            audio_channel: None,
             quota: Arc::new(DeviceQuota::default()),
             peer: "test-peer",
         };
@@ -2414,6 +2520,7 @@ mod tests {
         let channel = PublishChannel {
             connection: server,
             channel: "test".into(),
+            audio_channel: None,
             quota: quota.clone(),
             peer: "test-peer",
         };
