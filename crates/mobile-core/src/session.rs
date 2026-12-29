@@ -46,6 +46,12 @@ pub enum WindowTarget {
         #[serde(default)]
         launch_mode: LaunchMode,
     },
+    #[serde(alias = "window", alias = "attach", alias = "window.attach")]
+    AttachWindow {
+        id: String,
+        #[serde(default)]
+        isolated: bool,
+    },
     LaunchDesktop {
         monitor_id: String,
     },
@@ -106,6 +112,7 @@ pub(crate) struct Plan {
     peer: String,
     fps: u8,
     target: Target,
+    launch_mode: Option<LaunchMode>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -117,6 +124,7 @@ impl Plan {
         ensure!(matches!(request.max_fps, 30 | 60), "invalid_fps");
         let id = match &request.target {
             WindowTarget::LaunchApp { app_id, .. } => app_id,
+            WindowTarget::AttachWindow { id, .. } => id,
             WindowTarget::LaunchDesktop { monitor_id } => monitor_id,
             WindowTarget::ResumeSession { session_id } => session_id,
         };
@@ -125,6 +133,7 @@ impl Plan {
             peer: request.peer_id,
             fps: request.max_fps,
             target: Target::Window(request.target),
+            launch_mode: None,
         })
     }
 
@@ -134,6 +143,7 @@ impl Plan {
         Ok(Self {
             peer,
             fps: 60,
+            launch_mode: None,
             target: Target::Display {
                 display,
                 receiver_id: Uuid::new_v4().to_string(),
@@ -147,24 +157,31 @@ impl Plan {
     }
 
     async fn check_catalog(&self, service: &Arc<Service>) -> Result<()> {
-        let listed = |items: Vec<Value>, id: &str| items.iter().any(|item| item["id"] == id);
         match &self.target {
             Target::Window(WindowTarget::LaunchApp { app_id, .. }) => {
                 ensure!(
-                    listed(wire::list(service, &self.peer, "app.list").await?, app_id)
-                        || listed(
-                            wire::list(service, &self.peer, "window.list").await?,
-                            app_id
-                        ),
+                    wire::list(service, &self.peer, "app.list")
+                        .await?
+                        .contains(app_id)
+                        || wire::list(service, &self.peer, "window.list")
+                            .await?
+                            .contains(app_id),
                     "app_not_approved"
                 );
             }
+            Target::Window(WindowTarget::AttachWindow { id, isolated }) => {
+                let windows = wire::list(service, &self.peer, "window.list").await?;
+                ensure!(
+                    !isolated || windows.concurrent_window,
+                    "unsupported_capability"
+                );
+                ensure!(windows.contains(id), "window_unavailable");
+            }
             Target::Window(WindowTarget::LaunchDesktop { monitor_id }) => {
                 ensure!(
-                    listed(
-                        wire::list(service, &self.peer, "desktop.list").await?,
-                        monitor_id
-                    ),
+                    wire::list(service, &self.peer, "desktop.list")
+                        .await?
+                        .contains(monitor_id),
                     "desktop_monitor_unavailable"
                 );
             }
@@ -204,7 +221,9 @@ impl Plan {
                 // this same channel. Redials never repeat a launch.
                 if !matches!(target, WindowTarget::ResumeSession { .. }) {
                     let launches = launches.context("invalid_protocol")?;
-                    let session_id = start_session(&link, &self.peer, target, launches).await?;
+                    let (session_id, mode) =
+                        start_session(&link, &self.peer, target, launches).await?;
+                    self.launch_mode = mode;
                     *target = WindowTarget::ResumeSession { session_id };
                 }
                 let WindowTarget::ResumeSession { session_id } = target else {
@@ -225,6 +244,29 @@ impl Plan {
         link.caps.scope_windows(&snapshot);
         if display {
             display::normalize_window(&mut snapshot["windows"][0], &link.caps)?;
+        } else if !link.caps.fixed_surface {
+            self.launch_mode = wire::launch_mode(&snapshot).or(self.launch_mode);
+            // Current Linux publishers only report this in session.list. A
+            // missing/slow optional catalog must not prevent video playback.
+            if self.launch_mode.is_none()
+                && !link.caps.concurrent_window()
+                && link.caps.has("app.launch_mode")
+                && link.caps.has("session.list")
+            {
+                if let Ok(Ok(sessions)) = timeout(
+                    Duration::from_secs(1),
+                    wire::list(service, &self.peer, "session.list"),
+                )
+                .await
+                {
+                    self.launch_mode = sessions
+                        .items
+                        .iter()
+                        .find(|s| s["session_id"] == id)
+                        .and_then(wire::launch_mode);
+                }
+            }
+            snapshot["launch_mode"] = json!(self.launch_mode.unwrap_or(LaunchMode::Desktop));
         }
         Ok(Attachment {
             link,
@@ -286,43 +328,56 @@ impl Plan {
     }
 }
 
+fn launch_request(caps: &wire::Capabilities, target: &WindowTarget) -> Result<Value> {
+    let (app_id, launch_mode) = match target {
+        WindowTarget::LaunchApp {
+            app_id,
+            launch_mode,
+        } => (app_id, *launch_mode),
+        WindowTarget::AttachWindow { id, isolated } => {
+            if caps.concurrent_window() {
+                let mut request = json!({"type":"window.attach","id":id,"attach":false});
+                if *isolated {
+                    request["isolated"] = json!(true);
+                }
+                return Ok(request);
+            }
+            ensure!(!isolated, "unsupported_capability");
+            (id, LaunchMode::Auto)
+        }
+        WindowTarget::LaunchDesktop { monitor_id } => {
+            ensure!(
+                caps.has("desktop.monitor")
+                    || caps.has("desktop.start")
+                    || caps.has("desktop.list"),
+                "unsupported_capability"
+            );
+            return Ok(json!({"type":"desktop.start","monitor_id":monitor_id}));
+        }
+        WindowTarget::ResumeSession { .. } => bail!("invalid_protocol"),
+    };
+    let mut request =
+        json!({"type":"app.launch","app_id":app_id,"backend":"native","attach":false});
+    // On modern GNOME omission can create an isolated instance. On legacy
+    // publishers the field itself is unknown, so Auto preserves their schema.
+    if caps.has("app.launch_mode") {
+        request["launch_mode"] = json!(match launch_mode {
+            LaunchMode::Auto | LaunchMode::Desktop => LaunchMode::Desktop,
+            LaunchMode::Isolated => LaunchMode::Isolated,
+        });
+    } else {
+        ensure!(launch_mode == LaunchMode::Auto, "unsupported_capability");
+    }
+    Ok(request)
+}
+
 async fn start_session(
     link: &Link,
     peer: &str,
     target: &WindowTarget,
     launches: &Launches,
-) -> Result<String> {
-    let mut request = match target {
-        WindowTarget::LaunchApp {
-            app_id,
-            launch_mode,
-        } => {
-            let mut req =
-                json!({"type":"app.launch","app_id":app_id,"backend":"native","attach":false});
-            // On modern GNOME, omission can create an isolated instance.
-            // Only an explicit choice may opt into Xvfb. Legacy publishers
-            // reject the field entirely, so Auto preserves their schema.
-            if link.caps.has("app.launch_mode") {
-                req["launch_mode"] = json!(match launch_mode {
-                    LaunchMode::Auto | LaunchMode::Desktop => LaunchMode::Desktop,
-                    LaunchMode::Isolated => LaunchMode::Isolated,
-                });
-            } else {
-                ensure!(*launch_mode == LaunchMode::Auto, "unsupported_capability");
-            }
-            req
-        }
-        WindowTarget::LaunchDesktop { monitor_id } => {
-            ensure!(
-                link.caps.has("desktop.monitor")
-                    || link.caps.has("desktop.start")
-                    || link.caps.has("desktop.list"),
-                "unsupported_capability"
-            );
-            json!({"type":"desktop.start","monitor_id":monitor_id})
-        }
-        WindowTarget::ResumeSession { .. } => bail!("invalid_protocol"),
-    };
+) -> Result<(String, Option<LaunchMode>)> {
+    let mut request = launch_request(&link.caps, target)?;
     let key = (peer.to_owned(), request.to_string());
     let request_id = launches.begin(&key)?;
     request["request_id"] = json!(request_id);
@@ -330,7 +385,7 @@ async fn start_session(
         v["session_id"]
             .as_str()
             .filter(|id| valid_id(id))
-            .map(str::to_owned)
+            .map(|id| (id.to_owned(), wire::launch_mode(&v)))
             .context("invalid_protocol")
     });
     if !result.as_ref().is_err_and(|error| {
@@ -495,6 +550,9 @@ async fn drive(
             "state":connected,
             "clipboard_remote_only":current.link.caps.has("clipboard.remote-only"),
             "adaptive_window":current.link.caps.adaptive_window(),
+            "concurrent_window":current.link.caps.concurrent_window(),
+            "launch_mode":if current.link.caps.fixed_surface { LaunchMode::Desktop }
+                else { plan.launch_mode.unwrap_or(LaunchMode::Desktop) },
         }));
         let result = tokio::select! {
             result = current.read(controls, callbacks, plan.is_display()) => result,
@@ -563,5 +621,41 @@ mod tests {
             json!({"type":"launch_app","app_id":"editor","argv":["extra"]})
         )
         .is_err());
+    }
+
+    #[test]
+    fn attach_is_strict_and_checks_the_current_connection() -> Result<()> {
+        let mut caps = wire::Capabilities::default();
+        caps.names.insert("app.launch_mode".into());
+        let mut raw = json!({"type":"attach_window","id":"window-42-100-1"});
+        let plain = serde_json::from_value(raw.clone())?;
+        assert_eq!(
+            launch_request(&caps, &plain)?,
+            json!({"type":"app.launch","app_id":"window-42-100-1","backend":"native","launch_mode":"desktop","attach":false})
+        );
+        raw["isolated"] = json!(true);
+        let isolated = serde_json::from_value(raw.clone())?;
+        assert_eq!(
+            launch_request(&caps, &isolated).unwrap_err().to_string(),
+            "unsupported_capability"
+        );
+        caps.names.insert("window.concurrent.v1".into());
+        assert_eq!(
+            launch_request(&caps, &plain)?,
+            json!({"type":"window.attach","id":"window-42-100-1","attach":false})
+        );
+        assert_eq!(launch_request(&caps, &isolated)?["isolated"], true);
+        for bad in [Value::Null, json!(1), json!("true")] {
+            raw["isolated"] = bad;
+            assert!(serde_json::from_value::<WindowTarget>(raw.clone()).is_err());
+        }
+        for bad in [
+            json!({"type":"attach_window","id":42}),
+            json!({"type":"attach_window","id":"window-42","pid":42}),
+            json!({"type":"attach_window","id":"window-42","argv":[]}),
+        ] {
+            assert!(serde_json::from_value::<WindowTarget>(bad).is_err());
+        }
+        Ok(())
     }
 }

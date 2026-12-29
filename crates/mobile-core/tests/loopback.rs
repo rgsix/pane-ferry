@@ -38,6 +38,7 @@ const FULL: &[&str] = &[
     "session.list",
     "window.list",
     "window.adaptive.v1",
+    "window.concurrent.v1",
     "desktop.monitor",
     "video.qos",
     "video.keyframe",
@@ -117,17 +118,19 @@ async fn serve(socket: LocalStream, caps: &[&str], tx: mpsc::Sender<Publisher>) 
         let request = framing::line(&mut read).await?;
         let mut answer = match request["type"].as_str() {
             Some("app.list") => {
-                json!({"type":"app.list","apps":[{"id":"editor","name":"Editor","argv":["unused"],"icon_png":"invalid"},{"id":"../bad"}]})
+                json!({"type":"app.list","apps":[{"id":"editor","name":"Editor","launch_modes":["desktop","isolated"],"argv":["unused"],"icon_png":"invalid"},{"id":"../bad"}]})
             }
             Some("window.list") => {
-                json!({"type":"window.list","windows":[{"id":"open-1","window_id":1}]})
+                json!({"type":"window.list","windows":[{"id":"window-42-100-1","window_id":1}]})
             }
             Some("desktop.list") => json!({"type":"desktop.list","monitors":[{"id":"HDMI-1"}]}),
             Some("session.list") if caps.contains(&"legacy") => {
                 json!({"type":"error","code":"unsupported_request"})
             }
             Some("session.list") => {
-                json!({"type":"session.list","sessions":[{"session_id":"existing"}]})
+                json!({"type":"session.list","sessions":[
+                    {"session_id":"existing","launch_mode":"isolated","concurrent_window":!caps.contains(&"window.concurrent.v1")},
+                    {"session_id":"legacy"}]})
             }
             Some("display.extension.query") => {
                 ensure!(request["peer_id"].is_string());
@@ -141,9 +144,20 @@ async fn serve(socket: LocalStream, caps: &[&str], tx: mpsc::Sender<Publisher>) 
                 enable = request;
                 json!({"type":"video.ready","codec":"h264"})
             }
-            Some("app.launch" | "desktop.start") => {
+            Some("app.launch" | "desktop.start" | "window.attach") => {
+                let mut started = json!({"type":"session.started","session_id":"started"});
+                if request["type"] == "window.attach" {
+                    ensure!(caps.contains(&"window.concurrent.v1"));
+                    started["launch_mode"] = json!(if request["isolated"] == true {
+                        "isolated"
+                    } else {
+                        "desktop"
+                    });
+                } else if let Some(mode) = request.get("launch_mode") {
+                    started["launch_mode"] = mode.clone();
+                }
                 launch = Some(request);
-                json!({"type":"session.started","session_id":"started"})
+                started
             }
             Some("session.resume" | "display.extension.attach") => {
                 let display = request["type"] == "display.extension.attach";
@@ -155,6 +169,9 @@ async fn serve(socket: LocalStream, caps: &[&str], tx: mpsc::Sender<Publisher>) 
                     "mode":if display {"extension"} else {"app"},
                     "windows":[{"window_id":1,"width":32,"height":24,"geometry_revision":1,"visible":true,
                     "role":if display {"desktop"} else {"toplevel"}}]});
+                if session_id == "existing" && caps.contains(&"window.concurrent.v1") {
+                    snapshot["launch_mode"] = json!("isolated");
+                }
                 if caps.contains(&"bad-extension") {
                     snapshot["mode"] = json!("desktop");
                 }
@@ -354,10 +371,17 @@ fn private_identity_pair_update_discovery_restart_and_revoke() -> Result<()> {
         f.source.status()["fingerprint"]
     );
     let overview = f.client.list_remote_overview(f.peer())?;
-    assert_eq!(overview.apps, vec![json!({"id":"editor","name":"Editor"})]);
-    assert_eq!(overview.windows[0]["id"], "open-1");
+    assert_eq!(
+        overview.apps,
+        vec![json!({"id":"editor","name":"Editor","launch_modes":["desktop","isolated"]})]
+    );
+    assert_eq!(overview.windows[0]["id"], "window-42-100-1");
     assert_eq!(overview.desktops[0]["id"], "HDMI-1");
     assert_eq!(overview.sessions[0]["session_id"], "existing");
+    assert!(overview.concurrent_window);
+    assert_eq!(overview.sessions[0]["concurrent_window"], true);
+    assert_eq!(overview.sessions[0]["launch_mode"], "isolated");
+    assert_eq!(overview.sessions[1]["launch_mode"], "desktop");
     let ext = overview.extension.unwrap();
     assert_eq!(ext.offer.as_deref(), Some("display-1"));
     assert_eq!(ext.pending_ms, Some(51000));
@@ -386,6 +410,8 @@ fn missing_capabilities_degrade_and_unlisted_launch_is_rejected() -> Result<()> 
     let f = Fixture::new(&["legacy", "session.list"])?;
     let overview = f.client.list_remote_overview(f.peer())?;
     assert_eq!(overview.apps.len(), 1);
+    assert!(!overview.concurrent_window);
+    assert!(overview.apps[0].get("launch_modes").is_none());
     assert!(
         overview.sessions.is_empty()
             && overview.windows.is_empty()
@@ -415,6 +441,118 @@ fn missing_capabilities_degrade_and_unlisted_launch_is_rejected() -> Result<()> 
         .open_display_extension(f.peer(), "display-1".into(), callbacks().0)
         .is_err());
     assert!(f.publisher.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn concurrent_attach_resumes_once_and_host_reclaim_ends_input_over_quic() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    let attach = |id: &str| {
+        f.request(WindowTarget::AttachWindow {
+            id: id.into(),
+            isolated: true,
+        })
+    };
+    // Neither a listed app nor the numeric window identifier is a window catalog ID.
+    for bad in ["editor", "1"] {
+        let error = f
+            .client
+            .open_window_session(attach(bad), callbacks().0)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "window_unavailable");
+    }
+    let (sink, output) = callbacks();
+    let session = f
+        .client
+        .open_window_session(attach("window-42-100-1"), sink)?;
+    let first = f.attach();
+    let request = first.launch.as_ref().unwrap();
+    uuid::Uuid::parse_str(request["request_id"].as_str().unwrap())?;
+    assert_eq!(
+        request,
+        &json!({"type":"window.attach","version":1,"id":"window-42-100-1",
+        "request_id":request["request_id"],"attach":false,"isolated":true})
+    );
+    assert_eq!(first.attach["type"], "session.resume");
+    assert_eq!(output.event("session.snapshot")["launch_mode"], "isolated");
+    let state = output.status("connected");
+    assert_eq!(state["concurrent_window"], true);
+    assert_eq!(state["launch_mode"], "isolated");
+    session.focus_window(1)?;
+    assert!(first.expect("window.focus").get("activate").is_none());
+    session.focus(1, true)?;
+    assert_eq!(first.expect("window.focus")["activate"], true);
+    drop(first);
+    output.status("reconnecting");
+    let resumed = f.attach();
+    assert!(resumed.launch.is_none());
+    assert_eq!(resumed.attach["session_id"], "started");
+    let state = output.connected("reconnected");
+    assert_eq!(state["concurrent_window"], true);
+    assert_eq!(state["launch_mode"], "isolated");
+    session.focus_window(1)?;
+    assert!(resumed.expect("window.focus").get("activate").is_none());
+
+    // The Mac's local isolation.reclaim sends only session.exited to the controller.
+    let copying = session.clone();
+    let copy = std::thread::spawn(move || copying.copy_clipboard(1));
+    resumed.expect("clipboard.copy");
+    resumed.event(json!({"type":"session.exited"}));
+    assert_eq!(output.status("stopped")["code"], "session_exited");
+    assert!(copy.join().unwrap().is_err());
+    assert_eq!(
+        session.focus(1, true).unwrap_err().to_string(),
+        "session_inactive"
+    );
+    session.detach()?;
+    assert!(output.0.recv_timeout(WAIT).is_err());
+    assert!(f.publisher.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn linux_catalog_mode_does_not_grant_concurrent_attachment_or_activation() -> Result<()> {
+    let f = Fixture::new(&[
+        "native.h264",
+        "app.launch_mode",
+        "window.list",
+        "session.list",
+        "session.resume",
+    ])?;
+    let overview = f.client.list_remote_overview(f.peer())?;
+    assert!(!overview.concurrent_window);
+    assert_eq!(overview.sessions[0]["concurrent_window"], false);
+    let request = f.request(WindowTarget::AttachWindow {
+        id: "window-42-100-1".into(),
+        isolated: true,
+    });
+    let error = f
+        .client
+        .open_window_session(request, callbacks().0)
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), "unsupported_capability");
+    assert!(f.publisher.try_recv().is_err());
+
+    let (sink, output) = callbacks();
+    let session = f.client.open_window_session(
+        f.request(WindowTarget::ResumeSession {
+            session_id: "existing".into(),
+        }),
+        sink,
+    )?;
+    let source = f.attach();
+    let state = output.connected("connected");
+    assert_eq!(state["launch_mode"], "isolated");
+    assert_eq!(state["concurrent_window"], false);
+    session.focus(1, true)?;
+    assert_eq!(
+        source.expect("window.focus"),
+        json!({"version":1,"type":"window.focus","window_id":1})
+    );
+    session.detach()?;
+    source.expect("session.detach");
     Ok(())
 }
 
@@ -901,6 +1039,7 @@ fn jvm_calls_every_export_over_quic() -> Result<()> {
         process::{Command, Stdio},
     };
     let f = Fixture::new(FULL)?;
+    let legacy = Fixture::new(&["native.h264", "window.list", "session.resume"])?;
     let lib = env::current_exe()?.with_file_name(format!(
         "{}paneferry_mobile{}",
         env::consts::DLL_PREFIX,
@@ -912,12 +1051,18 @@ fn jvm_calls_every_export_over_quic() -> Result<()> {
         .arg(lib)
         .arg(f.root.path().join("jvm"))
         .arg(f.peer())
+        .arg(legacy.peer())
         .stdin(Stdio::piped())
         .spawn()?;
-    let pair = json!({"op":"pair","invitation":f._runtime.block_on(f.source.invite())?});
-    writeln!(java.stdin.take().unwrap(), "{pair}")?;
+    let mut input = java.stdin.take().unwrap();
+    for server in [&f, &legacy] {
+        let pair =
+            json!({"op":"pair","invitation":server._runtime.block_on(server.source.invite())?});
+        writeln!(input, "{pair}")?;
+    }
+    drop(input);
     let publisher = f.attach();
-    publisher.expect("window.focus");
+    assert!(publisher.expect("window.focus").get("activate").is_none());
     let resize = publisher.expect("window.configure");
     assert_eq!(resize["adaptive"], true);
     assert_eq!(resize["force"], true);
@@ -946,6 +1091,20 @@ fn jvm_calls_every_export_over_quic() -> Result<()> {
     );
     touch.grant(20, false);
     touch.expect("display.extension.release");
+    let isolated = f.attach();
+    let request = isolated.launch.as_ref().unwrap();
+    assert_eq!(request["type"], "window.attach");
+    assert_eq!(request["id"], "window-42-100-1");
+    assert_eq!(request["isolated"], true);
+    assert_eq!(isolated.expect("window.focus")["activate"], true);
+    isolated.event(json!({"type":"session.exited"}));
+    let old = legacy.attach();
+    let request = old.launch.as_ref().unwrap();
+    assert_eq!(request["type"], "app.launch");
+    assert_eq!(request["app_id"], "window-42-100-1");
+    assert!(request.get("isolated").is_none() && request.get("launch_mode").is_none());
+    assert!(old.expect("window.focus").get("activate").is_none());
+    old.expect("session.detach");
     assert!(java.wait()?.success());
     Ok(())
 }
@@ -987,15 +1146,17 @@ fn launch_mode_defaults_to_the_original_desktop_and_isolation_is_explicit() -> R
             app_id: "editor".into(),
             launch_mode,
         });
-        let session = f.client.open_window_session(request, callbacks().0)?;
+        let (sink, output) = callbacks();
+        let session = f.client.open_window_session(request, sink)?;
         let source = f.attach();
         assert_eq!(source.launch.as_ref().unwrap()["launch_mode"], expected);
+        assert_eq!(output.connected("connected")["launch_mode"], expected);
         session.detach()?;
         source.expect("session.detach");
     }
     let legacy = Fixture::new(&["native.h264", "session.resume"])?;
     let request = legacy.request(WindowTarget::LaunchApp {
-        app_id: "open-1".into(),
+        app_id: "window-42-100-1".into(),
         launch_mode: LaunchMode::Auto,
     });
     assert!(legacy

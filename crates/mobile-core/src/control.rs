@@ -571,8 +571,16 @@ impl WindowSession {
     }
 
     pub fn focus_window(&self, window_id: u32) -> Result<()> {
+        self.focus(window_id, false)
+    }
+
+    pub fn focus(&self, window_id: u32, activate: bool) -> Result<()> {
         self.input(window_id, false, |s| {
-            s.push(json!({"type":"window.focus","window_id":window_id}))
+            let mut request = json!({"type":"window.focus","window_id":window_id});
+            if activate && s.caps.concurrent_window() {
+                request["activate"] = json!(true);
+            }
+            s.push(request)
         })
     }
 

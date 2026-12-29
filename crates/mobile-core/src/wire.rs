@@ -3,7 +3,7 @@ use paneferry_network::{
     framing::LocalMessage,
     service::{InProcessChannel, Service},
 };
-use paneferry_protocol::identifier;
+use paneferry_protocol::{identifier, LaunchMode};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{collections::HashSet, sync::Arc, time::Duration};
@@ -15,6 +15,7 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(15);
 pub struct RemoteOverview {
     pub apps: Vec<Value>,
     pub windows: Vec<Value>,
+    pub concurrent_window: bool,
     pub desktops: Vec<Value>,
     pub sessions: Vec<Value>,
     pub extension: Option<ExtensionStatus>,
@@ -55,6 +56,10 @@ impl Capabilities {
         !self.fixed_surface && self.has(paneferry_protocol::ADAPTIVE_WINDOW)
     }
 
+    pub fn concurrent_window(&self) -> bool {
+        self.has("window.concurrent.v1")
+    }
+
     fn supports(&self, request: &str) -> bool {
         match request {
             "app.list" => true, // Base RWP/1 operation, including empty Windows catalogs.
@@ -62,6 +67,15 @@ impl Capabilities {
             "display.extension.query" => self.has("display.extension.source.v1"),
             other => self.has(other),
         }
+    }
+}
+
+// Auto is a client preference, never the actual mode of a published session.
+pub(crate) fn launch_mode(event: &Value) -> Option<LaunchMode> {
+    match event["launch_mode"].as_str()? {
+        "desktop" => Some(LaunchMode::Desktop),
+        "isolated" => Some(LaunchMode::Isolated),
+        _ => None,
     }
 }
 
@@ -177,8 +191,7 @@ impl Link {
     }
 }
 
-async fn query(service: &Arc<Service>, peer: &str, request: &str) -> Result<Option<Value>> {
-    let link = Link::hello(service, peer).await?;
+async fn query(link: &Link, request: &str) -> Result<Option<Value>> {
     if !link.caps.supports(request) {
         return Ok(None);
     }
@@ -206,9 +219,25 @@ async fn query(service: &Arc<Service>, peer: &str, request: &str) -> Result<Opti
     }
 }
 
-pub(crate) async fn list(service: &Arc<Service>, peer: &str, request: &str) -> Result<Vec<Value>> {
-    let Some(mut reply) = query(service, peer, request).await? else {
-        return Ok(Vec::new());
+pub(crate) struct Listing {
+    pub items: Vec<Value>,
+    pub concurrent_window: bool,
+}
+
+impl Listing {
+    pub fn contains(&self, id: &str) -> bool {
+        self.items.iter().any(|item| item["id"] == id)
+    }
+}
+
+pub(crate) async fn list(service: &Arc<Service>, peer: &str, request: &str) -> Result<Listing> {
+    let link = Link::hello(service, peer).await?;
+    let concurrent_window = link.caps.concurrent_window();
+    let Some(mut reply) = query(&link, request).await? else {
+        return Ok(Listing {
+            items: Vec::new(),
+            concurrent_window,
+        });
     };
     let (key, id, limit) = match request {
         "app.list" => ("apps", "id", 768),
@@ -227,13 +256,17 @@ pub(crate) async fn list(service: &Arc<Service>, peer: &str, request: &str) -> R
         item.as_object_mut()
             .unwrap()
             .retain(|k, v| match k.as_str() {
-                "launch_modes" => v.as_array().is_some_and(|a| {
-                    a.len() <= 2 && a.iter().all(|mode| mode == "desktop" || mode == "isolated")
-                }),
+                "launch_modes" => {
+                    link.caps.has("app.launch_mode")
+                        && v.as_array().is_some_and(|a| {
+                            a.len() <= 2
+                                && a.iter().all(|mode| mode == "desktop" || mode == "isolated")
+                        })
+                }
+                "launch_mode" => v == "isolated" || v == "desktop",
                 "id" | "name" | "title" | "description" | "app_id" | "session_id" | "source"
-                | "backend" | "mode" | "launch_mode" | "unavailable_reason" | "display"
-                | "window_count" | "width" | "height" | "primary" | "controlled" | "window_id"
-                | "minimized" => {
+                | "backend" | "mode" | "unavailable_reason" | "display" | "window_count"
+                | "width" | "height" | "primary" | "controlled" | "window_id" | "minimized" => {
                     v.is_null()
                         || v.is_boolean()
                         || v.is_number()
@@ -241,9 +274,16 @@ pub(crate) async fn list(service: &Arc<Service>, peer: &str, request: &str) -> R
                 }
                 _ => false,
             });
+        if request == "session.list" {
+            item["concurrent_window"] = json!(concurrent_window);
+            item["launch_mode"] = json!(launch_mode(item).unwrap_or(LaunchMode::Desktop));
+        }
         true
     });
-    Ok(std::mem::take(items))
+    Ok(Listing {
+        items: std::mem::take(items),
+        concurrent_window,
+    })
 }
 
 pub(crate) async fn overview(service: &Arc<Service>, peer: &str) -> Result<RemoteOverview> {
@@ -252,7 +292,13 @@ pub(crate) async fn overview(service: &Arc<Service>, peer: &str) -> Result<Remot
         list(service, peer, "window.list"),
         list(service, peer, "desktop.list"),
         list(service, peer, "session.list"),
-        query(service, peer, "display.extension.query")
+        async {
+            query(
+                &Link::hello(service, peer).await?,
+                "display.extension.query",
+            )
+            .await
+        }
     )?;
     let extension = status.map(|s| {
         let offer = s["offer"]
@@ -266,10 +312,11 @@ pub(crate) async fn overview(service: &Arc<Service>, peer: &str) -> Result<Remot
         }
     });
     Ok(RemoteOverview {
-        apps,
-        windows,
-        desktops,
-        sessions,
+        apps: apps.items,
+        windows: windows.items,
+        concurrent_window: windows.concurrent_window,
+        desktops: desktops.items,
+        sessions: sessions.items,
         extension,
     })
 }

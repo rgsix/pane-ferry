@@ -22,9 +22,15 @@ public final class NativeBridge {
     private final CountDownLatch paused = new CountDownLatch(1);
     private final CountDownLatch retina = new CountDownLatch(1);
     private final CountDownLatch revoked = new CountDownLatch(1);
+    private final CountDownLatch isolated = new CountDownLatch(1);
+    private final CountDownLatch reclaimed = new CountDownLatch(1);
 
     public void onEvent(String event) {
         if (event.contains("\"state\":\"stopped\"")) stopped.countDown();
+        if (event.contains("\"state\":\"connected\"") && event.contains("\"concurrent_window\":true")
+                && event.contains("\"launch_mode\":\"isolated\"")) isolated.countDown();
+        if (event.contains("\"state\":\"stopped\"") && event.contains("\"code\":\"session_exited\""))
+            reclaimed.countDown();
         if (event.contains("\"state\":\"connected\"") && event.contains("\"adaptive_window\":true"))
             adaptive.countDown();
         if (event.contains("\"type\":\"window.adaptive.state\"") && event.contains("\"state\":\"paused_local\"")
@@ -37,10 +43,10 @@ public final class NativeBridge {
             revoked.countDown();
     }
 
-    private void expectRejected(long display, String command, String code) {
+    private void expectRejected(long handle, String command, String code) {
         try {
-            nativeCommand(display, command);
-            throw new AssertionError("unexpected display command");
+            nativeCommand(handle, command);
+            throw new AssertionError("unexpected command");
         } catch (IllegalStateException e) {
             if (!code.equals(e.getMessage())) throw e;
         }
@@ -63,15 +69,21 @@ public final class NativeBridge {
         } catch (IllegalStateException e) {
             if (!"service_locked".equals(e.getMessage())) throw e;
         }
-        String pair = new BufferedReader(new InputStreamReader(System.in)).readLine();
+        BufferedReader input = new BufferedReader(new InputStreamReader(System.in));
+        String pair = input.readLine();
         if (pair.contains("\"address\"") || !b.nativeClient(client, pair).contains(args[2]))
             throw new AssertionError("pair without address");
+        if (!b.nativeClient(client, input.readLine()).contains(args[3])) throw new AssertionError("legacy pair");
+        String catalog = "{\"op\":\"list_remote_overview\",\"peer_id\":\"" + args[2] + "\"}";
+        if (!b.nativeClient(client, catalog).contains("\"concurrent_window\":true"))
+            throw new AssertionError("concurrent window catalog");
         String open = "{\"peer_id\":\"" + args[2]
             + "\",\"target\":{\"type\":\"resume_session\",\"session_id\":\"existing\"}}";
         b.session = b.nativeOpenWindow(client, open, b);
         String focus = "{\"op\":\"focus_window\",\"window_id\":1}";
         b.nativeCommand(b.session, focus);
         if (!b.adaptive.await(5, TimeUnit.SECONDS)) throw new AssertionError("adaptive negotiation");
+        if (!b.isolated.await(5, TimeUnit.SECONDS)) throw new AssertionError("snapshot mode");
         String resize = "{\"op\":\"resize\",\"window_id\":1,\"width\":900,\"height\":1440,\"adaptive\":true,\"force\":true}";
         b.expectRejected(b.session, resize.replace("true", "1"), "invalid_request");
         b.expectRejected(b.session, "{\"op\":\"restore_window\",\"window_id\":null}", "invalid_request");
@@ -118,6 +130,28 @@ public final class NativeBridge {
         b.expectRejected(display, pointer, "read_only");
         b.nativeClose(display);
         if (!b.stopped.await(5, TimeUnit.SECONDS)) throw new AssertionError("stopped callbacks");
+
+        NativeBridge window = new NativeBridge();
+        String attach = "{\"peer_id\":\"" + args[2]
+            + "\",\"target\":{\"type\":\"attach_window\",\"id\":\"window-42-100-1\",\"isolated\":true}}";
+        String activate = "{\"op\":\"focus\",\"window_id\":1,\"activate\":true}";
+        long handle = b.nativeOpenWindow(client, attach, window);
+        if (!window.isolated.await(5, TimeUnit.SECONDS)) throw new AssertionError("started mode");
+        b.expectRejected(handle, activate.replace("true", "1"), "invalid_request");
+        b.nativeCommand(handle, activate);
+        if (!window.reclaimed.await(5, TimeUnit.SECONDS)) throw new AssertionError("host reclaim");
+        b.expectRejected(handle, activate, "session_inactive");
+        b.nativeClose(handle);
+        String legacy = attach.replace(args[2], args[3]);
+        try {
+            b.nativeOpenWindow(client, legacy, window);
+            throw new AssertionError("unsupported isolation");
+        } catch (IllegalStateException e) {
+            if (!"unsupported_capability".equals(e.getMessage())) throw e;
+        }
+        handle = b.nativeOpenWindow(client, legacy.replace(",\"isolated\":true", ""), new NativeBridge());
+        b.nativeCommand(handle, activate);
+        b.nativeClose(handle);
         String nearby = b.nativeClient(client, "{\"op\":\"discover_lan\"}");
         if (!nearby.startsWith("{\"devices\":[") || !nearby.endsWith("]}"))
             throw new AssertionError("discover_lan");

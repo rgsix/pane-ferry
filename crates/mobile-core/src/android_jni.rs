@@ -171,6 +171,7 @@ enum ClientRequest {
     RevokePeer {
         peer_id: String,
     },
+    #[serde(alias = "list_remote")]
     ListRemoteOverview {
         peer_id: String,
     },
@@ -210,8 +211,11 @@ enum Command {
         #[serde(default, deserialize_with = "explicit_window_id")]
         window_id: Option<u32>,
     },
+    #[serde(alias = "focus")]
     FocusWindow {
         window_id: u32,
+        #[serde(default)]
+        activate: bool,
     },
     AckFrame {
         frame_id: u64,
@@ -275,7 +279,10 @@ fn command(key: jlong, request: Command) -> Result<Value> {
             force,
         } => window.resize(window_id, width, height, adaptive, force)?,
         RestoreWindow { window_id } => window.restore_window(window_id)?,
-        FocusWindow { window_id } => window.focus_window(window_id)?,
+        FocusWindow {
+            window_id,
+            activate,
+        } => window.focus(window_id, activate)?,
         AckFrame { frame_id } => window.ack_frame(frame_id)?,
         RequestKeyframe { window_id } => window.request_keyframe(window_id)?,
         CopyClipboard { window_id } => {

@@ -45,9 +45,11 @@ object NativeBridge {
 | `pair` | 必填 `invitation`，可选 `address` 和 `addresses` | 单个已配对设备 |
 | `update_peer_address` | `peer_id, address` | 保存新地址，保留原证书绑定 |
 | `revoke_peer` | `peer_id` | 撤销信任并断开现有连接 |
-| `list_remote_overview` | `peer_id` | `apps[], windows[], desktops[], sessions[], extension` |
+| `list_remote_overview`（兼容 `list_remote`） | `peer_id` | `apps[], windows[], concurrent_window, desktops[], sessions[], extension` |
 
 已配对设备条目含 `device_id, name, address, fingerprint, connected`，其中 `fingerprint` 是完整证书的 SHA-256 十六进制指纹。每项只读目录查询分别握手。缺失的目录返回空数组。目录保留 UI 文本、ID 和必要属性，省略图标、可执行路径与参数。副屏不支持时 `extension` 为 null，支持时含可空的 `offer`、`pending_ms` 和布尔值 `allow_input`。无邀请或旧源端省略授权时按 false 处理。邀请状态仅用于提示，只在用户确认接受后用该设备的邀请打开副屏。
+
+`concurrent_window` 取自查询窗口清单时的 `hello`，仅当源端声明 `window.concurrent.v1` 时为 true。每个 `sessions[]` 条目也有该次握手的 `concurrent_window` 和实际 `launch_mode`（`desktop` 或 `isolated`）。用 `session_id` 关联窗口和会话。应用的 `launch_modes` 需协商 `app.launch_mode`，仅凭它不能判断是否可移动已有窗口。
 
 ### 免填地址配对与附近设备
 
@@ -75,10 +77,24 @@ object NativeBridge {
 | target.type | 其余字段 |
 | --- | --- |
 | `launch_app` | `app_id` 来自 apps 或 windows 的 id。可选 `launch_mode` 为 `desktop`、`isolated` 或默认的 `auto`。支持模式协商时 auto 选择原桌面，旧端省略该字段。仅显式选择时发送独立运行请求 |
+| `attach_window`（也接受 `window`、`attach`、`window.attach`） | `id` 必须是 windows 中列出的完整字符串 ID。布尔值 `isolated` 默认 false。仅支持并发隔离的源端接收 `window.attach`。旧端普通接入沿用 `app.launch`，请求隔离时返回 `unsupported_capability` |
 | `launch_desktop` | `monitor_id` 来自 desktops 的 id |
 | `resume_session` | `session_id` 为已有会话 ID |
 
 `max_fps` 允许 30 或 60，默认 60，协商时服从源端限制。兼容模式使用 8 位 4:2:0。应用启动先以 `attach:false` 准备会话，整桌面先发 `desktop.start`，再用会话 ID 获取快照。断线后只恢复原会话。副屏的接收器 UUID 和递增的尝试序号保存在内存中，按源端能力协商。
+
+### 独立运行与并发隔离
+
+以下两行分别用于显式启动应用和把已列出的 Mac 窗口移到隔离屏。Ubuntu 的应用使用独立 Xvfb 会话，Mac 使用电脑端已开启的并发隔离屏。普通连接不会主动请求隔离。
+
+```jsonl
+{"peer_id":"<device_id>","target":{"type":"launch_app","app_id":"<app.list 的 id>","launch_mode":"isolated"}}
+{"peer_id":"<device_id>","target":{"type":"attach_window","id":"<window.list 的 id>","isolated":true}}
+```
+
+`mobile.state` 的 `connected` 和 `reconnected` 都包含本次握手的 `concurrent_window` 和会话的 `launch_mode`。应用模式优先取 `session.snapshot`，缺失时沿用该会话的 `session.started` 或上一次快照。只在会话清单中报告模式的 Ubuntu 发布端按会话 ID 补查。未报告时按 `desktop` 处理。整桌面、固定画布和副屏不提供并发操作。
+
+只有并发隔离会话显示「临时激活」。用户点按后发送 `{"op":"focus","window_id":7,"activate":true}`，会改变电脑前台一次，后续输入继续定向投递。仅本机能操作 `isolation.reclaim`。收到 `session.exited` 后核心停止输入，回调 `mobile.state` 的 `stopped` 和 `code:"session_exited"`，不重连或重新移动窗口。调用方仍需释放解码器并关闭本地句柄。
 
 ### 无线副屏
 
@@ -113,7 +129,7 @@ object NativeBridge {
 | `commit_text` | `window_id, text`。仅发送输入法已提交文字 |
 | `resize`（兼容 `configure_window`） | `window_id, width, height`。每边 1..4096，最多 8,000,000 像素。可选布尔 `adaptive, force` 均默认 false |
 | `restore_window` | 可选 `window_id`，省略还原本会话所有已适配窗口。显式 null 无效 |
-| `focus_window` | `window_id` |
+| `focus`（兼容 `focus_window`） | `window_id` 和可选布尔值 `activate`，默认 false。仅显式为 true 且源端声明 `window.concurrent.v1` 时发送该字段，其他情况保持普通聚焦 |
 | `ack_frame` | `frame_id`。只接受本次连接已投递的帧，重复或过期确认会被忽略 |
 | `request_keyframe` | `window_id`。需要 `video.keyframe` |
 | `copy_clipboard` | `window_id`。最多等 3 秒，返回 `{"text":"…"}`。只接受匹配本次请求的响应 |
