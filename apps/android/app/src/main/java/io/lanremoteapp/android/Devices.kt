@@ -192,6 +192,8 @@ internal fun JSONObject.launchMode() = if (opt("launch_mode") == "isolated") "is
 
 internal fun isolationName(concurrentWindow: Boolean) = if (concurrentWindow) "并发隔离" else "独立运行"
 
+internal const val MAX_ICON_CHARS = 90_000
+
 internal class Entry(
     data: JSONObject,
     appNames: Map<String, String> = emptyMap(),
@@ -201,6 +203,7 @@ internal class Entry(
     val session = data.text("session_id")
     val id = data.text("id") ?: requireNotNull(session)
     // Application metadata is for display only. Connections still use the listed window/session ID.
+    val iconPng = (data.opt("icon_png") as? String)?.takeIf { it.length <= MAX_ICON_CHARS && it.isNotBlank() }
     val appId = data.text("app_id")
     val appName = data.text("name")?.trim() ?: appId?.let(appNames::get)
     val name = data.text("title")?.trim() ?: appName ?: appId ?: id

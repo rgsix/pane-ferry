@@ -18,7 +18,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -134,24 +133,6 @@ class MainActivity : ComponentActivity() {
         model.refreshGestureMode()
         model.refresh()
     }
-}
-
-@Composable
-internal fun PaneTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
-    val colors = if (dark) darkColorScheme(
-        primary = Color(0xFF84DECB), onPrimary = Color(0xFF00382F),
-        primaryContainer = Color(0xFF005349), onPrimaryContainer = Color(0xFFA2F5E2),
-        background = Color(0xFF101718), surface = Color(0xFF101718),
-        surfaceContainer = Color(0xFF1B2628), secondaryContainer = Color(0xFF314A48),
-        onSecondaryContainer = Color(0xFFCDEDE7),
-    ) else lightColorScheme(
-        primary = Color(0xFF00695F), onPrimary = Color.White,
-        primaryContainer = Color(0xFFC5F4E9), onPrimaryContainer = Color(0xFF003C35),
-        background = Color(0xFFF2F6F5), surface = Color.White,
-        surfaceContainer = Color.White, secondaryContainer = Color(0xFFD8EFEA),
-        onSecondaryContainer = Color(0xFF123D39),
-    )
-    MaterialTheme(colorScheme = colors, content = content)
 }
 
 internal sealed interface Edit {
@@ -502,22 +483,6 @@ private fun LazyListScope.catalog(
 }
 
 @Composable
-private fun InitialBadge(name: String) {
-    val colors = MaterialTheme.colorScheme
-    val color = when (name.hashCode().ushr(1) % 3) {
-        0 -> colors.primaryContainer
-        1 -> colors.secondaryContainer
-        else -> colors.tertiaryContainer
-    }
-    Surface(Modifier.size(36.dp), shape = RoundedCornerShape(11.dp), color = color) {
-        Box(contentAlignment = Alignment.Center) {
-            val initial = name.take(Character.charCount(name.codePointAt(0))).uppercase()
-            Text(initial, style = MaterialTheme.typography.titleMedium, maxLines = 1)
-        }
-    }
-}
-
-@Composable
 internal fun IsolationBadge(label: String) {
     Text(label, Modifier.background(MaterialTheme.colorScheme.primaryContainer, CircleShape)
         .padding(horizontal = 9.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -539,7 +504,7 @@ private fun CatalogRow(
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
         Row(clickable.heightIn(min = 56.dp).padding(horizontal = 12.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            InitialBadge(item.appName ?: item.name)
+            CatalogIcon(item)
             Column(Modifier.weight(1f)) {
                 Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
                 (item.reason ?: detail)?.let {
