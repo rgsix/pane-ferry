@@ -176,6 +176,14 @@ pub fn remote_error_message(code: &str) -> String {
     }
 }
 impl Error {
+    /// Preserve the bounded RWP rejection code separately from localized text.
+    pub fn remote_code(&self) -> Option<&str> {
+        match self {
+            Self::Remote(code) => Some(code),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Self::PairingRequired => "pairing_required",

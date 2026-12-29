@@ -11,3 +11,8 @@ export function requestFailure(value: unknown): { message: string; kind: string 
 export function isConnectionFailure(value: unknown): boolean {
   return connectionKinds.has(requestFailure(value).kind);
 }
+
+export function isSharingDisabled(value: unknown): boolean {
+  return requestFailure(value).kind === "remote" && typeof value === "object" && value !== null
+    && "code" in value && value.code === "sharing_disabled";
+}

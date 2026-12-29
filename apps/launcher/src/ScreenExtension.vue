@@ -7,7 +7,7 @@ type Peer = { id: string; name: string; address: string; connected: boolean };
 const props = withDefaults(defineProps<{
   endpoint: Endpoint; canProvide: boolean; canReceive: boolean; peers?: Peer[]; showCard?: boolean;
 }>(), { peers: () => [], showCard: true });
-const emit = defineEmits<{ attention: [] }>();
+const emit = defineEmits<{ attention: []; receiverCapability: [peerId: string] }>();
 type Offer = { offer: string | null; pending_ms?: number; allow_input?: boolean };
 type Mode = { width?: number; height?: number; scale?: 1 | 2; logical_width?: number; logical_height?: number };
 type Status = {
@@ -73,12 +73,15 @@ watch(invitations, list => {
 });
 
 const status = computed(() => selected.value?.status);
+const destination = computed(() => props.canProvide && status.value?.remote?.receive ? props.endpoint.peerId : "");
+watch(destination, id => emit("receiverCapability", id), { immediate: true });
 const localOffer = computed(() => status.value?.local?.offer);
 const pending = computed(() => status.value?.local?.state === "pending");
+const canOffer = computed(() => !!destination.value && status.value?.local?.state === "idle" && !selected.value?.sending);
 const showTouch = computed(() => {
   const local = status.value?.local;
   return props.canProvide && typeof local?.allow_input === "boolean" &&
-    (!!local.offer || (local.state === "idle" && status.value?.remote?.receive));
+    (!!local.offer || canOffer.value);
 });
 const touchEnabled = computed(() => localOffer.value
   ? status.value?.local?.allow_input === true
@@ -261,7 +264,7 @@ async function act(entry: Entry, action: Action, offer?: string | null, allowInp
   if (working.value || entries.get(entry.id) !== entry) return;
   const local = entry.status?.local;
   if (action === "offer") {
-    if (!props.canProvide || local?.state !== "idle" || entry.sending) return;
+    if (entry !== selected.value || !canOffer.value || !local) return;
     if (typeof local.allow_input === "boolean") allowInput = entry.draftTouch === true;
   }
   if (action === "set_input" && (!offer || local?.offer !== offer || allowInput == null)) return;
@@ -310,7 +313,7 @@ async function act(entry: Entry, action: Action, offer?: string | null, allowInp
     <template v-else-if="selected">
       <span v-if="pending && selected.localUntil != null" class="extension-time" role="timer">剩余 {{ remaining(selected.localUntil) }}</span>
       <button v-if="localOffer" :disabled="working" @click="act(selected, 'stop', localOffer)">{{ pending ? "取消邀请" : "结束屏幕扩展" }}</button>
-      <button v-else-if="canProvide" :disabled="working || !!selected.sending || !status?.remote?.receive || status?.local?.state !== 'idle'" @click="act(selected, 'offer')">{{ selected.expired ? "重新发送邀请" : "将本机桌面扩展到此设备" }}</button>
+      <button v-else-if="canProvide" :disabled="working || !canOffer" @click="act(selected, 'offer')">{{ selected.expired ? "重新发送邀请" : "将本机桌面扩展到此设备" }}</button>
       <div v-if="showTouch || displayMode" class="extension-options">
         <label v-if="showTouch" class="extension-touch">
           <input type="checkbox" role="switch" :checked="touchEnabled" :aria-checked="touchEnabled"

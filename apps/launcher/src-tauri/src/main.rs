@@ -113,6 +113,19 @@ mod network_action_tests {
     use serde_json::json;
 
     #[test]
+    fn sharing_disabled_keeps_its_code_across_ipc() {
+        let rejection = super::transport::Error::Remote("sharing_disabled".into());
+        let value = json!(super::RequestFailure::from(rejection));
+        assert_eq!(value["kind"], "remote");
+        assert_eq!(value["code"], "sharing_disabled");
+        let offline = json!(super::RequestFailure::from(
+            super::transport::Error::Connection
+        ));
+        assert_eq!(offline["kind"], "connection");
+        assert!(offline.get("code").is_none());
+    }
+
+    #[test]
     fn forwards_discovery_and_optional_pairing_routes_unchanged() {
         for request in [
             json!({"op":"discover"}),
@@ -165,15 +178,11 @@ impl LaunchFailure {
 }
 impl From<transport::Error> for LaunchFailure {
     fn from(error: transport::Error) -> Self {
-        let code = match &error {
-            transport::Error::Remote(code) => Some(code.clone()),
-            _ => None,
-        };
         Self {
             kind: error.kind(),
             message: error.to_string(),
             retry_same_request: error.retry_same_request(),
-            code,
+            code: error.remote_code().map(str::to_owned),
         }
     }
 }
@@ -181,12 +190,15 @@ impl From<transport::Error> for LaunchFailure {
 struct RequestFailure {
     kind: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
 }
 impl From<transport::Error> for RequestFailure {
     fn from(error: transport::Error) -> Self {
         Self {
             kind: error.kind(),
             message: error.to_string(),
+            code: error.remote_code().map(str::to_owned),
         }
     }
 }
@@ -195,6 +207,7 @@ impl RequestFailure {
         Self {
             kind: "client",
             message: message.into(),
+            code: None,
         }
     }
 }

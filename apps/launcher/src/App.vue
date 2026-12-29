@@ -6,7 +6,7 @@ import { launchFailure } from "./launch-failure";
 import { CatalogCache, readCatalog } from "./catalog-cache";
 import { endpointKey, validPeerId } from "./launcher-types";
 import { connections } from "./connections";
-import { isConnectionFailure, requestFailure } from "./request-failure";
+import { isConnectionFailure, isSharingDisabled, requestFailure } from "./request-failure";
 import type { Connection } from "./connections";
 import type { AppCatalog, AppInfo, DesktopMonitor, DesktopMonitors, DesktopWindow, DesktopWindows, Endpoint, LaunchMode, LaunchTarget, SessionInfo } from "./launcher-types";
 import AppIcon from "./AppIcon.vue";
@@ -135,6 +135,8 @@ watch(pairAddress, address => {
 const peersById = computed(() => new Map(nativePeers.value.map(peer => [peer.device_id, peer])));
 const savedByPeer = computed(() => new Map(savedConnections.value.map(row => [row.peerId, row])));
 const selectedPeer = computed(() => peersById.value.get(endpoint.value.peerId));
+const displayReceiver = ref("");
+const sharingDisabled = ref(false);
 function peerLabel(peer: NativePeer): string {
   return savedByPeer.value.get(peer.device_id)?.name || peer.name;
 }
@@ -662,6 +664,7 @@ try {
   if (validPeerId(saved?.endpoint?.peerId)) endpoint.value = { peerId: saved.endpoint.peerId };
 } catch {}
 function restoreCatalog() {
+  sharingDisabled.value = false;
   ++automaticRevision;
   automaticStatus.value = emptyAutomaticStatus(); automaticApp.value = ""; automaticError.value = ""; takeoverError.value = "";
   stopRetry();
@@ -686,6 +689,19 @@ function restoreCatalog() {
   error.value = "";
   notice.value = "";
 }
+function showSharingDisabled() {
+  sharingDisabled.value = true;
+  if (recoveryAttempt > 0) notice.value = "";
+  stopRetry();
+  stopStartupPoll();
+  if (actionConnectionError.value) error.value = "";
+  actionConnectionError.value = false;
+  sessions.value = [];
+  desktopWindows.value = [];
+  desktopMonitors.value = [];
+  windowWarning.value = sessionWarning.value = monitorWarning.value = "";
+  runtimeEndpoint.value = "";
+}
 async function load(refreshApps = false) {
   if (refreshApps ? catalogBusy.value : busy.value) return;
   await loadWorkspace(refreshApps);
@@ -699,19 +715,21 @@ async function loadWorkspace(refreshApps = false) {
   attemptedEndpoint.value = endpointKey(sent);
   try {
     const [catalog] = await Promise.allSettled([
-      readCatalog(catalogCache, endpointKey(sent), () => invoke<AppCatalog>("list_apps", { endpoint: sent }), refreshApps),
+      readCatalog(catalogCache, endpointKey(sent), () => invoke<AppCatalog>("list_apps", { endpoint: sent }), refreshApps || sharingDisabled.value),
       // The explicit Refresh Apps action reads only the application directory.
       ...(!refreshApps ? [loadRuntime(sent)] : []),
     ]);
     if (disposed || signature() !== endpointKey(sent)) return;
     const failures: string[] = [];
     if (catalog.status === "fulfilled") {
+      if (!catalog.value.fromCache) sharingDisabled.value = false;
       apps.value = catalog.value.catalog.apps;
       discoveryWarning.value = catalog.value.catalog.discovery_error || "";
       catalogSavedAt.value = catalog.value.savedAt;
       catalogPersisted.value = catalog.value.persisted;
       connected.value = endpointKey(sent);
-    } else failures.push(`应用读取失败：${requestFailure(catalog.reason).message}`);
+    } else if (isSharingDisabled(catalog.reason)) showSharingDisabled();
+    else failures.push(`应用读取失败：${requestFailure(catalog.reason).message}`);
     actionConnectionError.value = catalog.status === "rejected" && isConnectionFailure(catalog.reason);
     error.value = failures.join(" ");
     save();
@@ -729,6 +747,11 @@ async function readRuntime(sent = { ...endpoint.value }) {
   ]);
   // A focus refresh may overlap a connect/disconnect or a host change.
   if (disposed || signature() !== endpointKey(sent) || revision !== runtimeRevision) return;
+  if (running.status === "rejected" && isSharingDisabled(running.reason) &&
+      desktop.status === "rejected" && isSharingDisabled(desktop.reason)) {
+    showSharingDisabled();
+    return;
+  }
   if (running.status === "fulfilled") {
     sessions.value = running.value;
     sessionWarning.value = "";
@@ -747,6 +770,7 @@ async function readRuntime(sent = { ...endpoint.value }) {
     monitorWarning.value = "这台设备暂不支持整桌面模式。";
   }
   if (running.status === "fulfilled" && desktop.status === "fulfilled") {
+    sharingDisabled.value = false;
     const recovered = recoveryAttempt > 0;
     stopRetry();
     if (actionConnectionError.value) { error.value = ""; actionConnectionError.value = false; }
@@ -1085,8 +1109,18 @@ onUnmounted(() => {
       <ScreenExtension v-if="localNode?.display_extension_source || localNode?.display_extension_receive"
         :endpoint="endpoint" :peers="displayPeers" :show-card="activePage === 'apps' && valid"
         :can-provide="!!localNode.display_extension_source" :can-receive="!!localNode.display_extension_receive"
-        @attention="requestDisplayAttention" />
-      <div v-if="activePage === 'apps'" class="page-content">
+        @receiver-capability="displayReceiver = $event" @attention="requestDisplayAttention" />
+      <section v-if="activePage === 'apps' && sharingDisabled" class="panel">
+        <div class="section-title">
+          <h2>此设备未开启应用共享</h2>
+          <button class="text-action" :disabled="busy" @click="load()">刷新应用 ↻</button>
+        </div>
+        <p class="hint" role="status" v-if="localNode?.display_extension_source && displayReceiver === endpoint.peerId">
+          此设备当前仅作为接收端。可通过上方的「屏幕扩展」将本机桌面扩展到此设备。
+        </p>
+        <p class="hint" role="status" v-else>对方开启应用共享后，可在这里刷新应用列表。</p>
+      </section>
+      <div v-else-if="activePage === 'apps'" class="page-content">
         <div v-if="valid" class="workspace-actions">
         <section class="quick-action desktop-action" aria-labelledby="desktop-title">
           <div class="quick-action-heading"><span class="action-symbol" aria-hidden="true">▣</span><div><h2 id="desktop-title">整桌面</h2><p class="hint">查看完整桌面和系统弹窗</p></div><button class="icon-action" :disabled="runtimeBusy" aria-label="刷新显示器" title="刷新显示器" @click="refresh">↻</button></div>
