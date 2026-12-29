@@ -2,9 +2,11 @@ package io.lanremoteapp.android
 
 import android.app.Application
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.wifi.WifiManager
 import android.os.Build
 import androidx.annotation.Keep
+import androidx.core.content.edit
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.lanremoteapp.android.nativebridge.NativeBridge
@@ -20,11 +22,16 @@ import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+internal var SharedPreferences.gestureMode: GestureMode
+    get() = GestureMode.saved(getString("gestureMode", null), getBoolean("direct", false))
+    set(value) { edit { putString("gestureMode", value.name) } }
+
 internal data class RemoteWindow(
     val video: VideoTarget,
     val title: String,
     val visible: Boolean,
     val role: String,
+    val lifetime: Any = Any(),
 ) {
     val id get() = video.windowId
     constructor(data: JSONObject) : this(
@@ -33,6 +40,27 @@ internal data class RemoteWindow(
         data.text("title") ?: "窗口 ${data.getLong("window_id")}",
         data.optBoolean("visible", true), data.optString("role"),
     )
+}
+
+// A dialog may take focus or a resize may invalidate the picture before Compose sees the change.
+// Only final button/key releases may follow the original window across that transition.
+internal fun RemoteState.windowInput(origin: RemoteState, body: JSONObject): JSONObject? {
+    val target = origin.current ?: return null
+    if (!origin.canInput || !connected || epoch != origin.epoch || authorization != null) return null
+    val window = windows.firstOrNull { it.lifetime === target.lifetime && it.id == target.id && it.visible } ?: return null
+    if (!canInput || video != origin.video || presentation != origin.presentation) {
+        if (body.opt("pressed") != false) return null
+        when (body.optString("op")) {
+            "send_pointer" -> {
+                if (body.optInt("button") !in 1..3) return null
+                body.put("x", body.getInt("x").coerceIn(0, window.video.size.width - 1))
+                body.put("y", body.getInt("y").coerceIn(0, window.video.size.height - 1))
+            }
+            "send_key" -> Unit
+            else -> return null
+        }
+    }
+    return body.put("window_id", target.id)
 }
 
 internal data class RemoteState(
@@ -57,6 +85,8 @@ internal data class RemoteState(
     val adaptiveId get() = video?.windowId?.takeIf {
         connected && adaptive.supported && current?.role !in listOf("desktop", "session")
     }
+    fun acceptsLayout(origin: RemoteState) = adaptiveId != null && adaptiveId == origin.adaptiveId &&
+        epoch == origin.epoch && current?.lifetime === origin.current?.lifetime && authorization == null
     fun sameClipboardOwner(origin: RemoteState) = canCopy && origin.canCopy && epoch == origin.epoch &&
         video == origin.video && presentation == origin.presentation
     val message get() = status ?: when {
@@ -70,7 +100,7 @@ internal data class RemoteState(
         val active = next.firstOrNull { it.id == preferred && it.visible }
             ?: next.firstOrNull { it.visible } ?: next.firstOrNull()
         return copy(windows = next, selected = active?.id,
-            picture = picture?.takeIf { active?.visible == true && active.video == it })
+            picture = picture?.takeIf { active?.visible == true && active.video == it && current?.lifetime === active.lifetime })
     }
 }
 
@@ -116,14 +146,17 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
     ViewModel(), NativeBridge.Callbacks, H264SurfaceDecoder.Listener {
     val display = launch is Launch.Display
     private val appLaunch = launch is Launch.Window && launch.target.optString("type") != "launch_desktop"
-    val defaultDirect = (launch as? Launch.Window)?.direct == true
     val expired = launch == null
     private var pending = launch
     private val closed = AtomicBoolean()
     private val epoch = AtomicLong()
     // A live touch change invalidates queued pointers without losing frame acknowledgements.
     private val displayGeneration = AtomicLong()
+    private val scrollGeneration = AtomicLong()
     private val preferences = app.getSharedPreferences("controls", Context.MODE_PRIVATE)
+    var gestureMode: GestureMode
+        get() = preferences.gestureMode
+        set(value) { preferences.gestureMode = value }
     private val state = MutableStateFlow(RemoteState(adaptive = AdaptiveWindows(
         enabled = preferences.getBoolean("adaptive", false),
         preset = FieldDensity.from(preferences.getInt("fieldDensity", 100)),
@@ -135,6 +168,7 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
         val body: JSONObject,
         val videoGeneration: CodecGeneration?,
         val displayGeneration: Long?,
+        val scrollGeneration: Long?,
     )
     private val commands = Channel<Command>(128)
     val decoder = H264SurfaceDecoder(this)
@@ -173,6 +207,7 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
             if (closed.get()) break
             if (command.epoch != epoch.get()) continue
             if (command.displayGeneration != null && command.displayGeneration != displayGeneration.get()) continue
+            if (command.scrollGeneration != null && command.scrollGeneration != scrollGeneration.get()) continue
             if (command.videoGeneration != null && !decoder.current(command.videoGeneration)) continue
             if (command.body.optString("op") == "resize" && !state.value.adaptive.canResize(
                     command.body.getLong("window_id"), command.body.optBoolean("force"))) continue
@@ -253,20 +288,22 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
             "window.created", "window.metadata", "window.destroyed" -> {
                 val id = data.getLong("window_id")
                 val removed = data.getString("type") == "window.destroyed"
+                val created = data.getString("type") == "window.created"
                 val list = old.windows.toMutableList()
                 val index = list.indexOfFirst { it.id == id }
                 if (removed) {
                     if (index >= 0) list.removeAt(index)
                 } else {
                     val window = RemoteWindow(data)
-                    if (index >= 0) list[index] = window else list.add(window)
+                    if (index < 0) list.add(window)
+                    else list[index] = if (created) window else window.copy(lifetime = list[index].lifetime)
                 }
-                val prefer = if (data.getString("type") == "window.created" && data.optString("role") == "dialog") id else old.selected
-                val layout = if (removed || data.getString("type") == "window.created") old.adaptive.forget(id)
-                    else old.adaptive
+                val prefer = if (created && data.optString("role") == "dialog") id else old.selected
+                val layout = if (removed || created) old.adaptive.forget(id) else old.adaptive
                 val next = old.copy(adaptive = layout).withWindows(list, prefer)
                 state.value = next
-                decoder.select(next.video, forceRefresh = old.selected != next.selected && next.selected != id)
+                val replaced = created && index >= 0 && old.selected == id && next.selected == id
+                decoder.select(next.video, forceRefresh = replaced || (old.selected != next.selected && next.selected != id))
             }
             "input.authorization" -> {
                 val reason = authorization(data.getString("state"))
@@ -298,7 +335,8 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
             if (body.optString("op") != "send_pointer" || body.optLong("window_id") != 1L) return
             snapshot.extension?.takeIf { it.inputEnabled && it.generation == displayGeneration.get() }?.generation ?: return
         } else null
-        if (!commands.trySend(Command(snapshot.epoch, body, videoGeneration, grant)).isSuccess && !closed.get()) {
+        val scroll = if (!display && body.optInt("button") in 4..7) scrollGeneration.get() else null
+        if (!commands.trySend(Command(snapshot.epoch, body, videoGeneration, grant, scroll)).isSuccess && !closed.get()) {
             failed("input_queue_full")
         }
     }
@@ -308,23 +346,29 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
         if (display && current.acceptsDisplayPointer(origin, pointer)) send(current, pointer.command())
     }
 
-    fun input(target: VideoTarget, expectedEpoch: Long, body: JSONObject) {
+    fun stopScroll() {
+        scrollGeneration.incrementAndGet()
+    }
+
+    fun input(origin: RemoteState, body: JSONObject) {
+        if (display) return
         val snapshot = state.value
-        if (display || expectedEpoch != snapshot.epoch || target != snapshot.video || !snapshot.canInput) return
-        send(snapshot, body.put("window_id", target.windowId))
+        send(snapshot, snapshot.windowInput(origin, body) ?: return)
     }
 
     // Serialize with metadata and local takeover. Never retarget a delayed rotation or a manual force.
-    fun adapt(id: Long, expectedEpoch: Long, viewport: AdaptiveViewport, action: AdaptiveAction) {
+    fun adapt(origin: RemoteState, viewport: AdaptiveViewport, action: AdaptiveAction) {
+        val id = origin.adaptiveId ?: return
         decoder.post {
             val current = state.value
-            if (display || closed.get() || expectedEpoch != epoch.get() || current.epoch != expectedEpoch ||
-                current.adaptiveId != id || current.authorization != null) return@post
+            if (display || closed.get() || origin.epoch != epoch.get() || !current.acceptsLayout(origin)) return@post
             val change = current.adaptive.plan(id, viewport, action) ?: return@post
             state.update { it.copy(adaptive = change.next) }
             if (action != AdaptiveAction.Follow && action != AdaptiveAction.Refit) {
-                preferences.edit().putBoolean("adaptive", change.next.enabled)
-                    .putInt("fieldDensity", change.next.preset.percent).apply()
+                preferences.edit {
+                    putBoolean("adaptive", change.next.enabled)
+                    putInt("fieldDensity", change.next.preset.percent)
+                }
             }
             send(current, change.command)
         }
@@ -371,6 +415,7 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
     }
 
     override fun picture(target: VideoTarget?) {
+        if (target == null) stopScroll()
         state.update { it.copy(picture = target, presentation = it.presentation + 1) }
     }
 

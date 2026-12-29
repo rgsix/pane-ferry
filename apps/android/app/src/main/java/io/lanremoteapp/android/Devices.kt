@@ -224,7 +224,7 @@ internal sealed class Launch(val peerId: String) {
             .put("height", mode.height).put("scale", mode.scale)
     }
 
-    class Window(peer: String, val fps: Int, val direct: Boolean, val target: JSONObject) : Launch(peer) {
+    class Window(peer: String, val fps: Int, val target: JSONObject) : Launch(peer) {
         fun request() = JSONObject().put("peer_id", peerId).put("max_fps", fps).put("target", target)
     }
 }

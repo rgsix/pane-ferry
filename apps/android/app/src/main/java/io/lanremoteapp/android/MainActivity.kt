@@ -46,6 +46,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -127,6 +128,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        model.refreshGestureMode()
         // A permission or scanner result may just have opened the confirmation dialog.
         if (model.edit !is Edit.Add) model.reload()
     }
@@ -175,12 +177,21 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
     var error by mutableStateOf<String?>(null)
     var edit by mutableStateOf<Edit?>(null)
     var fps by mutableIntStateOf(prefs.getInt("fps", 60))
-    var direct by mutableStateOf(prefs.getBoolean("direct", false))
+    var gesture by mutableStateOf(prefs.gestureMode)
+        private set
 
-    fun preferences(rate: Int = fps, touch: Boolean = direct) {
+    fun refreshGestureMode() {
+        gesture = prefs.gestureMode
+    }
+
+    fun chooseFps(rate: Int) {
         fps = rate
-        direct = touch
-        prefs.edit().putInt("fps", fps).putBoolean("direct", direct).apply()
+        prefs.edit { putInt("fps", rate) }
+    }
+
+    fun chooseGesture(mode: GestureMode) {
+        gesture = mode
+        prefs.gestureMode = mode
     }
 
     fun reload(id: String? = selected?.id) {
@@ -322,7 +333,7 @@ private fun Workbench(model: HomeModel, peer: Peer, launch: (Launch) -> Unit) {
     val windowsState = rememberLazyListState()
     val appsState = rememberLazyListState()
     val open: (JSONObject) -> Unit = { target ->
-        launch(Launch.Window(peer.id, model.fps, model.direct, target))
+        launch(Launch.Window(peer.id, model.fps, target))
     }
     Column(Modifier.widthIn(max = 760.dp).fillMaxSize().padding(horizontal = 16.dp)) {
         overview?.offer?.let { offer ->
@@ -418,7 +429,7 @@ private fun WorkbenchControls(model: HomeModel, selected: Peer) {
             }
         }
         FilterChip(preferences, { preferences = !preferences }, {
-            Text("偏好 · ${model.fps}fps · ${if (model.direct) "直触" else "触控板"}",
+            Text("偏好 · ${model.fps}fps · ${model.gesture.label}",
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         })
     }
@@ -426,11 +437,12 @@ private fun WorkbenchControls(model: HomeModel, selected: Peer) {
         Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             for (rate in listOf(30, 60)) {
-                FilterChip(model.fps == rate, { model.preferences(rate = rate) }, { Text("$rate fps") })
+                FilterChip(model.fps == rate, { model.chooseFps(rate) }, { Text("$rate fps") })
             }
             VerticalDivider(Modifier.height(20.dp))
-            FilterChip(!model.direct, { model.preferences(touch = false) }, { Text("触控板") })
-            FilterChip(model.direct, { model.preferences(touch = true) }, { Text("直触") })
+            GestureMode.entries.forEach { mode ->
+                FilterChip(model.gesture == mode, { model.chooseGesture(mode) }, { Text(mode.label) })
+            }
         }
     }
 }

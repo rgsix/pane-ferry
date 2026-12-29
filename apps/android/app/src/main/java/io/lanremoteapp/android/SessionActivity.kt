@@ -49,7 +49,7 @@ internal abstract class SessionActivity : ComponentActivity() {
         })
     }
 
-    protected fun leave() {
+    protected open fun leave() {
         session.finish()
         finish()
     }

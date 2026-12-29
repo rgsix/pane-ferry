@@ -24,22 +24,22 @@ import kotlin.math.roundToInt
 /** Transparent touch/IME layer above the SurfaceView. No editable text or saved view state. */
 internal class RemoteInputView(context: Context, private val session: RemoteSession) : View(context) {
     private val ime = context.getSystemService(InputMethodManager::class.java)
-    private var target: VideoTarget? = null
-    private var epoch = -1L
+    private var owner: RemoteState? = null
+    private var toggleControls: () -> Unit = {}
     private var editorGeneration = 0
     private val held = mutableSetOf<Int>()
     var sticky by mutableStateOf(emptySet<Int>())
         private set
     private var tap: Pixel? = null
     private var tappedAt = 0L
-    private val pointer = PointerController(this) { point, button, pressed ->
-        target?.let {
+    private val pointer = PointerController(this, session::stopScroll) { point, button, pressed ->
+        owner?.let {
             if (pressed && button in 1..3) {
                 tap = point
                 tappedAt = SystemClock.uptimeMillis()
                 postInvalidateOnAnimation()
             }
-            session.input(it, epoch, op("send_pointer").put("x", point.x.roundToInt()).put("y", point.y.roundToInt())
+            session.input(it, op("send_pointer").put("x", point.x.roundToInt()).put("y", point.y.roundToInt())
                 .put("button", button).put("pressed", pressed))
         }
     }
@@ -63,22 +63,26 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
         if (Build.VERSION.SDK_INT >= 30) importantForContentCapture = IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
     }
 
-    fun bind(state: RemoteState, area: Viewport?, direct: Boolean, rate: Float, onZoom: (ZoomState) -> Unit) {
-        val next = state.video?.takeIf { state.canInput }
-        val reset = next != target || epoch != state.epoch
+    fun bind(
+        state: RemoteState, area: Viewport?, mode: GestureMode, rate: Float,
+        onControls: () -> Unit, onZoom: (ZoomState) -> Unit,
+    ) {
+        toggleControls = onControls
+        val next = state.takeIf { it.canInput }
+        val reset = next?.video != owner?.video || next?.epoch != owner?.epoch ||
+            next?.presentation != owner?.presentation || next?.current?.lifetime !== owner?.current?.lifetime
         if (reset) {
             releaseInput()
-            target = next
-            epoch = state.epoch
+            owner = next
             if (hasFocus()) ime?.restartInput(this)
         }
         // Local magnification remains available while waiting for input authorization.
         // Only a canInput target can send pointer events or show a remote cursor.
-        pointer.update(area?.takeIf { state.connected && state.picture == state.video }, direct, rate, reset, onZoom)
+        pointer.update(area?.takeIf { state.connected && state.picture == state.video }, mode, rate, reset, onZoom)
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (target == null) return
+        if (owner == null) return
         val density = resources.displayMetrics.density
         tap?.let { pointer.screenAt(it) }?.let { center ->
             val progress = (SystemClock.uptimeMillis() - tappedAt) / 280f
@@ -115,7 +119,7 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
 
     override fun onHoverEvent(event: MotionEvent) = pointer.mouse(event) || super.onHoverEvent(event)
     override fun onGenericMotionEvent(event: MotionEvent) = pointer.mouse(event) || super.onGenericMotionEvent(event)
-    override fun onTouchEvent(event: MotionEvent) = pointer.touch(event) { performClick() }
+    override fun onTouchEvent(event: MotionEvent) = pointer.touch(event, { performClick() }, toggleControls)
 
     override fun performClick(): Boolean {
         super.performClick()
@@ -124,9 +128,9 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
     }
 
     private fun key(code: Int, pressed: Boolean): Boolean {
-        val video = target ?: return false
+        val origin = owner ?: return false
         val key = remoteKey(code) ?: return false
-        session.input(video, epoch, op("send_key").put("keysym", key.keysym)
+        session.input(origin, op("send_key").put("keysym", key.keysym)
             .put("logical_key", key.logical).put("pressed", pressed))
         return true
     }
@@ -143,7 +147,7 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
 
     fun hardware(event: KeyEvent): Boolean {
         val code = event.keyCode
-        if (target == null || remoteKey(code) == null) return false
+        if (owner == null || remoteKey(code) == null) return false
         return when (event.action) {
             KeyEvent.ACTION_DOWN -> {
                 held.add(code)
@@ -177,7 +181,7 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
     }
 
     fun keyboard() {
-        if (target != null && requestFocus()) {
+        if (owner != null && requestFocus()) {
             ime?.restartInput(this)
             ime?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
         }
@@ -194,11 +198,11 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
         outAttrs.initialSelEnd = 0
         val generation = ++editorGeneration
         return object : BaseInputConnection(this, true) {
-            private fun active() = generation == editorGeneration && target != null && hasWindowFocus()
+            private fun active() = generation == editorGeneration && owner != null && hasWindowFocus()
 
             // setComposingText is deliberately left to the local BaseInputConnection.
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                val video = target ?: return false
+                val origin = owner ?: return false
                 if (!active()) return false
                 editable?.clear()
                 val value = text?.toString().orEmpty()
@@ -209,7 +213,7 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
                     sticky.isNotEmpty() && value.length == 1 && value[0].lowercaseChar() in 'a'..'z' ->
                         tap(KeyEvent.KEYCODE_A + (value[0].lowercaseChar() - 'a'))
                     !validText(value) -> session.notice(messageFor("invalid_text"))
-                    else -> session.input(video, epoch, op("commit_text").put("text", value))
+                    else -> session.input(origin, op("commit_text").put("text", value))
                 }
                 return true
             }

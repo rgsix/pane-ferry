@@ -66,7 +66,9 @@ internal class RemoteWindowActivity : SessionActivity() {
 
     @Composable
     private fun RemoteScreen(state: RemoteState) {
-        var direct by rememberSaveable { mutableStateOf(session.defaultDirect) }
+        var gesture by remember { mutableStateOf(session.gestureMode) }
+        var expanded by rememberSaveable { mutableStateOf(false) }
+        val toggle = { expanded = !expanded }
         var rate by rememberSaveable { mutableFloatStateOf(1f) }
         var transform by remember(state.epoch, state.video) { mutableStateOf(ZoomState()) }
         val density = LocalDensity.current
@@ -79,43 +81,49 @@ internal class RemoteWindowActivity : SessionActivity() {
         // Only the phone's stable layout drives automatic requests. Neither the remote geometry
         // revision nor local magnification is a reason to resize again.
         val follow = ready && id != null && state.adaptive.canResize(id)
-        LaunchedEffect(viewport, id, state.epoch, follow) {
+        LaunchedEffect(viewport, state.current?.lifetime, state.epoch, follow) {
             if (follow && viewport != null) {
                 delay(300)
-                session.adapt(id, state.epoch, viewport, AdaptiveAction.Follow)
+                session.adapt(state, viewport, AdaptiveAction.Follow)
             }
         }
         val change: (AdaptiveAction) -> Unit = { action ->
             if (ready && id != null && viewport != null) {
                 controls.releaseInput()
-                session.adapt(id, state.epoch, viewport, action)
+                session.adapt(state, viewport, action)
             }
         }
         VideoStage(session, state, Modifier.fillMaxSize().displayCutoutPadding()
             .onSizeChanged { host = stableHost(host, Dimensions(it.width, it.height), ime.getBottom(density) > 0) }
             .imePadding().onPreviewKeyEvent { controls.hardware(it.nativeKeyEvent) }, transform) { _, area ->
             AndroidView(factory = { controls }, modifier = Modifier.fillMaxSize()) { view ->
-                view.bind(state, area, direct, rate) { transform = it }
+                view.bind(state, area, gesture, rate, toggle) { transform = it }
             }
-            if (id != null) AdaptiveHint(state.adaptive.states[id], ready, change)
-            FloatingControls(state, transform.zoom > 1.05f, { transform = ZoomState() },
-                mode = { FilterChip(direct, { direct = !direct }, { Text(if (direct) "直触" else "触控板") }) },
+            if (id != null) key(state.current?.lifetime) { AdaptiveHint(state.adaptive.states[id], ready, change) }
+            FloatingControls(state, expanded, toggle, transform.zoom > 1.05f, { transform = ZoomState() },
+                mode = {
+                    GestureMenu(gesture) {
+                        controls.releaseInput()
+                        gesture = it
+                        session.gestureMode = it
+                    }
+                },
                 layout = { if (id != null && viewport != null) LayoutMenu(state.adaptive, id, ready, change) },
-                preferences = { if (!direct) Sensitivity(rate) { rate = it } })
+                preferences = { if (gesture == GestureMode.TRACKPAD) Sensitivity(rate) { rate = it } })
         }
     }
 
     @Composable
     private fun BoxScope.FloatingControls(
         state: RemoteState,
+        expanded: Boolean,
+        toggle: () -> Unit,
         zoomed: Boolean,
         resetZoom: () -> Unit,
         mode: @Composable () -> Unit,
         layout: @Composable () -> Unit,
         preferences: @Composable () -> Unit,
     ) {
-        var expanded by rememberSaveable { mutableStateOf(false) }
-        var more by rememberSaveable { mutableStateOf(false) }
         var landscape by remember { mutableStateOf(requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) }
         val top = if (state.message == null && state.notice == null) 8.dp else 64.dp
         Surface(Modifier.align(Alignment.TopEnd).padding(top = top, end = 8.dp, start = 8.dp).widthIn(max = 760.dp),
@@ -123,7 +131,7 @@ internal class RemoteWindowActivity : SessionActivity() {
             contentColor = Color.White) {
             if (!expanded) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton({ expanded = true }, contentPadding = PaddingValues(horizontal = 14.dp)) {
+                    TextButton(toggle, contentPadding = PaddingValues(horizontal = 14.dp)) {
                         val status = if (state.canInput) Color(0xFF69E1BE) else Color(0xFFFFC470)
                         Box(Modifier.size(7.dp).background(status, CircleShape))
                         Spacer(Modifier.width(7.dp))
@@ -133,9 +141,10 @@ internal class RemoteWindowActivity : SessionActivity() {
                         contentPadding = PaddingValues(0.dp)) { Text("1×") }
                 }
             } else {
+                var more by rememberSaveable { mutableStateOf(false) }
                 Column(Modifier.padding(horizontal = 4.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton({ expanded = false; more = false }) { Text("收起") }
+                        TextButton(toggle) { Text("收起") }
                         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                             verticalAlignment = Alignment.CenterVertically) {
                             mode()
@@ -224,9 +233,31 @@ internal class RemoteWindowActivity : SessionActivity() {
     override fun onKeyUp(keyCode: Int, event: KeyEvent) =
         (::controls.isInitialized && controls.hardware(event)) || super.onKeyUp(keyCode, event)
 
+    override fun leave() {
+        if (::controls.isInitialized) controls.releaseInput()
+        super.leave()
+    }
+
     override fun onPause() {
         if (::controls.isInitialized) controls.releaseInput()
         super.onPause()
+    }
+}
+
+@Composable
+private fun GestureMenu(gesture: GestureMode, select: (GestureMode) -> Unit) {
+    var show by remember { mutableStateOf(false) }
+    Box {
+        FilterChip(show, { show = true }, { Text(gesture.label) })
+        DropdownMenu(show, { show = false }) {
+            GestureMode.entries.forEach { mode ->
+                DropdownMenuItem(text = { Text(if (mode == gesture) "✓ ${mode.label}" else mode.label) },
+                    onClick = {
+                        show = false
+                        if (mode != gesture) select(mode)
+                    })
+            }
+        }
     }
 }
 
