@@ -36,6 +36,7 @@ function mount(props) {
     timers: () => all(root).filter(node => node.props?.role === "timer").map(node => node.text),
     text: () => all(root).map(node => node.text ?? "").join(" "),
     button: text => all(root).find(node => node.tag === "button" && node.text === text),
+    touch: () => all(root).find(node => node.props?.role === "switch"),
     hint: () => all(root).find(node => node.props?.role === "status")?.text,
     close: () => app.unmount(),
   };
@@ -65,6 +66,7 @@ test("the workbench offers, accepts and ends only the selected device's display 
     await settle();
     const button = source.button("将本机桌面扩展到此设备");
     assert.equal(button.props.disabled, false);
+    assert.equal(source.touch(), undefined, "legacy node has no touch command");
     await button.props.onClick(); await settle();
     assert.match(source.hint(), /等待对方/);
     await source.button("取消邀请").props.onClick(); await settle();
@@ -74,6 +76,7 @@ test("the workbench offers, accepts and ends only the selected device's display 
   const receiver = mount({ endpoint, peers, canProvide: false, canReceive: true });
   try {
     await settle();
+    assert.equal(receiver.touch(), undefined);
     await receiver.button("接受并用本机显示").props.onClick(); await settle();
     await receiver.button("退出副屏").props.onClick(); await settle();
     assert.match(receiver.hint(), /对方发起扩展后/);
@@ -97,6 +100,100 @@ function fakeClock(t) {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   return async ms => { time += ms; t.mock.timers.tick(ms); await settle(); };
 }
+
+test("source touch is opt-in per peer and can change before and after display attachment", async t => {
+  const advance = fakeClock(t);
+  const idle = { state: "idle", offer: null, allow_input: false };
+  let local = idle;
+  const actions = [];
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_status") {
+      return { local: { ...local }, remote: { receive: true, allow_input: true }, receiving: null };
+    }
+    actions.push(args);
+    if (args.action === "offer") local = { state: "pending", offer: "one", pending_ms: 120000, allow_input: args.allowInput };
+    if (args.action === "set_input") local = { ...local, allow_input: args.allowInput };
+    if (args.action === "stop") local = idle;
+  };
+  const endpoint = { peerId: peerA.id };
+  const view = mount({ endpoint, peers: [peerA, peerB], canProvide: true, canReceive: false });
+  async function change(checked) {
+    await view.touch().props.onChange({ target: { checked } });
+    await settle();
+  }
+  try {
+    await settle();
+    assert.match(view.text(), /允许副屏触控点击与滚动/);
+    assert.equal(view.touch().props.checked, false, "remote status cannot enable touch");
+    await change(true);
+    await advance(4000);
+    assert.equal(view.touch().props.checked, true, "idle poll preserves the draft");
+    view.state.endpoint = { peerId: peerB.id }; await settle();
+    assert.equal(view.touch().props.checked, false);
+    view.state.endpoint = endpoint; await settle();
+    assert.equal(view.touch().props.checked, false);
+    await change(true);
+    assert.deepEqual(actions, []);
+    await view.button("将本机桌面扩展到此设备").props.onClick(); await settle();
+    assert.equal(view.touch().props.checked, true);
+    assert.match(view.text(), /已允许触控/);
+    await change(false);
+    assert.match(view.text(), /仅显示画面/);
+    local = { state: "active", offer: "one", allow_input: false, width: 2560, height: 1600,
+      scale: 2, logical_width: 1280, logical_height: 800 };
+    await advance(1500);
+    assert.match(view.text(), /2560 × 1600 · HiDPI 2×（逻辑尺寸 1280 × 800）/);
+    await change(true);
+    assert.equal(view.touch().props.checked, true);
+    local = { ...local, scale: 1, allow_input: false };
+    await advance(4000);
+    assert.equal(view.touch().props.checked, false);
+    assert.match(view.text(), /2560 × 1600 · 1×/);
+    assert.doesNotMatch(view.text(), /HiDPI/);
+    await change(true);
+    await view.button("结束屏幕扩展").props.onClick(); await settle();
+    assert.equal(view.touch().props.checked, false, "new invitation cannot inherit a grant");
+    await view.button("将本机桌面扩展到此设备").props.onClick(); await settle();
+    assert.deepEqual(actions, [
+      { endpoint, action: "offer", offer: null, allowInput: true },
+      { endpoint, action: "set_input", offer: "one", allowInput: false },
+      { endpoint, action: "set_input", offer: "one", allowInput: true },
+      { endpoint, action: "set_input", offer: "one", allowInput: true },
+      { endpoint, action: "stop", offer: "one" },
+      { endpoint, action: "offer", offer: null, allowInput: false },
+    ]);
+  } finally { view.close(); }
+});
+
+test("denied source input keeps the acknowledged switch and the ongoing view-only session", async () => {
+  const waiting = Promise.withResolvers();
+  const actions = [];
+  const endpoint = { peerId: peerA.id };
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_status") {
+      return { local: { state: "active", offer: "one", allow_input: false }, remote: null, receiving: null };
+    }
+    actions.push(args);
+    return waiting.promise;
+  };
+  const view = mount({ endpoint, canProvide: true, canReceive: false });
+  try {
+    await settle();
+    const target = { checked: true };
+    const pending = view.touch().props.onChange({ target });
+    await settle();
+    assert.equal(target.checked, false);
+    assert.equal(view.touch().props.disabled, true);
+    await view.touch().props.onChange({ target: { checked: true } });
+    waiting.reject("开启副屏触控需要辅助功能权限。");
+    await pending; await settle();
+    assert.match(view.text(), /辅助功能权限/);
+    assert.match(view.text(), /仅显示画面/);
+    assert.equal(view.touch().props.checked, false);
+    assert.equal(view.button("结束屏幕扩展").props.disabled, false);
+    assert.deepEqual(actions, [{ endpoint, action: "set_input", offer: "one", allowInput: true }]);
+  } finally { view.close(); }
+});
 
 test("a connected peer can lose video and resume without losing the exit button", async t => {
   const advance = fakeClock(t);

@@ -8,17 +8,19 @@ const props = withDefaults(defineProps<{
   endpoint: Endpoint; canProvide: boolean; canReceive: boolean; peers?: Peer[]; showCard?: boolean;
 }>(), { peers: () => [], showCard: true });
 const emit = defineEmits<{ attention: [] }>();
-type Offer = { offer: string | null; pending_ms?: number };
+type Offer = { offer: string | null; pending_ms?: number; allow_input?: boolean };
+type Mode = { width?: number; height?: number; scale?: 1 | 2; logical_width?: number; logical_height?: number };
 type Status = {
-  local: (Offer & { state: "idle" | "busy" | "pending" | "connecting" | "active" | "reconnecting" }) | null;
+  local: (Offer & Mode & { state: "idle" | "busy" | "pending" | "connecting" | "active" | "reconnecting" }) | null;
   remote: (Offer & { source: boolean; receive: boolean }) | null;
   receiving: string | null;
   receiver_state?: "connecting" | "active" | "reconnecting";
 };
-type Action = "offer" | "stop" | "accept" | "detach";
+type Action = "offer" | "set_input" | "stop" | "accept" | "detach";
 type Entry = {
   id: string; status?: Status; revision: number; timer?: ReturnType<typeof setTimeout>;
   sending?: boolean; localUntil?: number; remoteUntil?: number; expired?: boolean;
+  draftTouch?: boolean;
   noticed?: string; collapsed?: string; actionError?: string; statusError?: string;
 };
 
@@ -73,6 +75,23 @@ watch(invitations, list => {
 const status = computed(() => selected.value?.status);
 const localOffer = computed(() => status.value?.local?.offer);
 const pending = computed(() => status.value?.local?.state === "pending");
+const showTouch = computed(() => {
+  const local = status.value?.local;
+  return props.canProvide && typeof local?.allow_input === "boolean" &&
+    (!!local.offer || (local.state === "idle" && status.value?.remote?.receive));
+});
+const touchEnabled = computed(() => localOffer.value
+  ? status.value?.local?.allow_input === true
+  : selected.value?.draftTouch === true);
+const displayMode = computed(() => {
+  const local = status.value?.local;
+  if (!local?.offer || !local.width || !local.height) return "";
+  const pixels = `${local.width} × ${local.height}`;
+  if (local.scale !== 2) return local.scale === 1 ? `${pixels} · 1×` : pixels;
+  const logical = local.logical_width && local.logical_height
+    ? `（逻辑尺寸 ${local.logical_width} × ${local.logical_height}）` : "";
+  return `${pixels} · HiDPI 2×${logical}`;
+});
 const hint = computed(() => {
   const current = receiver.value;
   if (current) {
@@ -161,7 +180,10 @@ async function refresh(entry: Entry) {
     if (value.receiving && receiver.value?.offer !== value.receiving) bindReceiver(entry, value.receiving);
     if (value.receiving === null && receiver.value?.entry === entry) releaseReceiver(entry);
     now.value = performance.now();
-    if (entry.status?.remote?.offer !== value.remote?.offer) entry.actionError = "";
+    if (entry.status?.remote?.offer !== value.remote?.offer || entry.status?.local?.offer !== value.local?.offer) {
+      entry.actionError = "";
+    }
+    if (value.local?.state !== "idle" || typeof value.local.allow_input !== "boolean") entry.draftTouch = false;
     if (value.local?.state === "idle" && entry.localUntil != null) entry.expired = entry.localUntil <= now.value;
     if (value.local?.offer) entry.expired = false;
     // Preserve ownership across a transient status failure until the source
@@ -224,8 +246,25 @@ onUnmounted(() => {
   clearInterval(clock);
 });
 
-async function act(entry: Entry, action: Action, offer?: string | null) {
+function changeTouch(entry: Entry, event: Event) {
+  const input = event.target as HTMLInputElement;
+  const allow = input.checked;
+  // Keep the last acknowledged grant visible until the local node confirms.
+  input.checked = touchEnabled.value;
+  if (working.value || entry !== selected.value || !showTouch.value) return;
+  if (localOffer.value) return act(entry, "set_input", localOffer.value, allow);
+  entry.draftTouch = allow;
+  entry.actionError = "";
+}
+
+async function act(entry: Entry, action: Action, offer?: string | null, allowInput?: boolean) {
   if (working.value || entries.get(entry.id) !== entry) return;
+  const local = entry.status?.local;
+  if (action === "offer") {
+    if (!props.canProvide || local?.state !== "idle" || entry.sending) return;
+    if (typeof local.allow_input === "boolean") allowInput = entry.draftTouch === true;
+  }
+  if (action === "set_input" && (!offer || local?.offer !== offer || allowInput == null)) return;
   if (action === "detach" && (receiver.value?.entry !== entry || receiver.value.offer !== offer)) return;
   if (action === "accept") {
     if (!offer || !invitations.value.some(item => item.entry === entry && item.offer === offer) ||
@@ -239,8 +278,15 @@ async function act(entry: Entry, action: Action, offer?: string | null) {
   cancelPoll(entry);
   entry.actionError = "";
   try {
-    await invoke("display_extension_action", { endpoint: { peerId: entry.id }, action, offer: offer ?? null });
-    if (action === "offer") entry.sending = true;
+    await invoke("display_extension_action", {
+      endpoint: { peerId: entry.id }, action, offer: offer ?? null,
+      ...(allowInput == null ? {} : { allowInput }),
+    });
+    if (action === "offer") {
+      entry.sending = true;
+      entry.draftTouch = false;
+    }
+    if (action === "set_input" && local && local.offer === offer) local.allow_input = allowInput;
     if (action === "stop") entry.localUntil = undefined;
   } catch (e) {
     if (action === "accept" || action === "detach") {
@@ -264,7 +310,16 @@ async function act(entry: Entry, action: Action, offer?: string | null) {
     <template v-else-if="selected">
       <span v-if="pending && selected.localUntil != null" class="extension-time" role="timer">剩余 {{ remaining(selected.localUntil) }}</span>
       <button v-if="localOffer" :disabled="working" @click="act(selected, 'stop', localOffer)">{{ pending ? "取消邀请" : "结束屏幕扩展" }}</button>
-      <button v-else-if="canProvide" :disabled="working || !status?.remote?.receive || status?.local?.state !== 'idle'" @click="act(selected, 'offer')">{{ selected.expired ? "重新发送邀请" : "将本机桌面扩展到此设备" }}</button>
+      <button v-else-if="canProvide" :disabled="working || !!selected.sending || !status?.remote?.receive || status?.local?.state !== 'idle'" @click="act(selected, 'offer')">{{ selected.expired ? "重新发送邀请" : "将本机桌面扩展到此设备" }}</button>
+      <div v-if="showTouch || displayMode" class="extension-options">
+        <label v-if="showTouch" class="extension-touch">
+          <input type="checkbox" role="switch" :checked="touchEnabled" :aria-checked="touchEnabled"
+            :disabled="working || (!!selected.sending && !localOffer)" @change="changeTouch(selected, $event)" />
+          允许副屏触控点击与滚动
+          <span v-if="localOffer" aria-hidden="true">{{ touchEnabled ? "已允许触控" : "仅显示画面" }}</span>
+        </label>
+        <span v-if="displayMode">{{ displayMode }}</span>
+      </div>
       <p v-if="selected.actionError || selected.statusError" class="hint" role="alert">{{ selected.actionError || selected.statusError }}</p>
     </template>
   </section>

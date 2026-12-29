@@ -225,6 +225,22 @@ footer { display: flex; justify-content: space-between; gap: 16px; margin-top: 2
 .screen-extension { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
 .screen-extension .quick-action-heading { flex: 1 1 250px; min-width: 0; overflow-wrap: anywhere; }
 .screen-extension > button { padding: 6px 10px; font-size: 12px; }
+.extension-options {
+  display: flex; flex: 1 0 100%; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 6px 12px; padding-top: 10px; border-top: 1px solid var(--border);
+}
+.extension-options span { font-size: 11px; font-weight: 400; color: var(--muted); }
+.extension-touch { display: flex; align-items: center; gap: 8px; color: var(--text); cursor: pointer; }
+.extension-touch input {
+  appearance: none; flex: 0 0 30px; width: 30px; height: 18px; margin: 0; padding: 2px;
+  border: 0; border-radius: 10px; background: var(--control-border); cursor: pointer;
+}
+.extension-touch input::before {
+  content: ""; display: block; width: 14px; height: 14px; border-radius: 50%; background: white;
+}
+.extension-touch input:checked { background: var(--accent); }
+.extension-touch input:checked::before { transform: translateX(12px); }
+.extension-touch input:disabled { opacity: .5; cursor: wait; }
 .screen-extension [role="alert"], .extension-invite [role="alert"] { flex-basis: 100%; color: var(--danger); }
 .extension-time { color: var(--accent); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .extension-invitations {
