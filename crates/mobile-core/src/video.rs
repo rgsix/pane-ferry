@@ -86,8 +86,10 @@ pub(crate) fn validate(
         "invalid_video"
     );
     let previous = previous.filter(|old| old.id == id);
-    let mut sps = None;
-    let mut pps = None;
+    let mut sps_ids = [false; 32];
+    let mut has_sps = false;
+    let mut pps_ids = [false; 256];
+    let mut has_pps = false;
     let mut slice = None;
     let mut rest = bytes;
     let mut count = 0;
@@ -107,18 +109,24 @@ pub(crate) fn validate(
         ensure!(unit.len() >= 2 && unit[0] & 0x80 == 0, "invalid_video");
         match unit[0] & 31 {
             7 => {
-                ensure!(
-                    slice.is_none() && pps.is_none() && unit.len() <= 4096,
-                    "invalid_video"
-                );
-                sps = Some(check_sps(&unit[1..], width, height)?);
+                // Hardware encoders (e.g. Media Foundation / QuickSync) may repeat
+                // valid parameter sets before the first slice of a keyframe.
+                ensure!(slice.is_none() && unit.len() <= 4096, "invalid_video");
+                let seq = check_sps(&unit[1..], width, height)?;
+                sps_ids[seq as usize] = true;
+                has_sps = true;
             }
             8 => {
                 ensure!(slice.is_none() && unit.len() <= 4096, "invalid_video");
                 let mut bits = Bits::new(&unit[1..]);
                 let picture = bits.ue()?;
-                ensure!(picture <= 255 && Some(bits.ue()?) == sps, "invalid_video");
-                pps = Some(picture);
+                let seq = bits.ue()?;
+                ensure!(
+                    picture <= 255 && seq <= 31 && sps_ids[seq as usize],
+                    "invalid_video"
+                );
+                pps_ids[picture as usize] = true;
+                has_pps = true;
             }
             kind @ (1 | 5) => {
                 ensure!((kind == 5) == key, "invalid_video");
@@ -126,12 +134,12 @@ pub(crate) fn validate(
                 let _first_mb = bits.ue()?;
                 let ty = bits.ue()?;
                 let picture = bits.ue()?;
-                ensure!(
-                    ty <= 9
-                        && (!key || ty % 5 == 2)
-                        && Some(picture) == pps.or_else(|| previous.map(|s| s.pps)),
-                    "invalid_video"
-                );
+                let pps_ok = if has_pps {
+                    picture <= 255 && pps_ids[picture as usize]
+                } else {
+                    previous.is_some_and(|s| s.pps == picture)
+                };
+                ensure!(ty <= 9 && (!key || ty % 5 == 2) && pps_ok, "invalid_video");
                 slice = Some(picture);
             }
             6 | 9..=12 => {} // SEI, access-unit delimiter and padding/end markers
@@ -139,8 +147,7 @@ pub(crate) fn validate(
         }
     }
     ensure!(
-        (previous.is_some() && sps.is_none() && pps.is_none())
-            || (key && sps.is_some() && pps.is_some()),
+        (previous.is_some() && !has_sps && !has_pps) || (key && has_sps && has_pps),
         "invalid_video"
     );
     Ok(Stream {
@@ -358,6 +365,38 @@ mod tests {
         meta["encoded_width"] = json!(32);
         meta["color"] = json!("444-atlas-v2");
         assert!(validate(&meta, &packet, window, None).is_err());
+
+        // Windows Media Foundation / QuickSync IDR layout: repeated SPS+PPS around AUD + multi-slice.
+        let win_window = Geometry {
+            window_id: 1,
+            geometry_revision: 1,
+            width: 1920,
+            height: 1080,
+            visible: true,
+        };
+        let win_meta = json!({"version":1,"codec":"h264","window_id":1,"geometry_revision":1,
+            "width":1920,"height":1080,"encoded_width":1920,"encoded_height":1080,"stream_id":2,"key_frame":true});
+        let win_sps: [u8; 27] = [
+            0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 0xe0, 0x22, 0x00,
+            0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0xf0, 0x1b, 0x41, 0x10, 0x8d,
+        ];
+        let mut win_idr = Vec::new();
+        win_idr.extend([0, 0, 0, 1]);
+        win_idr.extend(win_sps);
+        win_idr.extend([0x40, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x30]);
+        win_idr.extend([0, 0, 0, 1, 0x09, 0x10]);
+        win_idr.extend([0, 0, 0, 1]);
+        win_idr.extend(win_sps);
+        win_idr.extend([0x40, 0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x30]);
+        win_idr.extend([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x0a]);
+        win_idr.extend([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x0a]);
+        assert!(validate(&win_meta, &win_idr, win_window, None).is_ok());
+        // Parameter set appearing after an IDR slice must still be rejected.
+        let mut trailing_sps = win_idr.clone();
+        trailing_sps.extend([0, 0, 0, 1]);
+        trailing_sps.extend(win_sps);
+        trailing_sps.push(0x40);
+        assert!(validate(&win_meta, &trailing_sps, win_window, None).is_err());
     }
 
     #[test]

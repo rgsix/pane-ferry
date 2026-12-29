@@ -604,7 +604,7 @@ impl Encoder {
                     "first frame must be an IDR"
                 );
                 let mut data = Vec::new();
-                if key {
+                if key && !(has_nal(&bytes, 7) && has_nal(&bytes, 8)) {
                     let output_type = self.transform.GetOutputCurrentType(0)?;
                     if let Ok(length) = output_type.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) {
                         ensure!(length < 65536, "invalid H264 header");
