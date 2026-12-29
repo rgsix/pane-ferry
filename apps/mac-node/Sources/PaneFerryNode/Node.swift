@@ -22,12 +22,34 @@ private func wireUInt32(_ value: Any?) -> UInt32? {
     return UInt32(number.stringValue)
 }
 
+// Pointer events already carry an exact receiving-window header, including
+// during drags. Avoid AX round trips on each motion and button release.
+@MainActor func focusApplicationInput(_ type: String, _ request: [String:Any], mode: LaunchMode,
+                                     alreadyActive: Bool, withinProcess: () throws -> Void,
+                                     foreground: () async throws -> Void) async throws {
+    let button = request["button"] as? Int ?? 0
+    let pressed = wireBoolean(request["pressed"]) == true
+    let pointerDown = type == "input.pointer" && pressed && button != 0
+    let needsFocus = type == "window.focus" || type.hasPrefix("clipboard.") ||
+        (type == "input.key.logical" && pressed) || type == "input.text.commit"
+    if mode == .isolated {
+        if type == "window.focus" && wireBoolean(request["activate"]) == true {
+            try await foreground()
+        } else if needsFocus || pointerDown {
+            try withinProcess()
+        }
+    } else if needsFocus || (pointerDown && (!(4...7).contains(button) || !alreadyActive)) {
+        try await foreground()
+    }
+}
+
 final class Client {
     let id=UUID(),wire:Wire,local:Bool
     let rate=VideoRateController()
     var extensionOnly = false
     var adaptiveRequested = false
     weak var adaptive: AdaptiveWindows?
+    weak var isolation: ConcurrentIsolation?
     @MainActor func adaptiveState(_ state: AdaptiveState, id: UInt32, session: String) {
         guard adaptiveRequested, self.session?.id == session, self.session?.controller == self.id else { return }
         wire.send(["type":"window.adaptive.state", "window_id":id, "state":state.rawValue], session:session)
@@ -38,9 +60,10 @@ final class Client {
         for capture in captures.values { capture.stop() }
         captures.removeAll()
         if let session, session.controller == id {
-            adaptive?.disconnect(session.id, grace: grace)
             session.release()
             session.controller = nil
+            adaptive?.disconnect(session.id, grace:grace)
+            isolation?.disconnect(session.id, grace:grace)
         }
         adaptiveRequested = false
         session = nil
@@ -49,6 +72,7 @@ final class Client {
 @MainActor final class Node: NSObject, NSApplicationDelegate {
     let publisher:Publisher
     let adaptive: AdaptiveWindows
+    let isolation: ConcurrentIsolation
     private let icons = AppIconCache()
     let desktopSystem: DesktopSystem
     let screenExtension: ScreenExtension
@@ -69,11 +93,36 @@ final class Client {
         instanceLock=open(directory.appendingPathComponent(".service.lock").path,O_RDWR|O_CREAT|O_NOFOLLOW,0o600)
         guard instanceLock>=0,flock(instanceLock,LOCK_EX|LOCK_NB)==0 else { throw NodeError.invalid_request }
         publisher=try Publisher(directory:directory)
-        adaptive=try AdaptiveWindows(directory:directory)
+        adaptive = try AdaptiveWindows(directory:directory, recoveryScreen:self.desktopSystem.recoveryScreen,
+                                       resolve:self.desktopSystem.resolveWindow)
+        isolation = ConcurrentIsolation(directory:directory, system:self.desktopSystem, windows:adaptive)
         super.init()
+        isolation.onEnd = { [weak self] id in
+            guard let self, let session = self.publisher.sessions[id] else { return }
+            self.publisher.retire(id)
+            guard let owner = session.controller, let client = self.clients[owner], client.session === session else { return }
+            client.detach()
+            client.wire.send(["type":"session.exited"], session:id)
+            client.wire.flushAndFinish()
+        }
     }
     func applicationWillTerminate(_ notification: Notification) {
+        releaseWindows()
+    }
+    func releaseWindows() {
+        isolation.reclaim()
         adaptive.releaseAll()
+    }
+    private var capabilities: [String] {
+        var values = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos",
+                      "input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list",
+                      "app.discovery","window.list","window.adaptive.v1","desktop.list","desktop.start"]
+        if ScreenExtension.available {
+            values += ["display.extension.source.v1", "display.extension.feedback.v1", "display.extension.resume.v1",
+                       "display.extension.mode.v1", "display.extension.touch.v1"]
+        }
+        if isolation.offered { values += ["app.launch_mode", "window.concurrent.v1"] }
+        return values
     }
     func applicationDidFinishLaunching(_ notification:Notification) {
         do { try listen("node.sock",local:false);try listen("management.sock",local:true) }
@@ -103,12 +152,7 @@ final class Client {
                 DispatchQueue.global().async {
                     do {
                         guard let hello=try wire.read(),hello["type"] as? String == "hello",hello.count==2 else { throw NodeError.invalid_request }
-                        var capabilities = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos","input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list","app.discovery","window.list","window.adaptive.v1","desktop.list","desktop.start"]
-                        if ScreenExtension.available {
-                            capabilities += ["display.extension.source.v1", "display.extension.feedback.v1",
-                                             "display.extension.resume.v1", "display.extension.mode.v1",
-                                             "display.extension.touch.v1"]
-                        }
+                        let capabilities = DispatchQueue.main.sync { node.capabilities }
                         wire.send(["type":"hello","capabilities":capabilities,"video_max_fps":90])
                         while let request=try wire.read() {
                             let finished=DispatchSemaphore(value:0)
@@ -143,7 +187,7 @@ final class Client {
     }
     private func stop(_ client: Client) throws {
         // An incoming session may have started since the launcher's node.info.
-        guard localSessionCount == 0 else { throw NodeError.session_controlled }
+        guard localSessionCount == 0, !isolation.busy else { throw NodeError.session_controlled }
         stopping = true
         timer?.invalidate()
         screenExtension.stop()
@@ -159,7 +203,7 @@ final class Client {
         listeners.removeAll()
         client.wire.send(["type":"node.stopping"])
         client.wire.flushAndFinish()
-        adaptive.releaseAll()
+        releaseWindows()
         close(instanceLock)
         terminate()
     }
@@ -168,6 +212,8 @@ final class Client {
     }
     func checkSessions() {
         screenExtension.maintain()
+        if publisher.sharing { isolation.maintain() }
+        else if isolation.busy { isolation.reclaim() }
         adaptive.expire()
         for client in clients.values {
             guard let session=client.session else { continue }
@@ -253,9 +299,14 @@ final class Client {
         guard session.valid() else { throw NodeError.session_exited }
         guard session.controller==nil else { throw NodeError.session_controlled }
         guard client.session==nil,client.video else { throw NodeError.invalid_request }
-        guard desktopSystem.recording else { throw NodeError.screen_recording_required }
+        try desktopSystem.ensureView()
+        if let app = session as? PublishedApplication {
+            guard !isolation.moving.contains(app.target.window.windowID) else { throw NodeError.session_controlled }
+            if app.launchMode == .isolated { try isolation.resume(session.id) }
+        }
         session.controller=client.id;client.session=session
         client.adaptive = adaptive
+        client.isolation = isolation
         adaptive.resume(session.id)
         client.attaching=true;defer { client.attaching=false }
         do {
@@ -270,7 +321,7 @@ final class Client {
             for member in session.windows.values where member.valid() && member.measuredFrame != member.lastFrame {
                 measure(member, session)
             }
-            if snapshot { client.wire.send(["type":"session.snapshot","windows":session.metadata],session:session.id) }
+            if snapshot { client.wire.send(["type":"session.snapshot","launch_mode":session.launchMode.rawValue,"windows":session.metadata],session:session.id) }
             else { for metadata in session.metadata { client.wire.send(metadata,session:session.id) } }
             try await startCapture(session.root,session,client)
             for member in Array(session.windows.values) where member !== session.root {
@@ -281,7 +332,7 @@ final class Client {
         } catch { client.detach();throw error }
     }
     func focusForInput(_ session:PublishedApplication,_ member:PublishedWindow,_ client:Client) async throws {
-        let activation=try member.focus()
+        let activation = try member.focus(allowRootFallback:session.launchMode == .desktop)
         for _ in 0..<30 {
             guard owns(session,client),session.member(member.target.window.windowID)===member else { throw NodeError.window_unavailable }
             try member.ensureInput()
@@ -306,6 +357,18 @@ final class Client {
         try await client.captures[id]?.update(width:member.width, height:member.height, revision:member.revision)
     }
 
+    private func nodeInfo(_ client: Client) -> [String:Any] {
+        var info = publisher.info()
+        info["display_extension_source"] = ScreenExtension.available
+        if client.local {
+            info["bundle_path"] = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
+            info["pid"] = Int(ProcessInfo.processInfo.processIdentifier)
+            info["session_count"] = localSessionCount
+            isolation.addInfo(to:&info)
+        }
+        return info
+    }
+
     func handle(_ request:[String:Any],_ client:Client) async throws {
         guard let type=request["type"] as? String else { throw NodeError.invalid_request }
         if type == "local.binary_frame.enable" {
@@ -321,14 +384,25 @@ final class Client {
             "display.extension.attach":["peer_id","offer","receiver_id","attempt","width","height","scale"],
             "display.extension.release":["peer_id","offer","receiver_id"],
             "node.info":[],"node.shutdown":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":[],"session.list":[],
+            "isolation.set":["enabled"],"isolation.reclaim":[],
             "desktop.list":[], "desktop.start":["monitor_id","request_id"],
             "video.enable":["codec","max_fps","feedback"],"video.configure":["max_fps"],"video.feedback":["frame_id"],"video.keyframe":["window_id"],
-            "app.launch":["app_id","request_id","backend","attach","scale_factor"],"session.resume":["session_id"],"session.detach":[],
-            "window.focus":["window_id"],"window.close.request":["window_id"],"window.configure":["window_id","width","height","adaptive","force"],"window.restore":["window_id"],
+            "app.launch":["app_id","request_id","backend","attach","scale_factor","launch_mode"],"session.resume":["session_id"],"session.detach":[],
+            "window.attach":["id","request_id","isolated","attach"],
+            "window.focus":["window_id","activate"],"window.close.request":["window_id"],"window.configure":["window_id","width","height","adaptive","force"],"window.restore":["window_id"],
             "input.pointer":["window_id","x","y","button","pressed"],"input.key.logical":["window_id","key","pressed"],
             "input.text.commit":["window_id","text"],"clipboard.paste":["window_id","text"],"clipboard.copy":["window_id","request_id"],
             "clipboard.cut":["window_id","request_id"],"clipboard.inline.paste":["window_id","bundle"],"clipboard.inline.copy":["window_id","request_id","cut"]]
         guard let schema=schemas[type],Set(request.keys).subtracting(["type","version"]).isSubset(of:schema) else { throw NodeError.invalid_request }
+        for key in ["attach","isolated","activate"] where request[key] != nil && wireBoolean(request[key]) == nil {
+            throw NodeError.invalid_request
+        }
+        if type == "window.focus" {
+            guard wireUInt32(request["window_id"]) != nil else { throw NodeError.invalid_request }
+            if wireBoolean(request["activate"]) == true, client.session?.launchMode != .isolated {
+                throw NodeError.input_unsupported
+            }
+        }
         if type == "window.configure" {
             for key in ["adaptive", "force"] where request[key] != nil && wireBoolean(request[key]) == nil {
                 throw NodeError.invalid_request
@@ -390,14 +464,15 @@ final class Client {
         }
         switch type {
         case "node.info":
-            var info = publisher.info()
-            info["display_extension_source"] = ScreenExtension.available
-            if client.local {
-                info["bundle_path"] = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
-                info["pid"] = Int(ProcessInfo.processInfo.processIdentifier)
-                info["session_count"] = localSessionCount
-            }
-            client.wire.send(info)
+            client.wire.send(nodeInfo(client))
+        case "isolation.set":
+            guard client.local, let enabled = wireBoolean(request["enabled"]) else { throw NodeError.invalid_request }
+            try isolation.setEnabled(enabled)
+            client.wire.send(nodeInfo(client))
+        case "isolation.reclaim":
+            guard client.local else { throw NodeError.invalid_request }
+            isolation.reclaim()
+            client.wire.send(nodeInfo(client))
         case "node.shutdown":
             guard client.local else { throw NodeError.invalid_request }
             try stop(client)
@@ -405,16 +480,21 @@ final class Client {
             guard client.local else { throw NodeError.invalid_request }
             _ = CGRequestScreenCaptureAccess()
             _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary)
-            client.wire.send(publisher.info())
+            client.wire.send(nodeInfo(client))
         case "sharing.set":
-            guard client.local,let enabled=request["enabled"] as? Bool else { throw NodeError.invalid_request }
+            guard client.local,let enabled=wireBoolean(request["enabled"]) else { throw NodeError.invalid_request }
             try savePrivate(["enabled":enabled],to:publisher.directory.appendingPathComponent("sharing.json"));publisher.sharing=enabled
-            if !enabled { screenExtension.stop() }
-            checkSessions();client.wire.send(publisher.info())
+            if !enabled {
+                screenExtension.stop()
+                isolation.reclaim()
+                publisher.listedWindows.removeAll()
+            }
+            checkSessions();client.wire.send(nodeInfo(client))
         case "app.list":
             guard publisher.sharing else { throw NodeError.sharing_disabled }
             publisher.apps=installedApps()
-            let apps = publisher.apps.values.sorted { ($0.name, $0.id) < ($1.name, $1.id) }.map { $0.publicValue(icons: icons) }
+            let concurrent = isolation.offered
+            let apps = publisher.apps.values.sorted { ($0.name, $0.id) < ($1.name, $1.id) }.map { $0.publicValue(icons:icons, concurrent:concurrent) }
             client.wire.send(["type":"app.list","apps":apps,"discovery_supported":true,"discovery_error":NSNull()])
         case "window.list":
             let targets=try await publisher.scan()
@@ -434,7 +514,10 @@ final class Client {
                     title: target.window.title ?? "", isOnScreen: target.window.isOnScreen, size: target.window.frame.size,
                     sessionID: session?.id, controlled: session?.controller != nil, openable: openable)
             }
-            let windows = filterDisplayableWindows(entries).prefix(128).map { $0.publicValue(icons: icons) }
+            guard publisher.sharing else { throw NodeError.sharing_disabled }
+            let listed = filterDisplayableWindows(entries).prefix(128)
+            publisher.listedWindows = Set(listed.map(\.id))
+            let windows = listed.map { $0.publicValue(icons:icons) }
             client.wire.send(["type":"window.list","windows":windows,"unavailable_reason":NSNull()])
         case "desktop.list":
             let monitors = try desktopMonitors().map(\.publicValue)
@@ -479,11 +562,23 @@ final class Client {
             if feedback.changed {
                 for capture in client.captures.values { try? await capture.updateRate() }
             }
-        case "app.launch":
-            guard let app=request["app_id"] as? String,let id=request["request_id"] as? String,request["backend"] as? String == "native" else { throw NodeError.invalid_request }
-            let session = try await publisher.launch(app, id)
-            client.wire.send(["type":"session.started","backend":"native","display":0,"scale_factor":session.root.backingScale],session:session.id)
-            if request["attach"] as? Bool != false { try await attach(session,client,snapshot:false) }
+        case "app.launch", "window.attach":
+            let windowOnly = type == "window.attach"
+            guard let app = request[windowOnly ? "id" : "app_id"] as? String, let id = request["request_id"] as? String,
+                  windowOnly ? app.hasPrefix("window-") : request["backend"] as? String == "native"
+            else { throw NodeError.invalid_request }
+            let mode: LaunchMode
+            if windowOnly { mode = wireBoolean(request["isolated"]) == true ? .isolated : .desktop }
+            else if let field = request["launch_mode"] {
+                guard let name = field as? String, let value = LaunchMode(rawValue:name) else { throw NodeError.invalid_request }
+                mode = value
+            } else { mode = .desktop }
+            let stream = wireBoolean(request["attach"]) != false
+            if mode == .isolated && stream && (!client.video || client.session != nil) { throw NodeError.invalid_request }
+            let session = try await publisher.launch(app, id, mode:mode, windowOnly:windowOnly, isolation:isolation)
+            client.wire.send(["type":"session.started","backend":"native","display":0,"scale_factor":session.root.backingScale,
+                              "launch_mode":session.launchMode.rawValue],session:session.id)
+            if stream { try await attach(session,client,snapshot:false) }
         case "session.resume":
             guard let id=request["session_id"] as? String,identifier(id),let session=publisher.sessions[id] else { throw NodeError.session_expired }
             try await attach(session,client,snapshot:true)
@@ -499,7 +594,14 @@ final class Client {
                 do {
                     guard let member = session.member(id) else { throw NodeError.window_unavailable }
                     try member.ensureInput()
-                    if let state = try adaptive.restore(session.id, id:id) {
+                    var destination: WindowScreen?
+                    if session.launchMode == .isolated {
+                        try isolation.ensureControl(session.id, frame:session.root.lastFrame)
+                        guard let screen = isolation.resizeScreen(session.id, frame:member.lastFrame)
+                        else { throw NodeError.window_unavailable }
+                        destination = screen
+                    }
+                    if let state = try adaptive.restore(session.id, id:id, within:destination) {
                         client.adaptiveState(state, id:id, session:session.id)
                         if state == .restored { try await updateWindow(member, session, client) }
                     }
@@ -529,14 +631,12 @@ final class Client {
                 throw NodeError.window_unavailable
             }
             try member.ensureInput()
-            let pointerButton = request["button"] as? Int ?? 0
-            let isScroll = type == "input.pointer" && (4...7).contains(pointerButton)
-            let alreadyActive = member.target.application.isActive || session.target.application.isActive
-            if type=="window.focus" || type.hasPrefix("clipboard.") ||
-                (type=="input.pointer" && request["pressed"] as? Bool == true && pointerButton != 0 && (!isScroll || !alreadyActive)) ||
-                (type=="input.key.logical" && request["pressed"] as? Bool == true) || type=="input.text.commit" {
-                try await focusForInput(session,member,client)
+            if session.launchMode == .isolated {
+                try isolation.ensureControl(session.id, frame:session.root.lastFrame)
             }
+            try await focusApplicationInput(type, request, mode:session.launchMode,
+                alreadyActive:member.target.application.isActive || session.target.application.isActive,
+                withinProcess:member.focusInProcess, foreground:{ try await self.focusForInput(session,member,client) })
             switch type {
             case "window.focus":break
             case "window.close.request":
@@ -549,10 +649,14 @@ final class Client {
                 else { throw NodeError.invalid_request }
                 let automatic = wireBoolean(request["adaptive"]) == true
                 if automatic { client.adaptiveRequested = true }
-                let target = try AXTarget(member, exact: automatic)
+                let target = try AXTarget(member, exact:automatic || session.launchMode == .isolated)
+                func resizeScreen(_ frame: CGRect) -> WindowScreen? {
+                    if session.launchMode == .isolated { return isolation.resizeScreen(session.id, frame:frame) }
+                    return WindowScreen.current(frame)
+                }
                 if automatic {
                     let state = try adaptive.configure(session.id, target:target, width:width, height:height,
-                                                       force:wireBoolean(request["force"]) == true, screen:WindowScreen.current)
+                                                       force:wireBoolean(request["force"]) == true, screen:resizeScreen)
                     client.adaptiveState(state, id:window, session:session.id)
                     guard state == .active else { return }
                     // AX can return before the application processes its minimum size.
@@ -563,7 +667,7 @@ final class Client {
                     }
                 } else {
                     let before = try target.read()
-                    guard !before.fullscreen, let screen = WindowScreen.current(before.frame) else { throw NodeError.input_unsupported }
+                    guard !before.fullscreen, let screen = resizeScreen(before.frame) else { throw NodeError.input_unsupported }
                     let desired = screen.fit(before.frame, width:width, height:height)
                     guard before.frame != desired else { return }
                     _ = try target.apply(desired, on:screen)
@@ -600,6 +704,8 @@ final class Client {
             try await Task.sleep(nanoseconds:80_000_000)
         case "clipboard.copy","clipboard.cut","clipboard.inline.copy":
             guard let id=request["request_id"] as? String,identifier(id) else { throw NodeError.invalid_request }
+            // Never mistake a concurrent local copy for a background reply.
+            if session.launchMode == .isolated && !copyAllowed() { throw NodeError.clipboard_copy_failed }
             let generation=NSPasteboard.general.changeCount
             try member.shortcut(type=="clipboard.cut" || request["cut"] as? Bool == true ? 7:8)
             for _ in 0..<40 {

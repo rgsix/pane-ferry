@@ -6,8 +6,10 @@ import Darwin
 
 struct PublishedApp {
     let id:String, name:String, url:URL, bundleID:String
-    @MainActor func publicValue(icons: AppIconCache) -> [String:Any] {
-        ["id":id,"name":name,"description":"Mac 本机应用","source":"desktop","icon_png":icons.png(for: url) ?? NSNull()]
+    @MainActor func publicValue(icons: AppIconCache, concurrent: Bool = false) -> [String:Any] {
+        var entry: [String:Any] = ["id":id,"name":name,"description":"Mac 本机应用","source":"desktop","icon_png":icons.png(for: url) ?? NSNull()]
+        if concurrent { entry["launch_modes"] = ["desktop","isolated"] }
+        return entry
     }
 }
 @MainActor final class AppIconCache {
@@ -432,12 +434,26 @@ final class PublishedWindow: PublishedInput {
         ) else { throw NodeError.window_unavailable }
         return windows[index]
     }
-    @discardableResult func focus() throws -> NSRunningApplication {
+    func focusInProcess() throws {
+        let target = try AXTarget(self, exact:true)
+        let owner = AXUIElementCreateApplication(target.identity.pid)
+        var focused: CFTypeRef?
+        if AXUIElementCopyAttributeValue(owner, kAXFocusedWindowAttribute as CFString, &focused) == .success,
+           let focused, CFEqual(focused, target.window) { return }
+        guard AXUIElementSetAttributeValue(owner, kAXFocusedWindowAttribute as CFString, target.window) == .success
+        else { throw NodeError.input_unsupported }
+    }
+    func focus(allowRootFallback: Bool) throws -> NSRunningApplication {
         let window=try axWindow()
+        guard allowRootFallback || axWindowID(window) == target.window.windowID else { throw NodeError.window_unavailable }
         // Accessory apps may own their own key window and Edit menu. Activating
         // only the main process makes their text shortcuts miss that responder.
-        let activation=target.application.activate(options:[]) ? target.application:rootApplication
-        if activation !== target.application { activation.activate(options:[]) }
+        var activation = target.application
+        if !activation.activate(options:[]) {
+            guard allowRootFallback, activation !== rootApplication else { throw NodeError.window_unavailable }
+            activation = rootApplication
+            activation.activate(options:[])
+        }
         let app=AXUIElementCreateApplication(target.application.processIdentifier)
         AXUIElementSetAttributeValue(app,kAXFocusedWindowAttribute as CFString,window)
         guard AXUIElementPerformAction(window,kAXRaiseAction as CFString) == .success else { throw NodeError.window_unavailable }
@@ -494,7 +510,8 @@ final class PublishedWindow: PublishedInput {
         try sendTextEvents(text) { $0.postToPid(target.application.processIdentifier) }
     }
     func shortcut(_ code:CGKeyCode) throws {
-        try ensureInput();try focus()
+        // The caller has already selected the session's focus policy.
+        try ensureInput()
         try sendCommandShortcut(code) { $0.postToPid(target.application.processIdentifier) }
     }
 }
@@ -508,12 +525,15 @@ func desktopLocked() -> Bool {
     var appID: String { get }
     var controller: UUID? { get set }
     var monitorID: String? { get }
+    var launchMode: LaunchMode { get }
     func valid() -> Bool
     func hasWindow(_ id: UInt32) -> Bool
     func release()
 }
 
 extension PublishedSession {
+    var launchMode: LaunchMode { .desktop }
+
     var listEntry: [String: Any] {
         var entry: [String: Any] = ["session_id":id, "app_id":appID, "backend":"native",
                                     "display":0, "controlled":controller != nil]
@@ -521,6 +541,8 @@ extension PublishedSession {
             entry["mode"] = "desktop"
             entry["monitor_id"] = monitorID
             entry["window_count"] = 1
+        } else {
+            entry["launch_mode"] = launchMode.rawValue
         }
         return entry
     }
@@ -529,10 +551,12 @@ extension PublishedSession {
 final class PublishedApplication: PublishedSession {
     let id=UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
     let appID:String, root:PublishedWindow
+    let launchMode: LaunchMode
     let monitorID: String? = nil
     var controller:UUID?, windows:[UInt32:PublishedWindow]
     var seen:[String:Bool], retired=Set<UInt32>()
-    init(_ target:Target,appID:String,initial:[Target]) {
+    init(_ target:Target,appID:String,initial:[Target], launchMode: LaunchMode = .desktop) {
+        self.launchMode = launchMode
         self.appID=appID;root=PublishedWindow(target)
         windows=[target.window.windowID:root]
         seen=Dictionary(uniqueKeysWithValues:initial.map{($0.id,$0.window.isOnScreen)})
@@ -555,7 +579,8 @@ final class PublishedApplication: PublishedSession {
     var sharing=false, apps=[String:PublishedApp](), targets=[String:Target]()
     private(set) var sessions = [String: PublishedSession]()
     var applications: [PublishedApplication] { sessions.values.compactMap { $0 as? PublishedApplication } }
-    private var requests = [String: (appID: String, sessionID: String)]()
+    private var requests = [String: (appID: String, mode: LaunchMode, sessionID: String)]()
+    var listedWindows = Set<String>()
     private(set) var pendingLaunches = Set<String>()
     init(directory:URL) throws {
         self.directory=directory;try privateDirectory(directory)
@@ -657,12 +682,12 @@ final class PublishedApplication: PublishedSession {
     }
     // Both launch paths share one request history and one session budget.
     // Keep tombstones so a retry cannot silently acquire a different target.
-    func priorSession<T: PublishedSession>(_ request: String, appID: String, as: T.Type) throws -> T? {
+    func priorSession<T: PublishedSession>(_ request: String, appID: String, mode: LaunchMode = .desktop, as: T.Type) throws -> T? {
         guard sharing else { throw NodeError.sharing_disabled }
         guard identifier(appID),identifier(request) else { throw NodeError.invalid_request }
         guard !pendingLaunches.contains(request) else { throw NodeError.request_id_conflict }
         if let previous = requests[request] {
-            guard previous.appID == appID else { throw NodeError.request_id_conflict }
+            guard previous.appID == appID, previous.mode == mode else { throw NodeError.request_id_conflict }
             guard let session = sessions[previous.sessionID], session.valid() else { throw NodeError.session_exited }
             guard let match = session as? T else { throw NodeError.request_id_conflict }
             return match
@@ -673,38 +698,94 @@ final class PublishedApplication: PublishedSession {
     }
     func register(_ session: PublishedSession, request: String, appID: String) {
         sessions[session.id] = session
-        requests[request] = (appID, session.id)
+        requests[request] = (appID, session.launchMode, session.id)
+    }
+    func retire(_ id: String) {
+        sessions.removeValue(forKey:id)
     }
     func retireMissingDisplays() {
         for (id, session) in sessions where session.monitorID != nil && session.controller == nil && !session.valid() {
             sessions.removeValue(forKey: id)
         }
     }
-    func launch(_ appID:String, _ request:String) async throws -> PublishedApplication {
-        if let session = try priorSession(request, appID: appID, as: PublishedApplication.self) { return session }
+    private func launchTarget(_ appID: String, mode: LaunchMode, windows: [Target]) -> Target? {
+        let candidates = windows.filter { $0.rootEligible && $0.app.id == appID }
+        let current = applications.filter { $0.valid() }
+        // A busy, unrelated window must not mask another usable root of
+        // this app. Prefer a lease in the requested mode, then a free root.
+        return candidates.first { candidate in
+            current.contains { $0.launchMode == mode && $0.target.id == candidate.id }
+        } ?? candidates.first { candidate in
+            !current.contains { $0.windows[candidate.window.windowID] != nil }
+        } ?? candidates.first
+    }
+    func launch(_ appID:String, _ request:String, mode:LaunchMode, windowOnly:Bool,
+                isolation:ConcurrentIsolation) async throws -> PublishedApplication {
+        isolation.maintain()
+        if let session = try priorSession(request, appID:appID, mode:mode, as:PublishedApplication.self) {
+            return session
+        }
+        let ticket = isolation.generation
+        if mode == .isolated { try isolation.authorize(ticket) }
         guard sessions.count + pendingLaunches.count < 16 else { throw NodeError.session_limit }
         pendingLaunches.insert(request)
         defer { pendingLaunches.remove(request) }
         var target=targets[appID]
+        if windowOnly || target != nil {
+            guard listedWindows.contains(appID), target != nil else { throw NodeError.window_unavailable }
+        }
         if target == nil {
             if apps[appID]==nil { apps=installedApps() }
             guard let app=apps[appID],!receivedApplication(app.url,app.bundleID),Bundle(url:app.url)?.bundleIdentifier==app.bundleID else { throw NodeError.app_not_approved }
-            let config=NSWorkspace.OpenConfiguration();config.activates=false
-            _ = try await NSWorkspace.shared.openApplication(at:app.url,configuration:config)
-            for _ in 0..<40 {
-                let windows=try await scan()
-                if let found=windows.first(where:{$0.app.id==appID}) { target=found;break }
-                try await Task.sleep(nanoseconds:100_000_000)
+            if mode == .isolated {
+                // Avoid a reopen event that could activate a running app.
+                target = launchTarget(appID, mode:mode, windows:try await scan())
+                try isolation.authorize(ticket)
+                guard sharing else { throw NodeError.sharing_disabled }
+            }
+            if target == nil {
+                let config=NSWorkspace.OpenConfiguration();config.activates=false
+                _ = try await NSWorkspace.shared.openApplication(at:app.url,configuration:config)
+                for _ in 0..<40 {
+                    let windows = try await scan()
+                    if let found = launchTarget(appID, mode:mode, windows:windows) { target=found;break }
+                    try await Task.sleep(nanoseconds:100_000_000)
+                }
             }
         }
         guard sharing else { throw NodeError.sharing_disabled }
-        guard let target=target else { throw NodeError.window_unavailable }
-        if let session=applications.first(where:{$0.windows[target.window.windowID]?.target.id==target.id && $0.valid()}) {
-            register(session, request: request, appID: appID)
-            return session
+        if mode == .isolated { try isolation.authorize(ticket) }
+        guard let target else { throw NodeError.window_unavailable }
+        let window = target.window.windowID
+        guard !isolation.moving.contains(window) else { throw NodeError.session_controlled }
+        let existing = applications.first { $0.windows[window]?.target.id == target.id && $0.valid() }
+        if let existing {
+            if existing.launchMode == mode {
+                register(existing, request:request, appID:appID)
+                return existing
+            }
+            // Never steal a live controller or take a grace-period isolation
+            // lease back to the desktop on an ordinary launch.
+            guard existing.controller == nil, existing.launchMode == .desktop, existing.root.target.id == target.id
+            else { throw NodeError.session_controlled }
         }
         guard target.rootEligible else { throw NodeError.window_unavailable }
-        let session=PublishedApplication(target,appID:appID,initial:Array(targets.values))
+        let session=PublishedApplication(target,appID:appID,initial:Array(targets.values), launchMode:mode)
+        guard session.valid() else { throw NodeError.window_unavailable }
+        if mode == .isolated {
+            let exact = try AXTarget(session.root, exact:true)
+            try await isolation.move(session.id, target:exact, title:target.window.title ?? "", appName:target.app.name,
+                                     ticket:ticket) {
+                self.sharing && session.valid() && existing?.controller == nil &&
+                    !self.applications.contains { $0 !== existing && $0.windows[window] != nil && $0.valid() }
+            }
+            if let existing { retire(existing.id) }
+            guard session.valid() else {
+                isolation.disconnect(session.id, grace:false)
+                throw NodeError.window_unavailable
+            }
+            session.root.measure(budget:pixelLimit)
+        }
         register(session, request: request, appID: appID)
         return session
     }

@@ -118,7 +118,8 @@ enum LaunchMode: String {
             throw error
         }
         // attach:false is a bounded handoff, never an indefinite reservation.
-        leases[session] = Lease(identity:key, title:String(title.prefix(512)), appName:String(appName.prefix(256)),
+        leases[session] = Lease(identity:key, title:String(decoding:title.utf8.prefix(512), as:UTF8.self),
+                                appName:String(decoding:appName.utf8.prefix(256), as:UTF8.self),
                                 deadline:now() + 20)
     }
 
@@ -126,6 +127,13 @@ enum LaunchMode: String {
         guard leases[session] != nil, let screen, screen.bounds.intersects(frame),
               system.physicalScreen(frame) == nil else { return nil }
         return screen
+    }
+
+    func ensureControl(_ session: String, frame: CGRect) throws {
+        guard leases[session] != nil, let screen, screen.bounds.intersects(frame) else {
+            maintain(session)
+            throw NodeError.session_exited
+        }
     }
 
     func resume(_ session: String) throws {

@@ -17,7 +17,7 @@ MainActor.assumeIsolated { do {
         let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
         source.setEventHandler {
             MainActor.assumeIsolated {
-                node.adaptive.releaseAll()
+                node.releaseWindows()
                 app.terminate(nil)
             }
         }

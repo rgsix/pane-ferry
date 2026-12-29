@@ -385,6 +385,32 @@ private func connection(local: Bool = false) -> (Client, Wire) {
     print("PASS legacy frame-only stream does not receive unexpected control messages")
 }
 
+// This probe owns the panel. Exercise real WindowServer layout without AX
+// access to any other application or a screen recording permission prompt.
+@MainActor private final class PanelSystem: DesktopSystem {
+    override var trusted: Bool { true }
+    override var recording: Bool { true }
+}
+
+@MainActor private final class PanelTarget: AdaptiveTarget {
+    let panel: NSPanel
+    let identity: WindowIdentity
+    init(_ panel: NSPanel) {
+        self.panel = panel
+        identity = WindowIdentity(pid:getpid(), started:ProcessIdentity.read(getpid())!.identity.started,
+                                  bundle_id:"test.panel", window_id:UInt32(panel.windowNumber))
+    }
+    func flipped(_ frame: CGRect) -> CGRect {
+        CGRect(x:frame.minX, y:CGDisplayBounds(CGMainDisplayID()).height - frame.maxY,
+               width:frame.width, height:frame.height)
+    }
+    func read() -> (frame: CGRect, fullscreen: Bool) { (flipped(panel.frame), false) }
+    func apply(_ frame: CGRect, on screen: WindowScreen?) -> CGRect {
+        panel.setFrame(flipped(frame), display:true)
+        return read().frame
+    }
+}
+
 @MainActor private func checkWindowServer() async throws {
     func active() -> Set<CGDirectDisplayID> {
         var list = [CGDirectDisplayID](repeating: 0, count: 64), count: UInt32 = 0
@@ -415,20 +441,41 @@ private func connection(local: Bool = false) -> (Client, Wire) {
     panel.setFrameOrigin(NSPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY))
     panel.orderFront(nil)
     precondition(panel.screen == screen)
-    panel.close()
-    let system = DesktopSystem()
-    var isolation = system.makeIsolation()
-    guard let isolatedID = isolation?.displayID else { throw NodeError.display_extension_unavailable }
-    _ = try await isolation!.waitForMode { true }
+    panel.orderOut(nil)
+    let system = PanelSystem(), target = PanelTarget(panel)
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try privateDirectory(dir)
+    defer { try? FileManager.default.removeItem(at:dir) }
+    let windows = try AdaptiveWindows(directory:dir, resolve:{ $0 == target.identity ? target : nil })
+    let isolation = ConcurrentIsolation(directory:dir, system:system, windows:windows)
+    try isolation.setEnabled(true)
+    guard let physical = WindowScreen.screens().first(where:{ $0.physical }) else {
+        throw NodeError.desktop_monitor_unavailable
+    }
+    let original = target.apply(CGRect(x:physical.visible.midX - 240, y:physical.visible.midY - 160,
+                                       width:480, height:320), on:physical)
+    try await isolation.move("fixture", target:target, title:"Panel", appName:"Fixture",
+                             ticket:isolation.generation, allowed:{ true })
+    guard let isolatedID = system.isolationID else { throw NodeError.display_extension_unavailable }
+    panel.orderFront(nil)
+    precondition(CGDisplayBounds(isolatedID).contains(target.read().frame))
+    let resized = try windows.configure("fixture", target:target, width:360, height:520, force:false,
+                                        screen:{ isolation.resizeScreen("fixture", frame:$0) })
+    precondition(resized == .active && target.read().frame.size == CGSize(width:360, height:520))
+    let monitors = try system.monitors()
+    precondition(!monitors.contains(where:{ $0.displayID == isolatedID || $0.displayID == id }))
     precondition(id != isolatedID && active() == before.union([id, isolatedID]))
     for (output, model) in [(id, UInt32(1)), (isolatedID, UInt32(2))] {
         precondition(CGDisplayVendorNumber(output) == 0x5046 && CGDisplayModelNumber(output) == model)
         precondition(CGDisplaySerialNumber(output) == model && !desktopDisplayAvailable(output))
     }
-    isolation = nil
+    panel.orderOut(nil)
+    isolation.reclaim()
+    precondition(target.read().frame == original && system.isolationID == nil)
+    panel.close()
     for _ in 0..<50 where active().contains(isolatedID) { try await Task.sleep(nanoseconds: 50_000_000) }
     precondition(active() == before.union([id]))
-    print("PASS separate isolation and extension identities, desktop exclusion and independent unplug")
+    print("PASS simultaneous output identities, desktop exclusion, panel move, adaptive resize, reclaim and independent unplug")
     device = nil
     for _ in 0..<50 where active().contains(id) { try await Task.sleep(nanoseconds: 50_000_000) }
     precondition(active() == before)

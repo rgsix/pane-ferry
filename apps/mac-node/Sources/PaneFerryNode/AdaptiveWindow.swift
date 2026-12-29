@@ -293,17 +293,20 @@ enum AdaptiveState: String {
         return .active
     }
 
-    func restore(_ session: String, id: UInt32, ending: Bool = false) throws -> AdaptiveState? {
+    func restore(_ session: String, id: UInt32, within: WindowScreen? = nil, ending: Bool = false) throws -> AdaptiveState? {
         guard let entry = entries[id], entry.session == session else { return nil }
         let inIsolation = !ending && entry.saved.isolated == true
         if inIsolation && entry.adaptiveOriginal == nil { return nil }
         var result: AdaptiveState?
         if !entry.relinquished, let target = try currentTarget(entry.saved.identity) {
-            guard try !target.read().fullscreen else { return .fullscreen }
+            let before = try target.read()
+            guard !before.fullscreen else { return .fullscreen }
             var original = entry.saved.frame
             var screen: WindowScreen?
             if inIsolation, let baseline = entry.adaptiveOriginal {
-                original = baseline
+                if let within, !within.bounds.intersects(before.frame) { throw NodeError.window_unavailable }
+                screen = within
+                original = within?.fittingVisibleArea(baseline) ?? baseline
             } else if entry.saved.isolated == true {
                 guard let destination = recoveryScreen(original) else { throw NodeError.window_unavailable }
                 screen = destination

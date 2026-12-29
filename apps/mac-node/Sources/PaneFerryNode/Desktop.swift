@@ -62,6 +62,7 @@ func desktopDisplayAvailable(_ id: CGDirectDisplayID) -> Bool {
     }
     func physicalScreen(_ frame: CGRect) -> WindowScreen? { WindowScreen.current(frame) }
     func recoveryScreen(_ frame: CGRect) -> WindowScreen? { WindowScreen.recovery(frame) }
+    func resolveWindow(_ key: WindowIdentity) throws -> AdaptiveTarget? { try AXTarget.resolve(key) }
     var recording: Bool { CGPreflightScreenCaptureAccess() }
     var locked: Bool { desktopLocked() }
     var trusted: Bool { AXIsProcessTrusted() }

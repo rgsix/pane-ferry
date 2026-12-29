@@ -10,6 +10,8 @@ private final class IsolationDisplay: ExtensionDisplay {
 }
 
 @MainActor private final class DesktopFixture: DesktopSystem {
+    var target: AdaptiveTarget?
+    override func resolveWindow(_ key: WindowIdentity) throws -> AdaptiveTarget? { target }
     weak var output: IsolationDisplay?
     var creations = 0, immediatelyReady = true
     let physical = WindowScreen(bounds:CGRect(x:-1280, y:0, width:1280, height:900),
@@ -59,6 +61,8 @@ private final class IsolationDisplay: ExtensionDisplay {
 
 @MainActor private final class AdaptiveSession: PublishedSession {
     let id = "app", appID = "editor", monitorID: String? = nil
+    let launchMode: LaunchMode
+    init(_ mode: LaunchMode = .desktop) { launchMode = mode }
     var controller: UUID?
     func valid() -> Bool { true }
     func hasWindow(_ id: UInt32) -> Bool { id == 7 }
@@ -333,6 +337,106 @@ private final class IsolationDisplay: ExtensionDisplay {
     print("PASS: isolation opt-in, fullscreen, multi-lease grace, local drag, crash, lock, reclaim and delayed hot plug")
 }
 
+@MainActor private func isolatedInputBoundaries() async throws {
+    var foreground = 0, internalFocus = 0
+    func input(_ type: String, _ fields: [String:Any] = [:], mode: LaunchMode = .isolated) async throws {
+        try await focusApplicationInput(type, fields, mode:mode, alreadyActive:false,
+                                        withinProcess:{ internalFocus += 1 }, foreground:{ foreground += 1 })
+    }
+    for button in [1, 0, 2, 3, 4, 5, 6, 7] {
+        for pressed in [true, false] { try await input("input.pointer", ["pressed":pressed, "button":button]) }
+    }
+    try await input("input.key.logical", ["pressed":true])
+    try await input("input.key.logical", ["pressed":false])
+    try await input("input.text.commit")
+    for kind in ["clipboard.paste","clipboard.copy","clipboard.cut","clipboard.inline.paste","clipboard.inline.copy"] {
+        try await input(kind)
+    }
+    try await input("window.focus")
+    try await input("window.focus", ["activate":false])
+    precondition(foreground == 0 && internalFocus == 16)
+    try await input("window.focus", ["activate":true])
+    try await input("input.text.commit")
+    precondition(foreground == 1 && internalFocus == 17)
+    try await input("input.text.commit", mode:.desktop)
+    precondition(foreground == 2)
+    print("PASS: PID-only ordinary input and clipboard routing, single explicit activation, unchanged desktop focus")
+}
+
+@MainActor private func isolationManagement() async throws {
+    guard ScreenExtension.available else { return }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at:directory) }
+    let system = DesktopFixture(), target = AdaptiveFixture(), original = target.frame
+    system.target = target
+    let node = try Node(directory, desktopSystem:system)
+    defer { close(node.instanceLock) }
+    func pair(local: Bool) -> (Client, Wire) {
+        var sockets = [Int32](repeating:-1, count:2)
+        precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        var timeout = timeval(tv_sec:2, tv_usec:0)
+        setsockopt(sockets[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue:timeout)))
+        return (Client(Wire(sockets[0]), local:local), Wire(sockets[1]))
+    }
+    let (manager, replies) = pair(local:true)
+    func manage(_ request: [String:Any]) async throws -> [String:Any] {
+        try await node.handle(request, manager)
+        return try replies.read()!
+    }
+    var counter = 0
+    for action in ["reclaim", "disable", "sharing", "lock", "drag", "exit", "detach"] {
+        node.publisher.sharing = true
+        system.isLocked = false
+        target.frame = original
+        _ = try await manage(["type":"isolation.set","enabled":true])
+        let app = AdaptiveSession(.isolated)
+        let (client, reader) = pair(local:false)
+        node.clients[client.id] = client
+        counter += 1
+        let requestID = "request-\(counter)"
+        try await node.isolation.move(app.id, target:target, title:"Title", appName:"Editor",
+                                      ticket:node.isolation.generation, allowed:{ true })
+        node.publisher.register(app, request:requestID, appID:app.appID)
+        try node.isolation.resume(app.id)
+        client.adaptive = node.adaptive
+        client.isolation = node.isolation
+        app.controller = client.id
+        client.session = app
+        let info = try await manage(["type":"node.info"])
+        precondition(info["isolated_window_count"] as? Int == 1)
+        let list = try await manage(["type":"session.list"])["sessions"] as! [[String:Any]]
+        precondition(list.count == 1 && list[0]["launch_mode"] as? String == "isolated")
+        let replay = try node.publisher.priorSession(requestID, appID:app.appID, mode:.isolated, as:AdaptiveSession.self)
+        precondition(replay === app)
+        do {
+            _ = try node.publisher.priorSession(requestID, appID:app.appID, as:AdaptiveSession.self)
+            fatalError("same ID accepted with a different mode")
+        } catch NodeError.request_id_conflict {}
+        do { _ = try await manage(["type":"node.shutdown"]); fatalError("stopped busy node") }
+        catch NodeError.session_controlled {}
+        let dragged = CGRect(x:-1000, y:100, width:500, height:300)
+        switch action {
+        case "reclaim": _ = try await manage(["type":"isolation.reclaim"])
+        case "disable": _ = try await manage(["type":"isolation.set","enabled":false])
+        case "sharing": _ = try await manage(["type":"sharing.set","enabled":false])
+        case "lock": system.isLocked = true; node.checkSessions()
+        case "drag": target.frame = dragged; node.checkSessions()
+        case "exit": node.applicationWillTerminate(Notification(name:NSApplication.willTerminateNotification))
+        default: try await node.handle(["type":"session.detach"], client)
+        }
+        if action != "detach" {
+            let event = try reader.read()!
+            precondition(event["type"] as? String == "session.exited" && event["session_id"] as? String == app.id)
+        }
+        precondition(client.session == nil && node.publisher.sessions.isEmpty && system.output == nil)
+        precondition(target.frame == (action == "drag" ? dragged : original))
+        let after = try await manage(["type":"node.info"])
+        precondition(after["isolated_window_count"] as? Int == 0 && after["isolation_enabled"] as? Bool == (action != "disable"))
+        node.clients.removeValue(forKey:client.id)
+    }
+    print("PASS: management reclaim, disable, stop sharing, lock, takeover, termination and detach retire isolated sessions")
+}
+
 @main struct MacPublisherBoundarySmoke {
     static func desktopGeometry() {
         let main = CGRect(x: 0, y: 0, width: 1440, height: 900)
@@ -410,6 +514,18 @@ private final class IsolationDisplay: ExtensionDisplay {
             try await reject(.invalid_request, start("display-9", bad))
         }
         try await reject(.invalid_request, ["type":"desktop.list", "window_id":9])
+        for bad: Any in [NSNull(), "true", 1, 0] {
+            try await reject(.invalid_request, ["type":"window.focus", "window_id":9, "activate":bad])
+            try await reject(.invalid_request, ["type":"window.attach", "request_id":"attach", "id":"window-1-2-3", "isolated":bad])
+        }
+        for bad: Any in [NSNull(), true, "auto", "unknown"] {
+            try await reject(.invalid_request, ["type":"app.launch","backend":"native","app_id":"unknown","request_id":"launch","launch_mode":bad])
+        }
+        try await reject(.launch_mode_unavailable, ["type":"app.launch","backend":"native","app_id":"unknown",
+                                                     "request_id":"launch","launch_mode":"isolated","attach":false])
+        try await reject(.window_unavailable, ["type":"window.attach","id":"window-1-2-3","request_id":"existing","attach":false])
+        try await reject(.invalid_request, ["type":"window.attach","id":"desktop-1","request_id":"existing","attach":false])
+        try await reject(.invalid_request, ["type":"window.attach","id":"window-1-2-3","request_id":"existing","pid":1])
         try await reject(.invalid_request, first.merging(["command":"run"]) { $1 })
         for unavailable in ["display-0", "display-6", "display-33", "display-34", "display-999", "window-9"] {
             try await reject(.desktop_monitor_unavailable, start(unavailable, "missing"))
@@ -465,6 +581,7 @@ private final class IsolationDisplay: ExtensionDisplay {
 
         let window: UInt32 = 9
         try await node.handle(["type":"window.focus", "window_id":window], client)
+        try await reject(.input_unsupported, ["type":"window.focus", "window_id":window, "activate":true])
         try await reject(.input_unsupported, ["type":"window.configure", "window_id":window, "width":800, "height":600])
         try await reject(.input_unsupported, ["type":"window.restore"])
         let configure: [String:Any] = ["type":"window.configure", "window_id":window, "width":800, "height":600, "adaptive":true]
@@ -691,6 +808,7 @@ private final class IsolationDisplay: ExtensionDisplay {
                 let hello = try request(wire, "hello")
                 precondition(hello["type"] as? String == "hello")
                 let capabilities = Set(hello["capabilities"] as! [String])
+                precondition(capabilities.isDisjoint(with:["app.launch_mode","window.concurrent.v1"]))
                 precondition(capabilities.isSuperset(of: ["desktop.list", "desktop.start", "window.list", "session.resume", "window.adaptive.v1"]))
                 for capability in ["display.extension.source.v1", "display.extension.mode.v1", "display.extension.touch.v1"] {
                     precondition(capabilities.contains(capability) == ScreenExtension.available)
@@ -714,7 +832,29 @@ private final class IsolationDisplay: ExtensionDisplay {
             let publicInfo = try request(publisher, "node.info")
             precondition(publicInfo["type"] as? String == "node.info")
             precondition(publicInfo["bundle_path"] == nil && publicInfo["pid"] == nil)
+            for key in ["isolation_available","isolation_enabled","isolated_window_count","isolated_windows"] {
+                precondition(publicInfo[key] == nil)
+            }
+            for (wire, kind, fields): (Wire, String, [String:Any]) in [
+                (publisher,"isolation.set",["enabled":true]), (publisher,"isolation.reclaim",[:]),
+                (manager,"isolation.set",["enabled":1]), (manager,"isolation.reclaim",["window_id":7])
+            ] {
+                let response = try request(wire, kind, fields:fields)
+                precondition(response["code"] as? String == "invalid_request")
+            }
             let info = try request(manager, "node.info")
+            precondition(wireBoolean(info["isolation_available"]) == ScreenExtension.available)
+            precondition(wireBoolean(info["isolation_enabled"]) == false && info["isolated_window_count"] as? Int == 0)
+            if ScreenExtension.available {
+                let updated = try request(manager, "isolation.set", fields:["enabled":true])
+                precondition(wireBoolean(updated["isolation_enabled"]) == true)
+                let fresh = Wire(try unixSocket(remote, listening:false))
+                let hello = try request(fresh, "hello")
+                let caps = Set(hello["capabilities"] as! [String])
+                precondition(caps.isSuperset(of:["app.launch_mode","window.concurrent.v1"]))
+                fresh.finish()
+            }
+            print("PASS: concurrent capabilities only after local opt-in, strict schemas and management privacy")
             precondition(info["bundle_path"] as? String == Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path)
             precondition(info["pid"] as? Int == Int(getpid()))
             let malformed = try request(manager, "node.shutdown", fields: ["force": true])
@@ -807,6 +947,8 @@ private final class IsolationDisplay: ExtensionDisplay {
     @MainActor static func main() async throws {
         try adaptiveBoundaries()
         try await isolationBoundaries()
+        try await isolatedInputBoundaries()
+        try await isolationManagement()
         catalogBoundaries()
         desktopGeometry()
         try await desktopBoundaries()
@@ -831,6 +973,8 @@ private final class IsolationDisplay: ExtensionDisplay {
         let icons = AppIconCache { _ in renders += 1; return "icon\(renders)" }
         let app = PublishedApp(id: "fixture", name: "Fixture", url: bundle, bundleID: "test.fixture")
         precondition(app.publicValue(icons: icons)["icon_png"] as? String == "icon1")
+        precondition(app.publicValue(icons:icons)["launch_modes"] == nil)
+        precondition(app.publicValue(icons:icons, concurrent:true)["launch_modes"] as? [String] == ["desktop", "isolated"])
         precondition(icons.png(for: bundle) == "icon1" && renders == 1)
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 10)], ofItemAtPath: bundle.path)
         precondition(icons.png(for: bundle) == "icon2" && renders == 2)
