@@ -22,13 +22,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -64,29 +68,40 @@ internal class RemoteWindowActivity : SessionActivity() {
     private fun RemoteScreen(state: RemoteState) {
         var direct by rememberSaveable { mutableStateOf(session.defaultDirect) }
         var rate by rememberSaveable { mutableFloatStateOf(1f) }
-        var fit by rememberSaveable { mutableStateOf(false) }
         var transform by remember(state.epoch, state.video) { mutableStateOf(ZoomState()) }
-        val canResize = state.current?.role !in listOf("desktop", "session")
-        VideoStage(session, state, Modifier.fillMaxSize().displayCutoutPadding().imePadding().onPreviewKeyEvent {
-            controls.hardware(it.nativeKeyEvent)
-        }, transform) { host, area ->
-            val target by rememberUpdatedState(state.video)
-            // Pinching only changes the local viewport. Only explicit fit follows host size changes.
-            LaunchedEffect(host, state.selected, fit, state.epoch, state.connected, canResize, state.video != null) {
-                if (fit && canResize && state.connected && host.width > 1 && host.height > 1) {
-                    delay(220)
-                    target?.let { session.configure(it, host.constrained()) }
-                }
+        val density = LocalDensity.current
+        val ime = WindowInsets.ime
+        var host by remember { mutableStateOf<Dimensions?>(null) }
+        val viewport = host?.let { AdaptiveViewport(it, density.density) }
+        val id = state.adaptiveId
+        val lifecycleState by lifecycle.currentStateAsState()
+        val ready = lifecycleState == Lifecycle.State.RESUMED && state.authorization == null
+        // Only the phone's stable layout drives automatic requests. Neither the remote geometry
+        // revision nor local magnification is a reason to resize again.
+        val follow = ready && id != null && state.adaptive.canResize(id)
+        LaunchedEffect(viewport, id, state.epoch, follow) {
+            if (follow && viewport != null) {
+                delay(300)
+                session.adapt(id, state.epoch, viewport, AdaptiveAction.Follow)
             }
+        }
+        val change: (AdaptiveAction) -> Unit = { action ->
+            if (ready && id != null && viewport != null) {
+                controls.releaseInput()
+                session.adapt(id, state.epoch, viewport, action)
+            }
+        }
+        VideoStage(session, state, Modifier.fillMaxSize().displayCutoutPadding()
+            .onSizeChanged { host = stableHost(host, Dimensions(it.width, it.height), ime.getBottom(density) > 0) }
+            .imePadding().onPreviewKeyEvent { controls.hardware(it.nativeKeyEvent) }, transform) { _, area ->
             AndroidView(factory = { controls }, modifier = Modifier.fillMaxSize()) { view ->
                 view.bind(state, area, direct, rate) { transform = it }
             }
+            if (id != null) AdaptiveHint(state.adaptive.states[id], ready, change)
             FloatingControls(state, transform.zoom > 1.05f, { transform = ZoomState() },
                 mode = { FilterChip(direct, { direct = !direct }, { Text(if (direct) "直触" else "触控板") }) },
-                preferences = {
-                    if (!direct) Sensitivity(rate) { rate = it }
-                    if (canResize) FilterChip(fit, { fit = !fit }, { Text("适配本机屏幕") })
-                })
+                layout = { if (id != null && viewport != null) LayoutMenu(state.adaptive, id, ready, change) },
+                preferences = { if (!direct) Sensitivity(rate) { rate = it } })
         }
     }
 
@@ -96,12 +111,14 @@ internal class RemoteWindowActivity : SessionActivity() {
         zoomed: Boolean,
         resetZoom: () -> Unit,
         mode: @Composable () -> Unit,
+        layout: @Composable () -> Unit,
         preferences: @Composable () -> Unit,
     ) {
         var expanded by rememberSaveable { mutableStateOf(false) }
         var more by rememberSaveable { mutableStateOf(false) }
         var landscape by remember { mutableStateOf(requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) }
-        Surface(Modifier.align(Alignment.BottomEnd).padding(8.dp).widthIn(max = 760.dp),
+        val top = if (state.message == null && state.notice == null) 8.dp else 64.dp
+        Surface(Modifier.align(Alignment.TopEnd).padding(top = top, end = 8.dp, start = 8.dp).widthIn(max = 760.dp),
             shape = RoundedCornerShape(24.dp), color = if (expanded) Color(0xEB17292F) else Color(0xB517292F),
             contentColor = Color.White) {
             if (!expanded) {
@@ -122,6 +139,7 @@ internal class RemoteWindowActivity : SessionActivity() {
                         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                             verticalAlignment = Alignment.CenterVertically) {
                             mode()
+                            layout()
                             TextButton({
                                 landscape = !landscape
                                 requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -239,6 +257,69 @@ private fun WindowPicker(state: RemoteState, select: (Long) -> Unit) {
                         Text(prefix + window.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     })
             }
+        }
+    }
+}
+
+@Composable
+private fun LayoutMenu(layout: AdaptiveWindows, id: Long, ready: Boolean, change: (AdaptiveAction) -> Unit) {
+    var show by remember(id) { mutableStateOf(false) }
+    val adaptive = layout.enabledFor(id)
+    val status = layout.states[id]
+    val label = when {
+        !adaptive -> "保持原尺寸"
+        status == AdaptiveStatus.PAUSED -> "自适应已暂停"
+        status == AdaptiveStatus.FULLSCREEN -> "原生全屏"
+        else -> "手机自适应 · ${layout.preset.percent}%"
+    }
+    fun choose(action: AdaptiveAction) {
+        show = false
+        change(action)
+    }
+    Box {
+        TextButton({ show = true }, enabled = ready) { Text(label) }
+        DropdownMenu(show, { show = false }) {
+            DropdownMenuItem(text = { Text(if (adaptive) "✓ 手机自适应" else "手机自适应") },
+                enabled = !adaptive, onClick = { choose(AdaptiveAction.Enable) })
+            DropdownMenuItem(text = { Text(if (adaptive) "保持原尺寸" else "✓ 保持原尺寸") },
+                enabled = adaptive, onClick = { choose(AdaptiveAction.Restore) })
+            if (adaptive) {
+                HorizontalDivider()
+                if (layout.canResize(id)) {
+                    Text("视野密度", Modifier.padding(16.dp, 8.dp), style = MaterialTheme.typography.labelMedium)
+                    FieldDensity.entries.forEach { preset ->
+                        val selected = preset == layout.preset
+                        DropdownMenuItem(text = {
+                            Text((if (selected) "✓ " else "") + "${preset.percent}% · ${preset.label}")
+                        }, enabled = !selected, onClick = { choose(AdaptiveAction.Density(preset)) })
+                    }
+                } else if (status == AdaptiveStatus.PAUSED) {
+                    DropdownMenuItem(text = { Text("重新适配") }, onClick = { choose(AdaptiveAction.Refit) })
+                }
+                DropdownMenuItem(text = { Text("还原电脑窗口") }, onClick = { choose(AdaptiveAction.Restore) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.AdaptiveHint(status: AdaptiveStatus?, ready: Boolean, change: (AdaptiveAction) -> Unit) {
+    val paused = status == AdaptiveStatus.PAUSED
+    if (!paused && status != AdaptiveStatus.FULLSCREEN) return
+    var shown by remember(status) { mutableStateOf(true) }
+    LaunchedEffect(status) {
+        if (!paused) {
+            delay(5000)
+            shown = false
+        }
+    }
+    if (!shown) return
+    Surface(Modifier.align(Alignment.BottomCenter).padding(12.dp).widthIn(max = 480.dp),
+        shape = RoundedCornerShape(20.dp), color = Color(0xE617292F), contentColor = Color.White) {
+        Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(if (paused) "电脑端已手动调整窗口，已暂停自适应" else "该窗口在电脑上处于原生全屏，保持原样显示",
+                Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium)
+            if (paused) TextButton({ change(AdaptiveAction.Refit) }, enabled = ready) { Text("重新适配") }
         }
     }
 }

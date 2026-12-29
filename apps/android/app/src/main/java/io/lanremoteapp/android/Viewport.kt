@@ -12,9 +12,11 @@ internal data class Dimensions(val width: Int, val height: Int) {
     val encodedWidth get() = width + width % 2
     val encodedHeight get() = height + height % 2
 
-    fun constrained(): Dimensions {
-        val scale = minOf(1.0, 4096.0 / maxOf(width, height), sqrt(8_000_000.0 / width / height))
-        return Dimensions((width * scale).toInt().coerceAtLeast(1), (height * scale).toInt().coerceAtLeast(1))
+    fun constrained(requestedScale: Double = 1.0): Dimensions {
+        val scale = minOf(requestedScale, 4096.0 / maxOf(width, height), sqrt(8_000_000.0 / width / height))
+        // Restore exact integer boundaries lost to division/multiplication round-off.
+        fun side(value: Int) = Math.nextUp(value * scale).toInt().coerceAtLeast(1)
+        return Dimensions(side(width), side(height))
     }
 
     fun clamp(point: Pixel) = Pixel(point.x.coerceIn(0f, width - 1f), point.y.coerceIn(0f, height - 1f))
