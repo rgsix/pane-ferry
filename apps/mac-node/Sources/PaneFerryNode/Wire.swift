@@ -3,11 +3,12 @@ import Darwin
 
 let wireLimit = 16 * 1024 * 1024
 let pixelLimit = 8_000_000
+let audioAgeLimit: TimeInterval = 0.060
 enum NodeError: String, Error {
     case invalid_request, sharing_disabled, screen_recording_required, accessibility_required
     case app_not_approved, session_exited, session_controlled, session_expired
     case request_id_conflict, session_limit, window_unavailable, input_unsupported
-    case clipboard_copy_failed, clipboard_invalid, desktop_locked, capture_failed
+    case clipboard_copy_failed, clipboard_invalid, desktop_locked, capture_failed, audio_unavailable
     case display_extension_unavailable, desktop_monitor_unavailable
     case launch_mode_unavailable, unsupported_fullscreen
 }
@@ -45,6 +46,7 @@ final class Wire {
     private let writer = DispatchQueue(label: "paneferry.publisher.writer")
     private struct Record {
         let prefix: Data, payload: Data
+        var audioCreated: TimeInterval?
         var count: Int { prefix.count + payload.count }
     }
     private var pending = [Record](), queuedBytes = 0, writing = false
@@ -111,6 +113,16 @@ final class Wire {
         guard message["type"] as? String != "frame", var prepared = Prepared(message, session: session) else { return false }
         return enqueue(&prepared)
     }
+    // Device audio carries its own sequence, independent of video session metadata.
+    @discardableResult func sendAudio(_ message: [String: Any], created: TimeInterval? = nil) -> Bool {
+        var body = message
+        body["version"] = 1
+        guard var data = try? JSONSerialization.data(withJSONObject: body) else { return false }
+        data.append(10)
+        return lock.withLock {
+            !ended && appendLocked(Record(prefix: data, payload: Data(), audioCreated: created))
+        }
+    }
     func enqueue(_ message: inout Prepared, rate: VideoRateController? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard !ended else { return false }
@@ -149,8 +161,10 @@ final class Wire {
             lock.lock()
             guard !ended, !pending.isEmpty else { pending.removeAll(); queuedBytes=0; writing=false; lock.unlock(); return }
             let record=pending.removeFirst(); lock.unlock()
-            let deadline=ProcessInfo.processInfo.systemUptime+3
-            let success = write(record.prefix, until: deadline) && write(record.payload, until: deadline)
+            let now = ProcessInfo.processInfo.systemUptime
+            let stale = record.audioCreated.map { now - $0 > audioAgeLimit } ?? false
+            let deadline = now + (record.audioCreated == nil ? 3 : 0.250)
+            let success = stale || (write(record.prefix, until: deadline) && write(record.payload, until: deadline))
             lock.lock(); queuedBytes-=record.count; lock.unlock()
             if !success { finish() }
         }

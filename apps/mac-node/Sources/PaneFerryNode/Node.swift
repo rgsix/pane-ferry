@@ -46,6 +46,7 @@ private func wireUInt32(_ value: Any?) -> UInt32? {
 final class Client {
     let id=UUID(),wire:Wire,local:Bool
     let rate=VideoRateController()
+    var audio: AudioBroadcast?
     var extensionOnly = false
     var adaptiveRequested = false
     weak var adaptive: AdaptiveWindows?
@@ -76,12 +77,14 @@ final class Client {
     private let icons = AppIconCache()
     let desktopSystem: DesktopSystem
     let screenExtension: ScreenExtension
+    let systemAudio: SystemAudio
     let instanceLock:Int32
     private var listeners = [String: Int32]()
     private var stopping = false
     private let terminate: @MainActor () -> Void
     var clients=[UUID:Client](),timer:Timer?,discovering=false
-    init(_ directory: URL, desktopSystem: DesktopSystem? = nil, terminate: @escaping @MainActor () -> Void = {
+    init(_ directory: URL, desktopSystem: DesktopSystem? = nil, systemAudio: SystemAudio? = nil,
+         terminate: @escaping @MainActor () -> Void = {
         // AppKit may not complete termination in a headless login session.
         DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(300)) { _exit(0) }
         NSApplication.shared.terminate(nil)
@@ -89,6 +92,7 @@ final class Client {
         self.terminate = terminate
         self.desktopSystem = desktopSystem ?? DesktopSystem()
         self.screenExtension = ScreenExtension(system: self.desktopSystem)
+        self.systemAudio = systemAudio ?? SystemAudio()
         try privateDirectory(directory)
         instanceLock=open(directory.appendingPathComponent(".service.lock").path,O_RDWR|O_CREAT|O_NOFOLLOW,0o600)
         guard instanceLock>=0,flock(instanceLock,LOCK_EX|LOCK_NB)==0 else { throw NodeError.invalid_request }
@@ -107,6 +111,7 @@ final class Client {
         }
     }
     func applicationWillTerminate(_ notification: Notification) {
+        systemAudio.stop()
         releaseWindows()
     }
     func releaseWindows() {
@@ -114,7 +119,7 @@ final class Client {
         adaptive.releaseAll()
     }
     private var capabilities: [String] {
-        var values = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos",
+        var values = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos","audio.system.opus.v1",
                       "input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list",
                       "app.discovery","window.list","window.adaptive.v1","desktop.list","desktop.start"]
         if ScreenExtension.available {
@@ -166,15 +171,32 @@ final class Client {
                                 do { try await node.handle(request,client) }
                                 catch {
                                     var response:[String:Any]=["type":"error","code":(error as? NodeError)?.rawValue ?? "capture_failed"]
+                                    if request["type"] as? String == "audio.subscribe" { wire.sendAudio(response); return }
                                     if let window=request["window_id"] as? UInt32,client.session?.hasWindow(window) == true { response["window_id"]=window }
                                     wire.send(response,session:client.session?.id ?? "")
                                 }
                             }
                             finished.wait()
+                            // After subscription the reader belongs exclusively to audio.
+                            // Process 100 acknowledgments/s without waiting for AppKit.
+                            if let audio = client.audio {
+                                while let ack = try wire.read() { try audio.acknowledge(ack, from: client.id) }
+                                break
+                            }
                         }
-                    } catch { wire.send(["type":"error","code":"invalid_request"]) }
+                    } catch {
+                        if client.audio != nil {
+                            wire.sendAudio(["type":"error","code":"audio_unavailable"])
+                            wire.flushAndFinish()
+                        } else { wire.send(["type":"error","code":"invalid_request"]) }
+                    }
                     wire.finish()
-                    Task { @MainActor in node.screenExtension.disconnected(client);client.detach(grace:true);node.clients.removeValue(forKey:client.id) }
+                    Task { @MainActor in
+                        node.systemAudio.disconnected(client)
+                        node.screenExtension.disconnected(client)
+                        client.detach(grace:true)
+                        node.clients.removeValue(forKey:client.id)
+                    }
                 }
             }
         }
@@ -190,6 +212,7 @@ final class Client {
         guard localSessionCount == 0, !isolation.busy else { throw NodeError.session_controlled }
         stopping = true
         timer?.invalidate()
+        systemAudio.stop()
         screenExtension.stop()
         for other in clients.values {
             other.detach()
@@ -211,6 +234,9 @@ final class Client {
         publisher.sharing && session.controller==client.id && client.session===session && session.valid()
     }
     func checkSessions() {
+        if systemAudio.active && (!publisher.sharing || desktopSystem.locked || !desktopSystem.recording) {
+            systemAudio.stop()
+        }
         screenExtension.maintain()
         if publisher.sharing { isolation.maintain() }
         else if isolation.busy { isolation.reclaim() }
@@ -371,6 +397,7 @@ final class Client {
 
     func handle(_ request:[String:Any],_ client:Client) async throws {
         guard let type=request["type"] as? String else { throw NodeError.invalid_request }
+        if let audio = client.audio { try audio.acknowledge(request, from: client.id); return }
         if type == "local.binary_frame.enable" {
             try client.wire.enableBinaryFrames(request)
             return
@@ -385,6 +412,7 @@ final class Client {
             "display.extension.release":["peer_id","offer","receiver_id"],
             "node.info":[],"node.shutdown":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":[],"session.list":[],
             "isolation.set":["enabled"],"isolation.reclaim":[],
+            "audio.subscribe":[],
             "desktop.list":[], "desktop.start":["monitor_id","request_id"],
             "video.enable":["codec","max_fps","feedback"],"video.configure":["max_fps"],"video.feedback":["frame_id"],"video.keyframe":["window_id"],
             "app.launch":["app_id","request_id","backend","attach","scale_factor","launch_mode"],"session.resume":["session_id"],"session.detach":[],
@@ -463,6 +491,11 @@ final class Client {
             return
         }
         switch type {
+        case "audio.subscribe":
+            guard publisher.sharing else { throw NodeError.sharing_disabled }
+            guard client.session == nil, !client.video else { throw NodeError.audio_unavailable }
+            try desktopSystem.ensureView()
+            try systemAudio.subscribe(client)
         case "node.info":
             client.wire.send(nodeInfo(client))
         case "isolation.set":
@@ -485,6 +518,7 @@ final class Client {
             guard client.local,let enabled=wireBoolean(request["enabled"]) else { throw NodeError.invalid_request }
             try savePrivate(["enabled":enabled],to:publisher.directory.appendingPathComponent("sharing.json"));publisher.sharing=enabled
             if !enabled {
+                systemAudio.stop()
                 screenExtension.stop()
                 isolation.reclaim()
                 publisher.listedWindows.removeAll()

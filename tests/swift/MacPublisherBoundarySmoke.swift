@@ -1109,6 +1109,7 @@ private final class IsolationDisplay: ExtensionDisplay {
         sender.finish(); receiver.finish()
     }
     @MainActor static func main() async throws {
+        try await MacSystemAudioSmoke.run()
         try adaptiveBoundaries()
         try await isolationBoundaries()
         try await repeatedIsolation()
