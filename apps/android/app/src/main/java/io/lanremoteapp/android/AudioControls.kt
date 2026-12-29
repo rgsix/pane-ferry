@@ -28,7 +28,13 @@ internal val AudioSource.statusLabel get() = when (phase) {
 }
 
 @Composable
-internal fun ComputerAudioButton(peer: Peer, supported: Boolean, takeoverSupported: Boolean, compact: Boolean = false) {
+internal fun ComputerAudioButton(
+    peer: Peer,
+    supported: Boolean,
+    takeoverSupported: Boolean,
+    defaultMode: AudioMode = AudioMode.LISTEN,
+    compact: Boolean = false,
+) {
     val audio = LocalContext.current.systemAudio
     val sources by audio.sources.collectAsStateWithLifecycle()
     val active = sources.firstOrNull { it.id == peer.id }
@@ -37,7 +43,7 @@ internal fun ComputerAudioButton(peer: Peer, supported: Boolean, takeoverSupport
     Surface(
         selected = active != null, shape = CircleShape,
         onClick = {
-            if (active == null) audio.enable(peer.id, peer.name, supported, takeoverSupported)
+            if (active == null) audio.enable(peer.id, peer.name, supported, takeoverSupported, defaultMode)
             else audio.stop(peer.id)
         },
         color = if (active == null) colors.surfaceContainerHigh else colors.primary,

@@ -167,9 +167,12 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
     var fps by mutableIntStateOf(prefs.getInt("fps", 60))
     var gesture by mutableStateOf(prefs.gestureMode)
         private set
+    var audioMode by mutableStateOf(prefs.defaultAudioMode)
+        private set
 
     fun refreshGestureMode() {
         gesture = prefs.gestureMode
+        audioMode = prefs.defaultAudioMode
     }
 
     fun chooseFps(rate: Int) {
@@ -180,6 +183,11 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
     fun chooseGesture(mode: GestureMode) {
         gesture = mode
         prefs.gestureMode = mode
+    }
+
+    fun chooseAudioMode(mode: AudioMode) {
+        audioMode = mode
+        prefs.defaultAudioMode = mode
     }
 
     fun showTab(work: Boolean, peerId: String? = selected?.id) {

@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -12,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
+import androidx.core.content.edit
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -25,7 +27,15 @@ internal enum class AudioMode(val wire: String) {
     LISTEN("listen"), TAKEOVER("takeover");
 
     fun command() = op("set_audio_mode").put("mode", wire)
+
+    companion object {
+        fun saved(value: String?) = if (value == TAKEOVER.wire) TAKEOVER else LISTEN
+    }
 }
+
+internal var SharedPreferences.defaultAudioMode: AudioMode
+    get() = AudioMode.saved(getString("audioMode", null))
+    set(value) { edit { putString("audioMode", value.wire) } }
 
 internal data class AudioUpdate(
     val phase: AudioPhase,

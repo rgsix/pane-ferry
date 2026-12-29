@@ -191,7 +191,10 @@ internal class RemoteWindowActivity : SessionActivity() {
                     ControlTile(if (source == null) UiIcons.VolumeOff else UiIcons.VolumeUp,
                         "电脑声音", source?.statusLabel ?: "已关闭", active = source != null) {
                         if (source != null) application.systemAudio.stop(peer.id)
-                        else application.systemAudio.enable(peer.id, peer.name, state.systemAudio, state.audioTakeover)
+                        else {
+                            val defaultMode = application.getSharedPreferences("controls", MODE_PRIVATE).defaultAudioMode
+                            application.systemAudio.enable(peer.id, peer.name, state.systemAudio, state.audioTakeover, defaultMode)
+                        }
                     }
                 }
                 if (id != null) {

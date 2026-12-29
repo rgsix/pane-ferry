@@ -77,7 +77,7 @@ internal fun RowScope.WorkbenchControls(model: HomeModel, selected: Peer, compac
         }
     }
     ComputerAudioButton(selected, model.overview?.systemAudio == true,
-        takeoverSupported = model.overview?.audioTakeover == true, compact = compactAudio)
+        takeoverSupported = model.overview?.audioTakeover == true, defaultMode = model.audioMode, compact = compactAudio)
     IconButton({ preferences = true }) { Icon(UiIcons.Tune, "偏好设置") }
     if (preferences) Preferences(model, selected) { preferences = false }
 }
@@ -99,6 +99,11 @@ private fun Preferences(model: HomeModel, peer: Peer, dismiss: () -> Unit) {
             Text("默认手势", style = MaterialTheme.typography.titleSmall)
             ChoiceStrip(GestureMode.entries, model.gesture, { it.title }, model::chooseGesture)
             Muted("双指捏合缩放，三指轻点打开或收起操控面板。")
+            Text("默认声音模式", style = MaterialTheme.typography.titleSmall)
+            ChoiceStrip(AudioMode.entries, model.audioMode, {
+                if (it == AudioMode.LISTEN) "双端收听" else "接管（静音电脑）"
+            }, model::chooseAudioMode)
+            Muted("开启电脑声音时的默认方式；接管后电脑自动静音，不支持时回退双端收听，断开或切后台自动恢复。")
             HorizontalDivider()
             Text(peer.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Muted("${peer.address}  ·  原生 QUIC")

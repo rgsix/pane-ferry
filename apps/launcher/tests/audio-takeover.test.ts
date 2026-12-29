@@ -157,3 +157,23 @@ it.each([
   expect(modes()).toHaveLength(0);
   expect(invoke.mock.calls.some(([cmd]) => cmd === "set_audio_mode")).toBe(false);
 });
+
+it("persists default audio mode preference and uses it when enabling system audio", async () => {
+  await mount({
+    set_device_audio: ({ mode }: { mode: string }) => ({ ...playing, mode }),
+  });
+  await navigate("显示设置");
+  const select = document.querySelector<HTMLSelectElement>("#default-audio-mode")!;
+  expect(select.value).toBe("listen");
+  select.value = "takeover";
+  select.dispatchEvent(new Event("change"));
+  await tick();
+  await navigate("设备管理");
+  toggle().click();
+  await tick();
+  expect(invoke).toHaveBeenCalledWith("set_device_audio", {
+    endpoint: { peerId },
+    enabled: true,
+    mode: "takeover",
+  });
+});

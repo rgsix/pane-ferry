@@ -237,4 +237,16 @@ class SystemAudioTest {
         queue.clear()
         assertNull(queue.poll())
     }
+
+    @Test fun savedDefaultAudioModeRestoresTakeoverAndFallsBackToListen() {
+        assertEquals(AudioMode.LISTEN, AudioMode.saved(null))
+        assertEquals(AudioMode.LISTEN, AudioMode.saved("listen"))
+        assertEquals(AudioMode.LISTEN, AudioMode.saved("unknown"))
+        assertEquals(AudioMode.TAKEOVER, AudioMode.saved("takeover"))
+
+        audio.enable("mac", "MacBook", supported = true, takeoverSupported = true, mode = AudioMode.TAKEOVER)
+        assertEquals("takeover", streams.last().request.getString("mode"))
+        audio.enable("win", "Windows", supported = true, takeoverSupported = false, mode = AudioMode.TAKEOVER)
+        assertEquals("listen", streams.last().request.getString("mode"))
+    }
 }

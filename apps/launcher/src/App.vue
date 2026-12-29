@@ -75,6 +75,7 @@ async function saveVideoColor(event: Event) {
 }
 const videoFPS = ref<30 | 60>(60),
   applicationScene = ref(false),
+  defaultAudioMode = ref<AudioMode>("listen"),
   error = ref(""),
   notice = ref(""),
   catalogSavedAt = ref<number | null>(null),
@@ -281,7 +282,7 @@ async function setAudio(id: string, event: Event) {
   const enabled = input.checked;
   if (audioSaving.value[id]) return;
   audioSaving.value[id] = true; audioErrors.value[id] = ""; audioRevision++;
-  try { deviceAudio.value[id] = await invoke<AudioStatus>("set_device_audio", { endpoint: { peerId: id }, enabled, mode: "listen" }); }
+  try { deviceAudio.value[id] = await invoke<AudioStatus>("set_device_audio", { endpoint: { peerId: id }, enabled, mode: defaultAudioMode.value }); }
   catch (error) { audioErrors.value[id] = typeof error === "string" ? error : "声音设置保存失败，请重试。"; }
   finally { input.checked = deviceAudio.value[id]?.enabled ?? false; audioSaving.value[id] = false; audioRevision++; }
 }
@@ -702,7 +703,12 @@ function save() {
   try {
     storage?.setItem(
       "lan-remoteapp.connection",
-      JSON.stringify({ endpoint: endpoint.value, applicationScene: applicationScene.value, videoFPS: videoFPS.value }),
+      JSON.stringify({
+        endpoint: endpoint.value,
+        applicationScene: applicationScene.value,
+        videoFPS: videoFPS.value,
+        defaultAudioMode: defaultAudioMode.value,
+      }),
     );
   } catch {}
 }
@@ -710,6 +716,7 @@ try {
   const saved = JSON.parse(storage?.getItem("lan-remoteapp.connection") || "null");
   applicationScene.value = saved?.applicationScene === true;
   videoFPS.value = saved?.videoFPS === 30 ? 30 : 60;
+  defaultAudioMode.value = saved?.defaultAudioMode === "takeover" ? "takeover" : "listen";
   if (validPeerId(saved?.endpoint?.peerId)) endpoint.value = { peerId: saved.endpoint.peerId };
 } catch {}
 function restoreCatalog() {
@@ -1489,6 +1496,10 @@ onUnmounted(() => {
           <p v-if="videoColorError" role="alert">{{ videoColorError }}</p>
           <div class="setting-row"><div><label for="application-scene">应用会话画面 · 试用</label><p class="hint">将受支持应用的主窗口、菜单和对话框合并显示。画布按连接时的屏幕大小确定，本机调整窗口时等比显示；其他来源使用兼容显示。</p><p v-if="pictureMode === 'source'" class="hint">使用“适配本机窗口”后可开启此模式。</p><span class="setting-effect">下次连接应用时生效</span></div><input id="application-scene" type="checkbox" v-model="applicationScene" :disabled="opening || pictureMode === 'source'" @change="save" /></div>
         </details>
+        <section class="panel">
+          <div class="section-title"><h2>系统声音</h2><span class="subtle-label">更改自动保存</span></div>
+          <div class="setting-row"><div><label for="default-audio-mode">默认声音模式</label><p class="hint">开启接收其他设备的系统声音时默认使用的模式。若对方暂不支持接管，会自动回退双端收听。</p><span class="setting-effect">下次开启系统声音时生效</span></div><select id="default-audio-mode" v-model="defaultAudioMode" @change="save"><option value="listen">双端收听</option><option value="takeover">接管（静音对方）</option></select></div>
+        </section>
         <section class="panel">
           <div class="section-title"><h2>输入与剪贴板</h2></div>
           <div class="setting-row"><div><h3>输入法</h3><p class="hint">使用当前控制设备的输入法。</p></div></div>
