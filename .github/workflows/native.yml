@@ -82,6 +82,7 @@ jobs:
           if [[ -z "${ANDROID_NDK_HOME:-}" && -n "${ANDROID_NDK_LATEST_HOME:-}" ]]; then
             export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           fi
-          cargo test --locked -p paneferry-mobile-core
+          cmake --version  # opusic-sys builds the bundled Opus library with the NDK toolchain
+          cargo test --locked -p paneferry-mobile-core --features host-jni
           (cd apps/android && ./gradlew testDebugUnitTest lintDebug)
           bash scripts/build-android.sh

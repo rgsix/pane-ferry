@@ -19,11 +19,30 @@ if [[ ! -f "$ANDROID_NDK_HOME/source.properties" ]]; then
   exit 1
 fi
 
+command -v cmake >/dev/null || { echo '构建 Opus 需要 CMake。' >&2; exit 1; }
 cargo ndk -t arm64-v8a -P 26 -o apps/android/app/src/main/jniLibs build --release -p paneferry-mobile-core
 (cd apps/android && ./gradlew assembleDebug)
 apk="$PWD/apps/android/app/build/outputs/apk/debug/app-debug.apk"
-if ! unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libpaneferry_mobile.so' >/dev/null; then
+# Inspect the actual stripped library in the APK, including on Linux CI.
+library=$(mktemp "${TMPDIR:-/tmp}/paneferry-mobile.XXXXXXXX")
+trap 'rm -f "$library"' EXIT
+if ! unzip -p "$apk" lib/arm64-v8a/libpaneferry_mobile.so > "$library"; then
   echo 'APK 缺少 arm64-v8a 原生接收核心。' >&2
   exit 1
 fi
+llvm=("$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
+exports=$("${llvm[0]}/llvm-nm" -D --defined-only "$library" | awk '{print $NF}')
+for method in Create Client OpenWindow OpenDisplay OpenAudio Command Close; do
+  if ! grep -Fxq "Java_io_lanremoteapp_android_nativebridge_NativeBridge_native$method" <<< "$exports"; then
+    echo "APK 缺少 JNI 导出 native$method。" >&2
+    exit 1
+  fi
+done
+alignments=$("${llvm[0]}/llvm-readelf" -lW "$library" | awk '$1 == "LOAD" {print $NF}')
+while read -r alignment; do
+  if (( alignment < 16384 )); then
+    echo 'APK 原生库未满足 16 KB ELF 对齐。' >&2
+    exit 1
+  fi
+done <<< "$alignments"
 printf 'APK  %s (%s bytes)\n' "$apk" "$(wc -c < "$apk" | tr -d ' ')"
