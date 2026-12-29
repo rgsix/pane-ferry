@@ -1184,7 +1184,7 @@ impl InProcessChannel {
     pub async fn recv(&self) -> Result<LocalMessage> {
         let mut reader = self.reader.lock().await;
         let mut packet = reader.next().await?.context("unexpected local handshake")?;
-        reader.merge.assign_sequence(&mut packet);
+        reader.merge.assign_sequence(&mut packet)?;
         packet.into_local()
     }
 }
@@ -1533,6 +1533,7 @@ impl Service {
 struct Merge {
     barrier: u64,
     sequence: u64,
+    source_high_water: u64,
     reset: u64,
     windows: HashMap<u64, (u64, u64, bool)>,
     media_streams: HashMap<u64, u64>,
@@ -1633,11 +1634,20 @@ impl Merge {
         }
         true
     }
-    fn assign_sequence(&mut self, packet: &mut Packet) {
+    fn assign_sequence(&mut self, packet: &mut Packet) -> Result<()> {
+        // A new control watermark cannot have been overtaken by newer media.
+        // Check touch grants before renumbering can disguise a stale grant.
+        // Older media can still arrive late on a different stream.
+        let source = packet.value()["seq"].as_u64().unwrap_or(0);
+        if packet.value()["type"] == "display.extension.input" {
+            ensure!(source > self.source_high_water, "invalid_protocol");
+        }
+        self.source_high_water = self.source_high_water.max(source);
         if packet.value().get("seq").is_some() {
             self.sequence += 1;
             packet.value_mut()["seq"] = json!(self.sequence);
         }
+        Ok(())
     }
     async fn deliver<W: tokio::io::AsyncWrite + Unpin>(
         &mut self,
@@ -1645,7 +1655,7 @@ impl Merge {
         mut packet: Packet,
         local_binary: bool,
     ) -> Result<()> {
-        self.assign_sequence(&mut packet);
+        self.assign_sequence(&mut packet)?;
         if local_binary && packet.value()["type"] == "frame" {
             tokio::time::timeout(
                 TIMEOUT,
@@ -1766,6 +1776,29 @@ pub async fn receive_bulk<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWr
 mod tests {
     use super::*;
     mod lan_pairing;
+
+    #[test]
+    fn stale_display_input_cannot_gain_a_fresh_sequence_during_merge() -> Result<()> {
+        let mut merge = Merge::default();
+        let mut deliver = |value| {
+            let mut packet = Packet::new(value, 1)?;
+            merge.assign_sequence(&mut packet)?;
+            Ok::<_, anyhow::Error>(packet.value()["seq"].clone())
+        };
+        assert_eq!(deliver(json!({"type":"session.snapshot","seq":12}))?, 1);
+        let input = |seq| json!({"type":"display.extension.input","seq":seq,"allow_input":true});
+        assert_eq!(deliver(input(json!(20)))?, 2);
+        assert_eq!(
+            deliver(json!({"type":"frame","codec":"h264","data":"YQ==","seq":17}))?,
+            3
+        );
+        for seq in [json!(20), json!(19), json!(null), json!("21"), json!(21.0)] {
+            assert!(deliver(input(seq)).is_err());
+        }
+        assert!(deliver(json!({"type":"display.extension.input"})).is_err());
+        assert_eq!(deliver(input(json!(21)))?, 4);
+        Ok(())
+    }
 
     #[test]
     fn display_extensions_bind_the_authenticated_peer_and_keep_offers_local() {
