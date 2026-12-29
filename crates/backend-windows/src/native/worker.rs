@@ -140,6 +140,22 @@ impl PublishingDesktop {
     }
 }
 impl WindowSystem for PublishingDesktop {
+    fn outputs(&mut self) -> Result<Vec<crate::extension::Output>> {
+        extension_display::outputs()
+    }
+    fn check_output(&mut self, output: &crate::extension::Output) -> Result<()> {
+        extension_display::check(output)
+    }
+    fn activate_extension(
+        &mut self,
+        output: &crate::extension::Output,
+        mode: crate::extension::Mode,
+    ) -> Result<crate::extension::Display> {
+        extension_display::activate(output, mode)
+    }
+    fn extension_pointer(&mut self, output: &crate::extension::Output, input: Input) -> Result<()> {
+        extension_display::pointer(output, input)
+    }
     fn monitors(&mut self) -> Result<Vec<crate::Monitor>> {
         self.control.monitors()
     }

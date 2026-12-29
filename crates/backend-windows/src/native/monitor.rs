@@ -2,7 +2,7 @@
 use super::*;
 use windows::Win32::Graphics::Gdi::*;
 
-fn info(handle: HMONITOR) -> Result<MONITORINFOEXW> {
+pub(super) fn info(handle: HMONITOR) -> Result<MONITORINFOEXW> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     ensure!(
@@ -22,7 +22,7 @@ fn info(handle: HMONITOR) -> Result<MONITORINFOEXW> {
     );
     Ok(info)
 }
-fn id(info: &MONITORINFOEXW) -> String {
+pub(super) fn id(info: &MONITORINFOEXW) -> String {
     let end = info
         .szDevice
         .iter()
@@ -41,7 +41,7 @@ unsafe extern "system" fn collect(handle: HMONITOR, _: HDC, _: *mut RECT, data: 
     if let Ok(info) = info(handle) {
         let id = id(&info);
         let r = info.monitorInfo.rcMonitor;
-        let primary = info.monitorInfo.dwFlags & 1 != 0;
+        let primary = info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0;
         let name = format!(
             "Windows 显示器 {}{}",
             monitors.len() + 1,
@@ -73,6 +73,9 @@ unsafe extern "system" fn collect(handle: HMONITOR, _: HDC, _: *mut RECT, data: 
 }
 pub fn list() -> Result<Vec<(crate::Monitor, Target)>> {
     desktop_ready().map_err(|_| anyhow::anyhow!("desktop_locked"))?;
+    enumerate()
+}
+pub(super) fn enumerate() -> Result<Vec<(crate::Monitor, Target)>> {
     let mut values = Vec::new();
     ensure!(
         unsafe {

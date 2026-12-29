@@ -3,6 +3,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 pub mod color;
+pub mod extension;
 #[cfg(any(windows, test))]
 mod icon;
 pub mod input;
@@ -112,6 +113,29 @@ pub enum Input {
 /// Each instance stays on its creating thread. Capture implementations may own
 /// additional workers and expose owned frame tasks without moving COM objects.
 pub trait WindowSystem {
+    fn outputs(&mut self) -> Result<Vec<extension::Output>> {
+        Ok(vec![])
+    }
+    fn check_output(&mut self, output: &extension::Output) -> Result<()> {
+        let outputs = self.outputs()?;
+        anyhow::ensure!(
+            extension::select(&outputs, |d| d == output).is_some(),
+            "display_extension_unavailable"
+        );
+        Ok(())
+    }
+    fn activate_extension(
+        &mut self,
+        output: &extension::Output,
+        _mode: extension::Mode,
+    ) -> Result<extension::Display> {
+        self.check_output(output)?;
+        Ok(extension::Display::new(output.clone(), None))
+    }
+    /// Independent of window/capture input state so management can revoke immediately.
+    fn extension_pointer(&mut self, _output: &extension::Output, _input: Input) -> Result<()> {
+        anyhow::bail!("input_unsupported")
+    }
     fn monitors(&mut self) -> Result<Vec<Monitor>> {
         Ok(Vec::new())
     }

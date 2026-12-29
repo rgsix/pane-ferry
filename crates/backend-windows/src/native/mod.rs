@@ -3,6 +3,7 @@ mod applications;
 mod blend;
 mod capture;
 mod composition;
+mod extension_display;
 mod gpu;
 mod icons;
 mod monitor;
