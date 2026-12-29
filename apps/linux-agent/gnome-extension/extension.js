@@ -17,7 +17,7 @@ import {windowKind, preservesPopupFocus} from './windowPresentation.js';
 // No Eval, shell commands or desktop scaling. Leases
 // belong to the unique D-Bus sender, and die when that helper disconnects.
 const XML = `<node><interface name="io.paneferry.Windows1"><method name="Call"><arg type="s" direction="in"/><arg type="s" direction="out"/></method></interface></node>`;
-const bridgeVersion = 17;
+const bridgeVersion = 18;
 
 function cancelClicks(lease) {
     lease.clickPress?.destroy();
@@ -455,6 +455,37 @@ export default class PaneFerry extends Extension {
             });
         });
     }
+    adaptiveGeometry(lease, r) {
+        // Query or modify only a live compositor object on this lease. Never
+        // activate a window or provision/promote a private capture output here.
+        if (lease.desktop || lease.canvas || lease.cancelled || !this.windows().includes(lease.root))
+            throw new Error('window_unavailable');
+        const w = this.scope(lease.root).find(window => window.get_stable_sequence() === r.window_id);
+        if (!w || String(w.get_id()) !== r.id || w.get_pid() !== r.pid ||
+            w.get_client_type() !== Meta.WindowClientType.WAYLAND) throw new Error('window_unavailable');
+        if (r.op === 'adaptive_place') {
+            if (w.is_fullscreen()) throw new Error('unsupported_fullscreen');
+            if (!validSize(r.width, r.height)) throw new Error('invalid_dimensions');
+            let {width, height, x, y} = r;
+            if (r.restore === true) {
+                if (![x, y].every(n => Number.isInteger(n) && n >= -2147483648 && n <= 2147483647))
+                    throw new Error('invalid_dimensions');
+            } else {
+                this.requireIdleInput(true);
+                const area = w.get_work_area_current_monitor(), rect = w.get_frame_rect();
+                const limits = this.describe(w);
+                width = Math.min(width, area.width, limits.max_width);
+                height = Math.min(height, area.height, limits.max_height);
+                if (!validSize(width, height)) throw new Error('resolution_limited');
+                x = Math.max(area.x, Math.min(rect.x, area.x + area.width - width));
+                y = Math.max(area.y, Math.min(rect.y, area.y + area.height - height));
+            }
+            w.unmaximize();
+            w.move_resize_frame(true, x, y, width, height);
+        }
+        const {x, y, width, height} = w.get_frame_rect();
+        return {x, y, width, height, fullscreen: w.is_fullscreen()};
+    }
     async CallAsync([encoded], invocation) {
         let result;
         try {
@@ -511,6 +542,9 @@ export default class PaneFerry extends Extension {
                 const lease = this.leases.get(r.token);
                 if (!lease || lease.owner !== owner) throw new Error('window_unavailable');
                 if (r.op === 'release') { this.release(r.token); result = {}; }
+                else if (r.op === 'adaptive_geometry' || r.op === 'adaptive_place') {
+                    result = this.adaptiveGeometry(lease, r);
+                }
                 else if (r.op === 'take_click_copy' && !lease.desktop) {
                     // Taking an existing result must never focus a window,
                     // prepare an output or read the current clipboard.
@@ -716,7 +750,7 @@ export default class PaneFerry extends Extension {
             }
             invocation.return_value(new GLib.Variant('(s)', [JSON.stringify({result})]));
         } catch (error) {
-            const allowed = ['desktop_locked', 'desktop_application_unavailable', 'window_unavailable', 'session_controlled', 'session_limit', 'invalid_request', 'invalid_dimensions', 'invalid_text', 'clipboard_copy_failed', 'resolution_limited', 'wayland_text_unavailable', 'local_input_active', 'capture_pending'];
+            const allowed = ['unsupported_fullscreen', 'desktop_locked', 'desktop_application_unavailable', 'window_unavailable', 'session_controlled', 'session_limit', 'invalid_request', 'invalid_dimensions', 'invalid_text', 'clipboard_copy_failed', 'resolution_limited', 'wayland_text_unavailable', 'local_input_active', 'capture_pending'];
             if (!allowed.includes(error.message)) console.error(`PaneFerry compositor API: ${error.message}
 ${error.stack}`);
             invocation.return_value(new GLib.Variant('(s)', [JSON.stringify({error: allowed.includes(error.message) ? error.message : 'wayland_bridge_failed'})]));

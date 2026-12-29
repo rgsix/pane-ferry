@@ -549,3 +549,37 @@ console.log('PASS: idle timer follows first and last lease, disable cancels deta
     assert.equal(f.timers.size, 0);
 }
 console.log('PASS: clipboard read timeout is removed on reply and rejected once on disable');
+
+{
+    const f = fixture(true);
+    f.lease.output = null;
+    f.bridge.ensureOutput = () => { throw new Error('adaptive placement must stay on desktop'); };
+    f.bridge.describe = () => ({max_width: 1920, max_height: 1080});
+    let fullscreen = true, moves = 0;
+    f.root.is_fullscreen = () => fullscreen;
+    f.root.unmaximize = () => assert.equal(fullscreen, false);
+    f.root.move_resize_frame = (user, x, y, width, height) => {
+        assert.equal(user, true);
+        moves++;
+        f.root.get_frame_rect = () => ({x, y, width, height});
+    };
+    const identity = {id: '7', pid: 123}, resize = {...identity, width: 800, height: 1600};
+    const query = f.call('adaptive_geometry', identity);
+    assert.equal(query.replies[0].result.fullscreen, true);
+    assert.equal(f.call('adaptive_place', resize).replies[0].error, 'unsupported_fullscreen');
+    fullscreen = false;
+    assert.equal(f.call('adaptive_place', {...resize, pid: 456}).replies[0].error, 'window_unavailable');
+    assert.equal(f.call('adaptive_place', {...resize, id: '8'}).replies[0].error, 'window_unavailable');
+    assert.equal(f.call('adaptive_place', resize, ':other').replies[0].error, 'window_unavailable');
+    f.bridge.localPointer.localActive = () => true;
+    assert.equal(f.call('adaptive_place', resize).replies[0].error, 'local_input_active');
+    assert.equal(moves, 0);
+    f.bridge.localPointer.localActive = () => false;
+    assert.equal(f.call('adaptive_place', resize).replies[0].result.height, 1080);
+    const restore = {...identity, x: -800, y: 20, width: 720, height: 640, restore: true};
+    const actual = f.call('adaptive_place', restore).replies[0].result;
+    assert.deepEqual(actual, {x: -800, y: 20, width: 720, height: 640, fullscreen: false});
+    assert.equal(moves, 2);
+    assert.equal(f.activations.length, 0);
+    console.log('PASS: scoped in-place adaptive geometry, fullscreen and local input precedence');
+}
