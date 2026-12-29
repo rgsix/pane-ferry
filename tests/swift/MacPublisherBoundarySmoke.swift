@@ -30,6 +30,143 @@ import Darwin
     }
 }
 
+@MainActor private final class AdaptiveSession: PublishedSession {
+    let id = "app", appID = "editor", monitorID: String? = nil
+    var controller: UUID?
+    func valid() -> Bool { true }
+    func hasWindow(_ id: UInt32) -> Bool { id == 7 }
+    func release() {}
+}
+
+@MainActor private final class AdaptiveFixture: AdaptiveTarget {
+    var identity = WindowIdentity(pid: 123, started: 456, bundle_id: "org.fixture", window_id: 7)
+    var frame = CGRect(x: -800, y: 300, width: 760, height: 480)
+    var fullscreen = false, minWidth: CGFloat = 0, changes = 0, delayed = false
+    func read() throws -> (frame: CGRect, fullscreen: Bool) { (frame, fullscreen) }
+    func apply(_ request: CGRect, on screen: WindowScreen?) throws -> CGRect {
+        precondition(!fullscreen)
+        changes += 1
+        if !delayed {
+            frame = request
+            frame.size.width = max(frame.width, minWidth)
+            frame = screen?.bounded(frame) ?? frame
+        }
+        return frame
+    }
+}
+
+@MainActor private func adaptiveBoundaries() throws {
+    let bounds = CGRect(x: -1280, y: 130, width: 1280, height: 720)
+    let visible = CGRect(x: -1280, y: 155, width: 1280, height: 650)
+    let retina = WindowScreen(bounds: bounds, visible: visible, scale: 2, physical: true)
+    let normal = WindowScreen(bounds: bounds, visible: visible, scale: 1, physical: true)
+    let virtual = WindowScreen(bounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+                               visible: bounds, scale: 1, physical: false)
+    let target = AdaptiveFixture(), original = target.frame, key = target.identity
+    precondition(WindowScreen.containing(original, in: [virtual, retina])?.density == 2)
+    precondition(WindowScreen.containing(virtual.bounds, in: [virtual, retina]) == nil)
+    precondition(retina.fit(original, width: 900, height: 600).size == CGSize(width: 450, height: 300))
+    precondition(normal.fit(original, width: 900, height: 600) == CGRect(x: -900, y: 205, width: 900, height: 600))
+    precondition(retina.fit(original, width: 1, height: 1).size == CGSize(width: 320, height: 240))
+    precondition(normal.fit(original, width: 3840, height: 2000) == visible)
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try privateDirectory(directory)
+    let path = directory.appendingPathComponent("mobile_window_restore.json")
+    var clock: TimeInterval = 0
+    func store() throws -> AdaptiveWindows {
+        try AdaptiveWindows(directory: directory, now: { clock }, resolve: { _ in target })
+    }
+    var windows = try store()
+    func resize(_ force: Bool = false) throws -> AdaptiveState {
+        try windows.configure("app", target: target, width: 900, height: 600, force: force, screen: { _ in retina })
+    }
+    func check(_ state: AdaptiveState?, _ expected: AdaptiveState?, line: UInt = #line) { precondition(state == expected, "adaptive state", line: line) }
+    target.fullscreen = true
+    try check(resize(true), .fullscreen)
+    precondition(target.changes == 0 && windows.ids("app").isEmpty)
+    target.fullscreen = false
+    target.minWidth = 570
+    try check(resize(), .active)
+    let mode = try FileManager.default.attributesOfItem(atPath: path.path)[.posixPermissions] as! NSNumber
+    precondition(mode.intValue == 0o600 && target.frame.width == 570)
+    let saved = try Data(contentsOf: path)
+    clock += 1
+    try check(windows.maintain("app", id: 7), nil)
+    target.frame.origin.x += 13
+    try check(windows.maintain("app", id: 7), .pausedLocal)
+    try check(resize(), .pausedLocal)
+    precondition(target.changes == 1)
+    try check(resize(true), .active)
+    target.frame.size.height += 20
+    try check(resize(), .pausedLocal)
+    let unchanged = try Data(contentsOf: path)
+    precondition(saved == unchanged)
+    try check(windows.restore("other", id: 7), nil)
+    target.fullscreen = true
+    try check(windows.restore("app", id: 7), .fullscreen)
+    target.fullscreen = false
+    try check(windows.restore("app", id: 7), .restored)
+    try check(windows.restore("app", id: 7), nil)
+    precondition(target.frame == original)
+    target.delayed = true
+    try check(resize(), .active)
+    target.delayed = false
+    target.frame.size = CGSize(width: 620, height: 300)
+    clock += 0.15
+    try check(windows.maintain("app", id: 7), nil)
+    clock += 1
+    try check(windows.maintain("app", id: 7), nil)
+    windows.disconnect("app", grace: true)
+    clock += 19
+    windows.resume("app")
+    clock += 5
+    windows.expire()
+    precondition(target.frame != original)
+    windows.disconnect("app", grace: true)
+    clock += 20
+    windows.expire()
+    precondition(target.frame == original)
+    try check(resize(), .active)
+    var pair = [Int32](repeating: -1, count: 2)
+    precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+    let client = Client(Wire(pair[0]), local: false), reader = Wire(pair[1])
+    let session = AdaptiveSession()
+    client.adaptive = windows
+    client.session = session
+    session.controller = client.id
+    client.adaptiveState(.active, id: 7, session: "app")
+    client.adaptiveRequested = true
+    client.adaptiveState(.pausedLocal, id: 7, session: "app")
+    client.adaptiveState(.restored, id: 7, session: "app")
+    let first = try reader.read()!, second = try reader.read()!
+    precondition(first["state"] as? String == "paused_local" && first["session_id"] as? String == "app")
+    precondition(first["seq"] as? Int == 1 && second["seq"] as? Int == 2)
+    client.detach()
+    precondition(!client.adaptiveRequested)
+    precondition(target.frame == original)
+    try check(resize(), .active)
+    windows = try store()
+    precondition(target.frame == original && windows.ids("").isEmpty)
+    for mismatch in [
+        WindowIdentity(pid: 124, started: 456, bundle_id: key.bundle_id, window_id: 7),
+        WindowIdentity(pid: 123, started: 567, bundle_id: key.bundle_id, window_id: 7),
+        WindowIdentity(pid: 123, started: 456, bundle_id: "org.other", window_id: 7),
+        WindowIdentity(pid: 123, started: 456, bundle_id: key.bundle_id, window_id: 8)
+    ] {
+        target.identity = key
+        target.frame = original
+        try check(resize(), .active)
+        target.identity = mismatch
+        let before = target.changes
+        windows = try store()
+        precondition(before == target.changes && windows.ids("").isEmpty)
+    }
+    let cleaned = try JSONSerialization.jsonObject(with: Data(contentsOf: path)) as! [Any]
+    precondition(cleaned.isEmpty)
+    print("PASS: physical display scale, App constraints, fullscreen, takeover, grace and exact crash recovery")
+}
+
 @main struct MacPublisherBoundarySmoke {
     static func desktopGeometry() {
         let main = CGRect(x: 0, y: 0, width: 1440, height: 900)
@@ -162,6 +299,18 @@ import Darwin
         let window: UInt32 = 9
         try await node.handle(["type":"window.focus", "window_id":window], client)
         try await reject(.input_unsupported, ["type":"window.configure", "window_id":window, "width":800, "height":600])
+        try await reject(.input_unsupported, ["type":"window.restore"])
+        let configure: [String:Any] = ["type":"window.configure", "window_id":window, "width":800, "height":600, "adaptive":true]
+        try await reject(.input_unsupported, configure)
+        for key in ["adaptive", "force", "unexpected"] {
+            for bad: Any in [1 as Any, "true", NSNull()] {
+                var invalid = configure
+                invalid[key] = bad
+                try await reject(.invalid_request, invalid)
+            }
+        }
+        try await reject(.invalid_request, ["type":"window.restore", "window_id":NSNull()])
+        try await reject(.invalid_request, ["type":"window.restore", "all":true])
         try await reject(.input_unsupported, ["type":"window.close.request", "window_id":window])
         try await reject(.window_unavailable, ["type":"window.focus", "window_id":UInt32(42)])
         let ctrl: [String: Any] = ["type":"input.key.logical", "window_id":window, "key":"Control_L", "pressed":true]
@@ -375,7 +524,7 @@ import Darwin
                 let hello = try request(wire, "hello")
                 precondition(hello["type"] as? String == "hello")
                 let capabilities = Set(hello["capabilities"] as! [String])
-                precondition(capabilities.isSuperset(of: ["desktop.list", "desktop.start", "window.list", "session.resume"]))
+                precondition(capabilities.isSuperset(of: ["desktop.list", "desktop.start", "window.list", "session.resume", "window.adaptive.v1"]))
                 for capability in ["display.extension.source.v1", "display.extension.mode.v1", "display.extension.touch.v1"] {
                     precondition(capabilities.contains(capability) == ScreenExtension.available)
                 }
@@ -489,6 +638,7 @@ import Darwin
         sender.finish(); receiver.finish()
     }
     @MainActor static func main() async throws {
+        try adaptiveBoundaries()
         catalogBoundaries()
         desktopGeometry()
         try await desktopBoundaries()

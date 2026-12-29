@@ -27,6 +27,9 @@ func privateDirectory(_ path: URL) throws {
 }
 func savePrivate(_ value: Any, to path: URL) throws {
     let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+    try savePrivateData(data, to: path)
+}
+func savePrivateData(_ data: Data, to path: URL) throws {
     let temporary = path.deletingLastPathComponent().appendingPathComponent(".save-\(UUID().uuidString)")
     guard FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600]) else { throw NodeError.invalid_request }
     defer { try? FileManager.default.removeItem(at: temporary) }

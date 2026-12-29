@@ -17,24 +17,38 @@ func wireBoolean(_ value: Any?) -> Bool? {
     return number.boolValue
 }
 
+private func wireUInt32(_ value: Any?) -> UInt32? {
+    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+    return UInt32(number.stringValue)
+}
+
 final class Client {
     let id=UUID(),wire:Wire,local:Bool
     let rate=VideoRateController()
     var extensionOnly = false
+    var adaptiveRequested = false
+    weak var adaptive: AdaptiveWindows?
+    @MainActor func adaptiveState(_ state: AdaptiveState, id: UInt32, session: String) {
+        guard adaptiveRequested, self.session?.id == session, self.session?.controller == self.id else { return }
+        wire.send(["type":"window.adaptive.state", "window_id":id, "state":state.rawValue], session:session)
+    }
     var session:PublishedSession?,captures=[UInt32:WindowCapture](),video=false,attaching=false
     init(_ wire:Wire,local:Bool) { self.wire=wire;self.local=local }
-    @MainActor func detach() {
+    @MainActor func detach(grace: Bool = false) {
         for capture in captures.values { capture.stop() }
         captures.removeAll()
         if let session, session.controller == id {
+            adaptive?.disconnect(session.id, grace: grace)
             session.release()
             session.controller = nil
         }
+        adaptiveRequested = false
         session = nil
     }
 }
 @MainActor final class Node: NSObject, NSApplicationDelegate {
     let publisher:Publisher
+    let adaptive: AdaptiveWindows
     private let icons = AppIconCache()
     let desktopSystem: DesktopSystem
     let screenExtension: ScreenExtension
@@ -54,7 +68,12 @@ final class Client {
         try privateDirectory(directory)
         instanceLock=open(directory.appendingPathComponent(".service.lock").path,O_RDWR|O_CREAT|O_NOFOLLOW,0o600)
         guard instanceLock>=0,flock(instanceLock,LOCK_EX|LOCK_NB)==0 else { throw NodeError.invalid_request }
-        publisher=try Publisher(directory:directory);super.init()
+        publisher=try Publisher(directory:directory)
+        adaptive=try AdaptiveWindows(directory:directory)
+        super.init()
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        adaptive.releaseAll()
     }
     func applicationDidFinishLaunching(_ notification:Notification) {
         do { try listen("node.sock",local:false);try listen("management.sock",local:true) }
@@ -84,7 +103,7 @@ final class Client {
                 DispatchQueue.global().async {
                     do {
                         guard let hello=try wire.read(),hello["type"] as? String == "hello",hello.count==2 else { throw NodeError.invalid_request }
-                        var capabilities = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos","input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list","app.discovery","window.list","desktop.list","desktop.start"]
+                        var capabilities = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos","input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list","app.discovery","window.list","window.adaptive.v1","desktop.list","desktop.start"]
                         if ScreenExtension.available {
                             capabilities += ["display.extension.source.v1", "display.extension.feedback.v1",
                                              "display.extension.resume.v1", "display.extension.mode.v1",
@@ -111,7 +130,7 @@ final class Client {
                         }
                     } catch { wire.send(["type":"error","code":"invalid_request"]) }
                     wire.finish()
-                    Task { @MainActor in node.screenExtension.disconnected(client);client.detach();node.clients.removeValue(forKey:client.id) }
+                    Task { @MainActor in node.screenExtension.disconnected(client);client.detach(grace:true);node.clients.removeValue(forKey:client.id) }
                 }
             }
         }
@@ -140,6 +159,7 @@ final class Client {
         listeners.removeAll()
         client.wire.send(["type":"node.stopping"])
         client.wire.flushAndFinish()
+        adaptive.releaseAll()
         close(instanceLock)
         terminate()
     }
@@ -148,6 +168,7 @@ final class Client {
     }
     func checkSessions() {
         screenExtension.maintain()
+        adaptive.expire()
         for client in clients.values {
             guard let session=client.session else { continue }
             let failure: NodeError
@@ -155,7 +176,19 @@ final class Client {
             else if desktopSystem.locked { failure = .desktop_locked }
             else if !desktopSystem.recording { failure = .screen_recording_required }
             else if !session.valid() { failure = .session_exited }
-            else { continue }
+            else {
+                if let app = session as? PublishedApplication {
+                    for id in adaptive.ids(app.id) {
+                        if let state = try? adaptive.maintain(app.id, id:id) {
+                            client.adaptiveState(state, id:id, session:app.id)
+                        }
+                        if let member = app.member(id), member.measuredFrame != member.lastFrame {
+                            Task { @MainActor in try? await self.updateWindow(member, app, client) }
+                        }
+                    }
+                }
+                continue
+            }
             client.wire.send(["type":"error","code":failure.rawValue],session:session.id)
             client.detach();client.wire.finish()
         }
@@ -169,6 +202,7 @@ final class Client {
                 guard !client.attaching,let session=client.session as? PublishedApplication,owns(session,client) else { continue }
                 let change=publisher.refresh(session,from:list)
                 for id in change.removed {
+                    _ = try? adaptive.restore(session.id, id:id)
                     client.captures.removeValue(forKey:id)?.stop()
                     client.wire.send(["type":"window.destroyed","window_id":id],session:session.id)
                 }
@@ -194,6 +228,7 @@ final class Client {
         }
         if id==session.target.window.windowID { client.detach();client.wire.finish() }
         else {
+            _ = try? adaptive.restore(session.id, id:id)
             session.windows.removeValue(forKey:id)?.release();session.retired.insert(id)
             client.wire.send(["type":"window.destroyed","window_id":id],session:session.id)
         }
@@ -220,6 +255,8 @@ final class Client {
         guard client.session==nil,client.video else { throw NodeError.invalid_request }
         guard desktopSystem.recording else { throw NodeError.screen_recording_required }
         session.controller=client.id;client.session=session
+        client.adaptive = adaptive
+        adaptive.resume(session.id)
         client.attaching=true;defer { client.attaching=false }
         do {
             if let desktop = session as? PublishedDesktop {
@@ -230,6 +267,9 @@ final class Client {
             let list=try await publisher.scan()
             guard owns(session,client) else { throw NodeError.session_exited }
             _ = publisher.refresh(session,from:list)
+            for member in session.windows.values where member.valid() && member.measuredFrame != member.lastFrame {
+                measure(member, session)
+            }
             if snapshot { client.wire.send(["type":"session.snapshot","windows":session.metadata],session:session.id) }
             else { for metadata in session.metadata { client.wire.send(metadata,session:session.id) } }
             try await startCapture(session.root,session,client)
@@ -250,6 +290,22 @@ final class Client {
         }
         throw NodeError.window_unavailable
     }
+    private func measure(_ member: PublishedWindow, _ session: PublishedApplication) {
+        let others = session.windows.values.filter { $0 !== member }.reduce(0) { $0 + $1.width * $1.height }
+        member.measure(budget: max(1, 16_000_000 - others))
+        member.revision += 1
+    }
+
+    private func updateWindow(_ member: PublishedWindow, _ session: PublishedApplication, _ client: Client) async throws {
+        let id = member.target.window.windowID
+        guard owns(session,client), session.member(id) === member else { throw NodeError.window_unavailable }
+        measure(member, session)
+        var meta = member.metadata
+        meta["type"] = "window.metadata"
+        client.wire.send(meta, session:session.id)
+        try await client.captures[id]?.update(width:member.width, height:member.height, revision:member.revision)
+    }
+
     func handle(_ request:[String:Any],_ client:Client) async throws {
         guard let type=request["type"] as? String else { throw NodeError.invalid_request }
         if type == "local.binary_frame.enable" {
@@ -268,11 +324,23 @@ final class Client {
             "desktop.list":[], "desktop.start":["monitor_id","request_id"],
             "video.enable":["codec","max_fps","feedback"],"video.configure":["max_fps"],"video.feedback":["frame_id"],"video.keyframe":["window_id"],
             "app.launch":["app_id","request_id","backend","attach","scale_factor"],"session.resume":["session_id"],"session.detach":[],
-            "window.focus":["window_id"],"window.close.request":["window_id"],"window.configure":["window_id","width","height"],
+            "window.focus":["window_id"],"window.close.request":["window_id"],"window.configure":["window_id","width","height","adaptive","force"],"window.restore":["window_id"],
             "input.pointer":["window_id","x","y","button","pressed"],"input.key.logical":["window_id","key","pressed"],
             "input.text.commit":["window_id","text"],"clipboard.paste":["window_id","text"],"clipboard.copy":["window_id","request_id"],
             "clipboard.cut":["window_id","request_id"],"clipboard.inline.paste":["window_id","bundle"],"clipboard.inline.copy":["window_id","request_id","cut"]]
         guard let schema=schemas[type],Set(request.keys).subtracting(["type","version"]).isSubset(of:schema) else { throw NodeError.invalid_request }
+        if type == "window.configure" {
+            for key in ["adaptive", "force"] where request[key] != nil && wireBoolean(request[key]) == nil {
+                throw NodeError.invalid_request
+            }
+            guard wireBoolean(request["force"]) != true || wireBoolean(request["adaptive"]) == true,
+                  wireUInt32(request["window_id"]) != nil,
+                  let width = wireUInt32(request["width"]), let height = wireUInt32(request["height"]),
+                  dimensions(Int(width), Int(height)) else { throw NodeError.invalid_request }
+        }
+        if type == "window.restore", request["window_id"] != nil, wireUInt32(request["window_id"]) == nil {
+            throw NodeError.invalid_request
+        }
         if client.extensionOnly {
             if type == "input.pointer" { try screenExtension.pointer(request, client: client); return }
             if type == "video.keyframe" { try screenExtension.keyframe(client, window: request["window_id"] as? UInt32); return }
@@ -414,12 +482,25 @@ final class Client {
         case "app.launch":
             guard let app=request["app_id"] as? String,let id=request["request_id"] as? String,request["backend"] as? String == "native" else { throw NodeError.invalid_request }
             let session = try await publisher.launch(app, id)
-            client.wire.send(["type":"session.started","backend":"native","display":0,"scale_factor":2],session:session.id)
+            client.wire.send(["type":"session.started","backend":"native","display":0,"scale_factor":session.root.backingScale],session:session.id)
             if request["attach"] as? Bool != false { try await attach(session,client,snapshot:false) }
         case "session.resume":
             guard let id=request["session_id"] as? String,identifier(id),let session=publisher.sessions[id] else { throw NodeError.session_expired }
             try await attach(session,client,snapshot:true)
         case "session.detach":client.detach();client.wire.finish()
+        case "window.restore":
+            guard publisher.sharing else { throw NodeError.sharing_disabled }
+            guard let current = client.session, current.controller == client.id else { throw NodeError.window_unavailable }
+            guard let session = current as? PublishedApplication else { throw NodeError.input_unsupported }
+            let ids = wireUInt32(request["window_id"]).map { [$0] } ?? adaptive.ids(session.id)
+            for id in ids where adaptive.ids(session.id).contains(id) {
+                guard owns(session,client), let member = session.member(id) else { throw NodeError.window_unavailable }
+                try member.ensureInput()
+                if let state = try adaptive.restore(session.id, id:id) {
+                    client.adaptiveState(state, id:id, session:session.id)
+                    if state == .restored { try await updateWindow(member, session, client) }
+                }
+            }
         default:
             guard publisher.sharing else { throw NodeError.sharing_disabled }
             guard let session = client.session, session.controller == client.id,
@@ -458,13 +539,31 @@ final class Client {
                 guard AXUIElementCopyAttributeValue(window,kAXCloseButtonAttribute as CFString,&button) == .success,let button=button,CFGetTypeID(button)==AXUIElementGetTypeID() else { throw NodeError.window_unavailable }
                 AXUIElementPerformAction(button as! AXUIElement,kAXPressAction as CFString)
             case "window.configure":
-                guard let width=request["width"] as? Int,let height=request["height"] as? Int,dimensions(width,height),session.windows.values.filter({$0 !== member}).reduce(0,{$0+$1.width*$1.height})+width*height<=16_000_000 else { throw NodeError.invalid_request }
-                if member.width == width && member.height == height { return }
-                let window=try member.axWindow();var size=CGSize(width:max(160,width/2),height:max(100,height/2))
-                guard let value=AXValueCreate(.cgSize,&size),AXUIElementSetAttributeValue(window,kAXSizeAttribute as CFString,value) == .success else { throw NodeError.window_unavailable }
-                _ = member.valid();member.width=width;member.height=height;member.revision+=1
-                var meta=member.metadata;meta["type"]="window.metadata";client.wire.send(meta,session:session.id)
-                try await client.captures[member.target.window.windowID]?.update(width:width,height:height,revision:member.revision)
+                guard let width=request["width"] as? Int, let height=request["height"] as? Int,
+                      session.windows.values.filter({$0 !== member}).reduce(0,{$0+$1.width*$1.height})+width*height<=16_000_000
+                else { throw NodeError.invalid_request }
+                let automatic = wireBoolean(request["adaptive"]) == true
+                if automatic { client.adaptiveRequested = true }
+                let target = try AXTarget(member, exact: automatic)
+                if automatic {
+                    let state = try adaptive.configure(session.id, target:target, width:width, height:height,
+                                                       force:wireBoolean(request["force"]) == true, screen:WindowScreen.current)
+                    client.adaptiveState(state, id:window, session:session.id)
+                    guard state == .active else { return }
+                    // AX can return before the application processes its minimum size.
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                    guard owns(session,client) else { throw NodeError.session_exited }
+                    if let change = try adaptive.maintain(session.id, id:window) {
+                        client.adaptiveState(change, id:window, session:session.id)
+                    }
+                } else {
+                    let before = try target.read()
+                    guard !before.fullscreen, let screen = WindowScreen.current(before.frame) else { throw NodeError.input_unsupported }
+                    let desired = screen.fit(before.frame, width:width, height:height)
+                    guard before.frame != desired else { return }
+                    _ = try target.apply(desired, on:screen)
+                }
+                try await updateWindow(member, session, client)
             default:
                 try await handleInput(type, request, client, session, window, member) {
                     session.member(window) === member &&

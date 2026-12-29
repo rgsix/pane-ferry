@@ -12,5 +12,17 @@ app.setActivationPolicy(.accessory)
 MainActor.assumeIsolated { do {
     let node=try Node(directory)
     app.delegate=node
-    withExtendedLifetime(node) { app.run() }
+    let signals = [SIGTERM, SIGINT].map { number in
+        signal(number, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+        source.setEventHandler {
+            MainActor.assumeIsolated {
+                node.adaptive.releaseAll()
+                app.terminate(nil)
+            }
+        }
+        source.resume()
+        return source
+    }
+    withExtendedLifetime((node, signals)) { app.run() }
 } catch { fputs("窗渡 PaneFerry: service configuration unavailable\n",stderr);exit(1) } }

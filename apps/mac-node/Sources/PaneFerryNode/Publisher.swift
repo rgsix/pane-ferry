@@ -368,20 +368,29 @@ final class PublishedWindow: PublishedInput {
     var target:Target
     let parentID:UInt32?, rootApplication:NSRunningApplication
     var revision:UInt64=1
-    var width:Int, height:Int
+    var width=1, height=1, backingScale=1
     var keys=Set<String>(), buttons=Set<Int>()
     var pointerSerial=0
     var clicks=MouseClickSequence()
+    var measuredFrame = CGRect.zero
     var lastFrame:CGRect
     init(_ target:Target,parentID:UInt32? = nil,rootApplication:NSRunningApplication? = nil) {
         self.target=target;self.parentID=parentID;self.rootApplication=rootApplication ?? target.application
         lastFrame=target.window.frame
-        let scale=min(2.0,sqrt(Double(pixelLimit)/max(1,lastFrame.width*lastFrame.height)))
-        width=min(4096,max(1,Int(lastFrame.width*scale)));height=min(4096,max(1,Int(lastFrame.height*scale)))
+        measure(budget: pixelLimit)
+    }
+    func measure(budget: Int) {
+        measuredFrame = lastFrame
+        let density = WindowScreen.current(lastFrame)?.density ?? 1
+        backingScale = density >= 1.5 ? 2 : 1
+        let scale = min(density, 4096 / max(1, lastFrame.width, lastFrame.height),
+                        sqrt(Double(min(pixelLimit, budget)) / max(1, lastFrame.width * lastFrame.height)))
+        width = max(1, Int(lastFrame.width * scale))
+        height = max(1, Int(lastFrame.height * scale))
     }
     var metadata:[String:Any] {
         ["type":"window.created","window_id":target.window.windowID,"parent_id":parentID as Any? ?? NSNull(),"title":String((target.window.title ?? target.app.name).prefix(512)),
-         "role":parentID == nil ? "toplevel":"dialog","x":0,"y":0,"width":width,"height":height,"scale_factor":2,"scale_mode":"source","geometry_revision":revision,"visible":target.window.isOnScreen]
+         "role":parentID == nil ? "toplevel":"dialog","x":0,"y":0,"width":width,"height":height,"scale_factor":backingScale,"scale_mode":"source","geometry_revision":revision,"visible":target.window.isOnScreen]
     }
     func valid() -> Bool {
         guard !target.application.isTerminated, target.identity.current,
