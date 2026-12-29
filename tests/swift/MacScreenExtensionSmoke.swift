@@ -494,7 +494,13 @@ private func connection(local: Bool = false) -> (Client, Wire) {
         try isolation.resume(session)
         panel.orderFront(nil)
         precondition(CGDisplayBounds(isolatedID).contains(target.read().frame))
-        let resized = try windows.configure(session, target:target, width:360, height:520, force:false,
+        guard let mode = CGDisplayCopyDisplayMode(isolatedID) else { throw NodeError.display_extension_unavailable }
+        let scale = mode.pixelWidth / mode.width
+        precondition([1,2].contains(scale) && mode.pixelHeight == mode.height * scale)
+        let pixels = PublishedWindow.captureGeometry(target.read().frame, budget:pixelLimit, screens:WindowScreen.screens())
+        precondition(pixels == (480 * scale, 320 * scale, scale))
+        print("PASS isolation round \(round), \(mode.pixelWidth)x\(mode.pixelHeight) at \(scale)x, window \(pixels.width)x\(pixels.height)")
+        let resized = try windows.configure(session, target:target, width:360 * scale, height:520 * scale, force:false,
                                             screen:{ isolation.resizeScreen(session, frame:$0) })
         precondition(resized == .active && target.read().frame.size == CGSize(width:360, height:520))
         let monitors = try system.monitors()

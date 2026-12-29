@@ -398,12 +398,13 @@ final class PublishedWindow: PublishedInput {
     }
     func measure(budget: Int) {
         measuredFrame = lastFrame
-        let density = WindowScreen.current(lastFrame)?.density ?? 1
-        backingScale = density >= 1.5 ? 2 : 1
-        let scale = min(density, 4096 / max(1, lastFrame.width, lastFrame.height),
-                        sqrt(Double(min(pixelLimit, budget)) / max(1, lastFrame.width * lastFrame.height)))
-        width = max(1, Int(lastFrame.width * scale))
-        height = max(1, Int(lastFrame.height * scale))
+        (width, height, backingScale) = Self.captureGeometry(lastFrame, budget:budget, screens:WindowScreen.screens())
+    }
+    static func captureGeometry(_ frame: CGRect, budget: Int, screens: [WindowScreen]) -> (width:Int, height:Int, scale:Int) {
+        let density = WindowScreen.backingScreen(frame, in:screens)?.density ?? 1
+        let scale = min(density, 4096 / max(1, frame.width, frame.height),
+                        sqrt(Double(min(pixelLimit, budget)) / max(1, frame.width * frame.height)))
+        return (max(1, Int(frame.width * scale)), max(1, Int(frame.height * scale)), density >= 1.5 ? 2 : 1)
     }
     var metadata:[String:Any] {
         ["type":"window.created","window_id":target.window.windowID,"parent_id":parentID as Any? ?? NSNull(),"title":String((target.window.title ?? target.app.name).prefix(512)),

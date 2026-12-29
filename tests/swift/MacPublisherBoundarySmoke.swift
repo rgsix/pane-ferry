@@ -106,6 +106,13 @@ private final class IsolationDisplay: ExtensionDisplay {
     let target = AdaptiveFixture(), original = target.frame, key = target.identity
     precondition(WindowScreen.containing(original, in: [virtual, retina])?.density == 2)
     precondition(WindowScreen.containing(virtual.bounds, in: [virtual, retina]) == nil)
+    let logical = CGRect(x:0, y:0, width:1680, height:1050)
+    let isolated = WindowScreen(bounds:logical, visible:logical, scale:2, physical:false)
+    precondition(WindowScreen.containing(logical, in:[normal, isolated]) == nil)
+    precondition(PublishedWindow.captureGeometry(logical, budget:pixelLimit, screens:[normal, isolated]) == (3360,2100,2))
+    precondition(PublishedWindow.captureGeometry(logical, budget:pixelLimit, screens:[retina, virtual]) == (1680,1050,1))
+    let capped = PublishedWindow.captureGeometry(logical, budget:1_000_000, screens:[isolated])
+    precondition(capped.width * capped.height <= 1_000_000 && capped.scale == 2)
     precondition(retina.fit(original, width: 900, height: 600).size == CGSize(width: 450, height: 300))
     precondition(normal.fit(original, width: 900, height: 600) == CGRect(x: -900, y: 205, width: 900, height: 600))
     precondition(retina.fit(original, width: 1, height: 1).size == CGSize(width: 320, height: 240))

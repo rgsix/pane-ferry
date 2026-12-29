@@ -77,11 +77,13 @@ enum LaunchMode: String {
             system.isolationID = display?.displayID
         }
         guard let display else { throw NodeError.display_extension_unavailable }
-        _ = try await display.waitForMode { ticket == generation && self.display === display }
+        let mode = try await display.waitForMode { ticket == generation && self.display === display }
         // NSScreen can lag CGDisplayIsActive after a hot plug.
         for _ in 0..<20 {
             try authorize(ticket)
-            if screen != nil { return }
+            if let screen, screen.density == CGFloat(mode.scale),
+               screen.bounds.width * screen.density == CGFloat(mode.width),
+               screen.bounds.height * screen.density == CGFloat(mode.height) { return }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         throw NodeError.display_extension_unavailable

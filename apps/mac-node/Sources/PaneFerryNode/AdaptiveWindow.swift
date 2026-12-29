@@ -41,12 +41,18 @@ struct WindowScreen {
     }
 
     static func containing(_ frame: CGRect, in screens: [WindowScreen]) -> WindowScreen? {
+        guard let best = backingScreen(frame, in:screens), best.physical, !best.visible.isEmpty else { return nil }
+        return best
+    }
+
+    // Capture follows the window's backing pixels even on a private output.
+    // This lookup alone must never authorize moving or publishing a display.
+    static func backingScreen(_ frame: CGRect, in screens: [WindowScreen]) -> WindowScreen? {
         func area(_ screen: WindowScreen) -> CGFloat {
             let overlap = screen.bounds.intersection(frame)
             return overlap.isNull ? 0 : overlap.width * overlap.height
         }
-        guard let best = screens.max(by: { area($0) < area($1) }), area(best) > 0,
-              best.physical, !best.visible.isEmpty else { return nil }
+        guard let best = screens.max(by: { area($0) < area($1) }), area(best) > 0 else { return nil }
         return best
     }
 
