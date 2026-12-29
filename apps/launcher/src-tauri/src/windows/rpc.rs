@@ -162,6 +162,17 @@ pub fn encode_ipc_message(message: LocalMessage) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// A normal focus stays process-local. Only a user action on a
+/// negotiated isolated application may request a foreground activation.
+pub fn validate_activation(body: &Value, isolated: bool) -> Result<(), String> {
+    if let Some(activate) = body.get("activate") {
+        if body["type"] != "window.focus" || !activate.is_boolean() || !isolated {
+            return Err("当前窗口不支持临时激活。".into());
+        }
+    }
+    Ok(())
+}
+
 pub async fn write<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     body: &Value,

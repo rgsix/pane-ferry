@@ -707,6 +707,7 @@ async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>) {
             video_fps: Some(fps),
             application_key: Some(key),
             launch_mode: None,
+            isolated_window: false,
             background,
         },
     )

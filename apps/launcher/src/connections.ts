@@ -1,8 +1,11 @@
-import type { AppInfo, DesktopWindow, SessionInfo } from "./launcher-types";
+import type { AppInfo, DesktopWindow, LaunchMode, SessionInfo } from "./launcher-types";
 
 export type Connection = {
   key: string;
   appId: string;
+  // The session may have been launched via a different application ID.
+  catalogWindowId?: string;
+  launchMode?: LaunchMode;
   sessionId: string | null;
   name: string;
   title: string;
@@ -34,6 +37,7 @@ export function connections(
     const app = apps.find(a => a.id === session.app_id);
     rows.set(`session:${session.session_id}`, {
       key: `session:${session.session_id}`, appId: session.app_id, sessionId: session.session_id,
+      catalogWindowId: window?.id, launchMode: session.launch_mode ?? undefined,
       name: window?.name || app?.name || session.app_id,
       title: window?.title || (originalDesktop ? "已接管的桌面窗口" : session.launch_mode === "isolated" ? "独立后台会话" : "远程应用窗口"),
       icon_png: window?.icon_png || app?.icon_png,
@@ -52,6 +56,8 @@ export function connections(
       continue;
     }
     rows.set(key, {
+      catalogWindowId: window.id,
+      launchMode: sessions.find(s => s.session_id === sessionId)?.launch_mode ?? undefined,
       key, appId: window.id, sessionId, name: window.name, title: window.title || "无标题窗口",
       icon_png: window.icon_png, kind: "desktop", minimized: window.minimized, controlled: window.controlled,
       applicationKey: window.application_key || window.app_id || window.id,

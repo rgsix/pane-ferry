@@ -595,9 +595,15 @@ async fn launch_app(
     video_fps: Option<u8>,
     application_key: Option<String>,
     launch_mode: Option<transport::LaunchMode>,
+    isolated_window: Option<bool>,
 ) -> Result<LaunchResult, LaunchFailure> {
     endpoint.validate()?;
     requested_video_fps(video_fps)?;
+    let isolated_window = isolated_window.unwrap_or(false);
+    if isolated_window && (launch_mode != Some(transport::LaunchMode::Isolated) || scene.is_some())
+    {
+        return Err(transport::Error::Invalid("并发隔离需要已列出的应用窗口。").into());
+    }
     transport::validate_id(&app_id)?;
     transport::validate_id(&request_id)?;
     if let Some(key) = &application_key {
@@ -633,6 +639,7 @@ async fn launch_app(
             video_fps,
             application_key,
             launch_mode,
+            isolated_window,
             background: false,
         },
     )
@@ -663,6 +670,7 @@ struct LaunchRequest {
     video_fps: Option<u8>,
     application_key: Option<String>,
     launch_mode: Option<transport::LaunchMode>,
+    isolated_window: bool,
     background: bool,
 }
 async fn launch_connected(
@@ -701,16 +709,22 @@ async fn launch_connected(
         // Startup uses ordinary resolution. Existing sessions retain source scale.
         let target = resolve_target(app, endpoint).await?;
         peer.check_active()?;
-        let session = transport::launch_native(
-            &target,
-            &request.app_id,
-            &request.request_id,
-            request.render_scale.unwrap_or(1),
-            scene,
-            request.launch_mode,
-        )
-        .await?;
-        let message = if request.app_id.starts_with("window-") {
+        let session = if request.isolated_window {
+            transport::attach_isolated_window(&target, &request.app_id, &request.request_id).await?
+        } else {
+            transport::launch_native(
+                &target,
+                &request.app_id,
+                &request.request_id,
+                request.render_scale.unwrap_or(1),
+                scene,
+                request.launch_mode,
+            )
+            .await?
+        };
+        let message = if request.isolated_window {
+            "已请求并发隔离，关闭接收窗口后归还原窗口。"
+        } else if request.app_id.starts_with("window-") {
             "现有窗口客户端已启动，原应用的内容和登录状态保留。"
         } else {
             "已连接应用窗口；已有窗口保留原缩放。实际接收像素与放大比例见窗口标题。"
@@ -962,9 +976,16 @@ async fn receiver_send(
     }
 }
 #[tauri::command]
-async fn receiver_disconnect(window: tauri::WebviewWindow) -> Result<(), String> {
+async fn receiver_disconnect(
+    window: tauri::WebviewWindow,
+    detach: Option<bool>,
+) -> Result<(), String> {
     #[cfg(windows)]
-    receiver::disconnect(window.label());
-    let _ = window;
+    if detach == Some(true) {
+        receiver::detach(window.label()).await;
+    } else {
+        receiver::disconnect(window.label());
+    }
+    let _ = (window, detach);
     Ok(())
 }

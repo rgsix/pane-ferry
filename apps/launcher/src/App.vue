@@ -37,6 +37,7 @@ const currentPage = computed(() => navigation.find(item => item.id === activePag
 const endpoint = ref<Endpoint>({ peerId: "" }),
   apps = ref<AppInfo[]>([]),
   desktopWindows = ref<DesktopWindow[]>([]),
+  concurrentWindow = ref(false),
   desktopMonitors = ref<DesktopMonitor[]>([]),
   discoveryWarning = ref(""),
   windowWarning = ref(""),
@@ -675,6 +676,7 @@ function restoreCatalog() {
   catalogSavedAt.value = cached?.savedAt ?? null;
   catalogPersisted.value = catalogCache.isPersisted(signature());
   desktopWindows.value = [];
+  concurrentWindow.value = false;
   desktopMonitors.value = [];
   sessions.value = [];
   runtimeEndpoint.value = "";
@@ -698,6 +700,7 @@ function showSharingDisabled() {
   actionConnectionError.value = false;
   sessions.value = [];
   desktopWindows.value = [];
+  concurrentWindow.value = false;
   desktopMonitors.value = [];
   windowWarning.value = sessionWarning.value = monitorWarning.value = "";
   runtimeEndpoint.value = "";
@@ -757,6 +760,7 @@ async function readRuntime(sent = { ...endpoint.value }) {
     sessionWarning.value = "";
     runtimeEndpoint.value = endpointKey(sent);
   } else sessionWarning.value = `会话读取失败：${requestFailure(running.reason).message}`;
+  concurrentWindow.value = desktop.status === "fulfilled" && desktop.value.concurrent_window === true;
   if (desktop.status === "fulfilled") {
     desktopWindows.value = desktop.value.windows;
     windowWarning.value = desktop.value.unavailable_reason || "";
@@ -827,7 +831,11 @@ function catalogLaunchLabel(app: AppInfo) {
   if (app.launch_modes?.[0] === "isolated") return "独立后台运行";
   return "打开应用";
 }
-async function launch(app: LaunchTarget, launchMode?: LaunchMode) {
+async function isolate(row: Connection) {
+  if (!concurrentWindow.value || !row.catalogWindowId || row.controlled || row.launchMode === "isolated") return;
+  await launch({ id: row.catalogWindowId, name: row.name, icon_png: row.icon_png, application_key: row.applicationKey }, "isolated", true);
+}
+async function launch(app: LaunchTarget, launchMode?: LaunchMode, isolatedWindow = false) {
   if (busy.value || !valid.value || app.unavailable_reason || isStarting(app.id)) return;
   if (launchMode === "desktop") {
     const matches = desktopWindows.value.filter(window => window.app_id === app.id);
@@ -853,7 +861,7 @@ async function launch(app: LaunchTarget, launchMode?: LaunchMode) {
     width: Math.max(640, Math.floor(window.screen.availWidth * canvasScale)),
     height: Math.max(480, Math.floor(Math.max(240, window.screen.availHeight - 40) * canvasScale)),
   } : null;
-  const key = `${signature()}:${app.id}:native:${scale}${launchMode ? `:${launchMode}` : ""}${scene ? `:scene:${scene.width}x${scene.height}` : ""}`;
+  const key = `${signature()}:${app.id}:${isolatedWindow ? "window" : "native"}:${scale}${launchMode ? `:${launchMode}` : ""}${scene ? `:scene:${scene.width}x${scene.height}` : ""}`;
   try {
     const requestId = attempts.id(key);
     const result = await invoke<Result>("launch_app", {
@@ -867,6 +875,7 @@ async function launch(app: LaunchTarget, launchMode?: LaunchMode) {
       iconPng: app.icon_png ?? null,
       applicationKey: app.application_key || app.id,
       ...(launchMode ? { launchMode } : {}),
+      ...(isolatedWindow ? { isolatedWindow: true } : {}),
     });
     attempts.resolve(key);
     startingApps.value = startingApps.value.filter(item => item.endpoint !== endpointKey(sent) || item.appId !== app.id);
@@ -1152,6 +1161,10 @@ onUnmounted(() => {
           <div v-for="row in filteredConnections" :key="row.key" class="desktop-window-row" :class="{ 'window-connected': row.controlled }">
             <AppIcon :icon="row.icon_png" :name="row.name" />
             <div class="window-label"><strong>{{ row.name }}</strong><p :title="row.title">{{ row.title }}</p></div>
+            <span v-if="row.launchMode === 'isolated'" class="isolation-badge">{{ concurrentWindow ? "并发隔离" : "独立运行" }}</span>
+            <button v-else-if="concurrentWindow && row.catalogWindowId" class="isolate-window" type="button"
+              :aria-label="`并发隔离 ${row.name}`" title="将这个窗口移至 Mac 隔离屏，断开后归还"
+              :disabled="busy || row.controlled" @click="isolate(row)">并发隔离</button>
             <span class="window-state">{{ row.minimized ? "已最小化" : row.controlled ? "已连接" : "可连接" }}</span>
             <button :disabled="busy || row.controlled" @click="connect(row)">{{ row.controlled ? "已连接" : "连接窗口" }}</button>
           </div>
@@ -1197,7 +1210,7 @@ onUnmounted(() => {
               <AppIcon :icon="app.icon_png" :name="app.name" />
               <span class="app-card-label"><strong>{{ app.name }}</strong><span class="app-description">{{ app.unavailable_reason || (isStarting(app.id) || launchingAppId === app.id ? "启动中…" : app.launch_modes?.length ? catalogLaunchLabel(app) : app.description || "打开应用") }}</span></span>
             </button>
-            <button v-if="app.launch_modes?.includes('isolated')" type="button" class="isolated-action" :aria-label="`独立运行 ${app.name}`" aria-description="在独立虚拟桌面运行，本机可同时操作" title="在独立虚拟桌面运行，本机可同时操作" :disabled="busy || !catalogCurrent || Boolean(app.unavailable_reason) || isStarting(app.id)" @click="launch(app, 'isolated')">独立运行</button>
+            <button v-if="app.launch_modes?.includes('isolated')" type="button" class="isolated-action" :aria-label="`${concurrentWindow ? '并发隔离' : '独立运行'} ${app.name}`" :title="concurrentWindow ? '使用 Mac 隔离屏，断开后归还窗口' : '在独立虚拟桌面运行，本机可同时操作'" :disabled="busy || !catalogCurrent || Boolean(app.unavailable_reason) || isStarting(app.id)" @click="launch(app, 'isolated')">{{ concurrentWindow ? "并发隔离" : "独立运行" }}</button>
             <button class="favorite-action" :class="{ favorited: favoriteIds.has(app.id) }" :aria-pressed="favoriteIds.has(app.id)" :aria-label="`${favoriteIds.has(app.id) ? '取消收藏' : '收藏'} ${app.name}`" :title="favoriteIds.has(app.id) ? '取消收藏' : '收藏应用'" @click="toggleFavorite(app)">{{ favoriteIds.has(app.id) ? "★" : "☆" }}</button>
             </article>
           </div>

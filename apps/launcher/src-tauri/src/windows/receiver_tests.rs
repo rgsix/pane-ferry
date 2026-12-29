@@ -36,6 +36,16 @@ async fn handshake(
     session: &str,
     binary: bool,
 ) -> (BufReader<ReadHalf<LocalStream>>, WriteHalf<LocalStream>) {
+    handshake_mode(listener, session, binary, false, None).await
+}
+
+async fn handshake_mode(
+    listener: &ipc::LocalListener,
+    session: &str,
+    binary: bool,
+    concurrent: bool,
+    mode: Option<&str>,
+) -> (BufReader<ReadHalf<LocalStream>>, WriteHalf<LocalStream>) {
     let (stream, _) = listener.accept().await.unwrap();
     assert!(ipc::same_user(&stream));
     let (input, mut output) = tokio::io::split(stream);
@@ -45,6 +55,9 @@ async fn handshake(
         json!({"type":"hello","version":1})
     );
     let mut caps = vec!["native.h264", "video.qos", "input.key.logical"];
+    if concurrent {
+        caps.push("window.concurrent.v1");
+    }
     if binary {
         caps.push(local_frame::LOCAL_BINARY_FRAME_CAPABILITY);
     }
@@ -77,7 +90,12 @@ async fn handshake(
         local_rpc::read(&mut input).await.unwrap(),
         json!({"type":"session.resume","version":1,"session_id":session})
     );
-    local_rpc::write(&mut output, &json!({"type":"session.snapshot","version":1,"session_id":session,"windows":[{"window_id":7,"width":640,"height":480,"geometry_revision":1}]})).await.unwrap();
+    let mut snapshot = json!({"type":"session.snapshot","version":1,"session_id":session,
+        "windows":[{"window_id":7,"width":640,"height":480,"geometry_revision":1}]});
+    if let Some(mode) = mode {
+        snapshot["launch_mode"] = json!(mode);
+    }
+    local_rpc::write(&mut output, &snapshot).await.unwrap();
     (input, output)
 }
 
@@ -212,5 +230,74 @@ async fn reconnect_renegotiates_frames_tracks_windows_and_retires_bad_streams() 
         assert!(next(&label, epoch).await.is_err());
         assert!(connection(&label, epoch).is_err());
     }
+    remove(&label);
+}
+
+#[tokio::test]
+async fn activation_requires_the_current_isolated_snapshot_and_capability() {
+    let (_dir, listener, label, session) = setup();
+    let activate = json!({"type":"window.focus","window_id":7,"activate":true});
+    for (concurrent, mode) in [
+        (true, Some("isolated")),
+        (true, Some("desktop")),
+        (true, None),
+        (false, Some("isolated")),
+    ] {
+        let (opened, (mut input, mut output)) = tokio::join!(
+            open(&label, None),
+            handshake_mode(&listener, &session, false, concurrent, mode)
+        );
+        let opened = opened.unwrap();
+        let epoch = opened["epoch"].as_u64().unwrap();
+        assert_eq!(opened["concurrent_window"], concurrent);
+        assert_eq!(opened["launch_mode"], mode.unwrap_or("desktop"));
+        for bad in [
+            json!({"type":"window.focus","window_id":7,"activate":1}),
+            json!({"type":"window.focus","window_id":8,"activate":true}),
+            json!({"type":"input.pointer","window_id":7,"activate":true}),
+        ] {
+            assert!(send(&label, epoch, bad).await.is_err());
+        }
+        if concurrent && mode == Some("isolated") {
+            send(&label, epoch, activate.clone()).await.unwrap();
+            assert_eq!(
+                local_rpc::read(&mut input).await.unwrap(),
+                json!({"version":1,"type":"window.focus","window_id":7,"activate":true})
+            );
+        } else {
+            assert!(send(&label, epoch, activate.clone()).await.is_err());
+        }
+        send(&label, epoch, json!({"type":"window.focus","window_id":7}))
+            .await
+            .unwrap();
+        assert_eq!(
+            local_rpc::read(&mut input).await.unwrap(),
+            json!({"version":1,"type":"window.focus","window_id":7})
+        );
+        let exited = json!({"version":1,"type":"session.exited","session_id":session});
+        local_rpc::write(&mut output, &exited).await.unwrap();
+        assert_eq!(
+            local_rpc::unpack_ipc(&next(&label, epoch).await.unwrap()).0,
+            exited
+        );
+        assert!(send(&label, epoch, activate.clone()).await.is_err());
+    }
+    remove(&label);
+}
+
+#[tokio::test]
+async fn explicit_close_returns_an_isolated_window_without_closing_the_app() {
+    let (_dir, listener, label, session) = setup();
+    let (opened, (mut input, _output)) = tokio::join!(
+        open(&label, None),
+        handshake_mode(&listener, &session, false, true, Some("isolated"))
+    );
+    let epoch = opened.unwrap()["epoch"].as_u64().unwrap();
+    detach(&label).await;
+    assert_eq!(
+        local_rpc::read(&mut input).await.unwrap(),
+        json!({"version":1,"type":"session.detach"})
+    );
+    assert!(connection(&label, epoch).is_err());
     remove(&label);
 }

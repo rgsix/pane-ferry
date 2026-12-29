@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createApp, nextTick, type App } from "vue";
 import Launcher from "../src/App.vue";
+import { emptyAutomaticStatus } from "../src/automatic-windows";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
@@ -108,4 +109,53 @@ it("disables an unavailable display without prompting or changing policy", async
   expect(switchButton()?.disabled).toBe(true);
   switchButton()!.click();
   expect(actions()).toHaveLength(0);
+});
+
+it("attaches the listed window ID for isolation and keeps Ubuntu independent sessions separate", async () => {
+  const endpoint = { peerId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" };
+  const windowId = "window-77-1234-5678";
+  let concurrent = true;
+  let mode = "desktop";
+  localStorage.setItem("lan-remoteapp.connection", JSON.stringify({ endpoint }));
+  invoke.mockImplementation(async (cmd: string) => {
+    if (cmd === "network_action") return { peers: [{device_id:endpoint.peerId,name:"Studio",address:"192.0.2.1:42424",connected:true}] };
+    if (cmd === "local_node_info") return { platform:"windows" };
+    if (cmd === "automatic_window_status") return emptyAutomaticStatus();
+    if (cmd === "display_extension_status") return {local:{state:"idle",offer:null},remote:{source:false,receive:false}};
+    if (cmd === "list_apps") return {apps:[{id:"editor",name:"Editor",source:"desktop",launch_modes:["desktop","isolated"]}]};
+    if (cmd === "list_sessions") return [{session_id:"s",app_id:"editor",launch_mode:mode,backend:"native",display:0,controlled:false}];
+    if (cmd === "list_desktop_windows") return {concurrent_window:concurrent,windows:[
+      {id:windowId,window_id:77,session_id:"s",app_id:"editor",name:"Editor",title:"Notes",controlled:false,minimized:false},
+    ]};
+    if (cmd === "list_desktop_monitors") return {monitors:[]};
+    if (cmd === "launch_app") {
+      mode = "isolated";
+      return {session_id:"s",pid:1,message:"attached"};
+    }
+  });
+  app = createApp(Launcher);
+  app.mount(document.body.appendChild(document.createElement("div")));
+  await vi.advanceTimersByTimeAsync(0);
+  const list = () => document.querySelector<HTMLElement>(".running-list")!;
+  const isolate = () => list().querySelector<HTMLButtonElement>(".isolate-window");
+  expect(isolate()?.textContent).toBe("并发隔离");
+  isolate()!.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(invoke).toHaveBeenCalledWith("launch_app", expect.objectContaining({
+    appId:windowId, applicationKey:"editor", isolatedWindow:true, launchMode:"isolated",
+    requestId:expect.any(String), scene:null,
+  }));
+  expect(isolate()).toBeNull();
+  expect(list().querySelector(".isolation-badge")?.textContent).toBe("并发隔离");
+  concurrent = false;
+  const refresh = async () => {
+    document.querySelector<HTMLButtonElement>(".workspace-windows .text-action")!.click();
+    await vi.advanceTimersByTimeAsync(0);
+  };
+  await refresh();
+  expect(list().querySelector(".isolation-badge")?.textContent).toBe("独立运行");
+  mode = "desktop";
+  await refresh();
+  expect(isolate()).toBeNull();
+  expect(list().querySelector(".isolation-badge")).toBeNull();
 });

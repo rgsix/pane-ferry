@@ -19,7 +19,7 @@ export type DesktopWindow = LaunchTarget & {
   controlled: boolean;
   session_id?: string | null;
 };
-export type DesktopWindows = { windows: DesktopWindow[]; unavailable_reason: string | null };
+export type DesktopWindows = { concurrent_window?: boolean; windows: DesktopWindow[]; unavailable_reason: string | null };
 export type DesktopMonitor = { id: string; name: string; width: number; height: number; primary: boolean };
 export type DesktopMonitors = { monitors: DesktopMonitor[]; unavailable_reason: string | null };
 export type SessionInfo = {

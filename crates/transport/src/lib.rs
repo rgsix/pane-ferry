@@ -55,6 +55,7 @@ pub struct DesktopWindowInfo {
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct DesktopWindows {
+    pub concurrent_window: bool,
     pub windows: Vec<DesktopWindowInfo>,
     pub unavailable_reason: Option<String>,
 }
@@ -114,6 +115,8 @@ pub enum Error {
 pub fn remote_error_message(code: &str) -> String {
     match code {
         "display_extension_unavailable" => "系统未能创建独立的扩展显示器。".into(),
+        "unsupported_fullscreen" => "请先在源设备退出全屏，再尝试并发隔离。".into(),
+        "window_unavailable" => "远端窗口已不可用，请刷新运行状态。".into(),
         "application_scene_unavailable" => "此窗口当前无法使用应用会话画面。请刷新运行状态后重试，或在显示设置中关闭该模式。".into(),
         "session_mode_conflict" => "已有会话采用不同的显示方式，请先断开该会话。".into(),
         "sharing_disabled" => "对方已停止本机共享，应用仍在原设备运行。".into(),
@@ -212,6 +215,8 @@ impl Error {
                     | "request_id_conflict"
                     | "app_not_approved"
                     | "desktop_application_unavailable"
+                    | "window_unavailable"
+                    | "unsupported_fullscreen"
                     | "launch_mode_unavailable"
                     | "desktop_launch_unavailable"
                     | "desktop_secrets_unavailable"
@@ -312,7 +317,9 @@ where
     if body.get("scene").is_some_and(|v| !v.is_null()) && !supports("application.scene") {
         return Err(Error::Remote("application_scene_unavailable".into()));
     }
-    if body.get("launch_mode").is_some() && !supports("app.launch_mode") {
+    if (body.get("launch_mode").is_some() && !supports("app.launch_mode"))
+        || (body["type"] == "window.attach" && !supports("window.concurrent.v1"))
+    {
         return Err(Error::Remote("launch_mode_unavailable".into()));
     }
     let mut data = serde_json::to_vec(&body).map_err(|_| Error::Protocol)?;
@@ -328,6 +335,10 @@ where
     for _ in 0..64 {
         let mut value = read_message(output).await?;
         if value["type"] == expected {
+            if expected == "window.list" {
+                // Never trust a list field or infer Mac isolation from Linux launch modes.
+                value["concurrent_window"] = json!(supports("window.concurrent.v1"));
+            }
             if expected == "display.extension.status" {
                 value["source"] = json!(true);
                 value["receive"] = json!(supports("display.extension.receive.v1"));
@@ -465,6 +476,7 @@ pub async fn desktop_windows(endpoint: &Target) -> Result<DesktopWindows, Error>
         validate_icon(window.icon_png.as_deref())?;
     }
     Ok(DesktopWindows {
+        concurrent_window: value["concurrent_window"] == true,
         windows,
         unavailable_reason: value["unavailable_reason"]
             .as_str()
@@ -541,6 +553,37 @@ pub struct SceneSize {
     pub width: u32,
     pub height: u32,
 }
+fn isolation_request(catalog: &DesktopWindows, id: &str, request_id: &str) -> Result<Value, Error> {
+    validate_id(id)?;
+    validate_id(request_id)?;
+    if !catalog.concurrent_window {
+        return Err(Error::Remote("launch_mode_unavailable".into()));
+    }
+    if !catalog.windows.iter().any(|window| window.id == id) {
+        return Err(Error::Remote("window_unavailable".into()));
+    }
+    Ok(
+        json!({"type":"window.attach","version":1,"id":id,"request_id":request_id,
+               "isolated":true,"attach":false}),
+    )
+}
+
+/// The workbench can be stale. Resolve the exact window again, then check
+/// the attach connection's hello independently before issuing any request.
+pub async fn attach_isolated_window(
+    endpoint: &Target,
+    id: &str,
+    request_id: &str,
+) -> Result<Started, Error> {
+    let catalog = desktop_windows(endpoint).await?;
+    let body = isolation_request(&catalog, id, request_id)?;
+    let value = request(endpoint, body, "session.started").await?;
+    if value["launch_mode"] != "isolated" {
+        return Err(Error::Protocol);
+    }
+    parse_started(value)
+}
+
 pub async fn launch_native(
     endpoint: &Target,
     app_id: &str,
@@ -709,6 +752,70 @@ mod tests {
 mod unified_transport_tests {
     use super::*;
     #[tokio::test]
+    async fn isolation_uses_only_a_listed_id_and_renegotiates_before_attach() {
+        let id = "window-42-346-281439";
+        let window = json!({"id":id,"window_id":42,"app_id":"editor","name":"Editor","title":"doc",
+                        "minimized":false,"controlled":false,"icon_png":null});
+        let mut catalog = DesktopWindows {
+            windows: vec![serde_json::from_value(window).unwrap()],
+            concurrent_window: true,
+            unavailable_reason: None,
+        };
+        for other in ["42", "editor", "window-42", "window-42-346-281438"] {
+            assert!(isolation_request(&catalog, other, "req").is_err());
+        }
+        let attach = isolation_request(&catalog, id, "req").unwrap();
+        assert_eq!(
+            attach,
+            json!({"version":1,"type":"window.attach","id":id,"request_id":"req","isolated":true,"attach":false})
+        );
+        catalog.concurrent_window = false;
+        assert!(isolation_request(&catalog, id, "req").is_err());
+        for concurrent in [true, false] {
+            let mut caps = vec!["app.launch_mode"];
+            if concurrent {
+                caps.push("window.concurrent.v1");
+            }
+            let hello = json!({"type":"hello","version":1,"capabilities":caps});
+            let list = json!({"type":"window.list","version":1,"windows":[],"concurrent_window":!concurrent});
+            let replies = format!("{hello}\n{list}\n");
+            let result = exchange(
+                &mut replies.as_bytes(),
+                &mut Vec::new(),
+                json!({"type":"window.list","version":1}),
+                "window.list",
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["concurrent_window"], concurrent);
+            let started = json!({"version":1,"type":"session.started","launch_mode":"isolated"});
+            let replies = format!("{hello}\n{started}\n");
+            let mut sent = Vec::new();
+            let result = exchange(
+                &mut replies.as_bytes(),
+                &mut sent,
+                attach.clone(),
+                "session.started",
+            )
+            .await;
+            assert_eq!(result.is_ok(), concurrent);
+            let messages: Vec<Value> = serde_json::Deserializer::from_slice(&sent)
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(messages.len(), if concurrent { 2 } else { 1 });
+            if concurrent {
+                assert_eq!(messages[1], attach);
+            }
+        }
+        let info: SessionInfo =
+            serde_json::from_value(json!({"session_id":"a","app_id":id,"display":0,
+            "backend":"native","controlled":false,"launch_mode":"isolated"}))
+            .unwrap();
+        assert_eq!(info.launch_mode, Some(LaunchMode::Isolated));
+    }
+
+    #[tokio::test]
     async fn display_roles_are_independent_and_legacy_peers_only_receive_hello() {
         let offer = uuid::Uuid::new_v4().to_string();
         for (source, receive) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -815,7 +922,7 @@ mod unified_transport_tests {
         let directory = std::env::temp_dir().join(format!("rws-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("route.sock");
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let listener = paneferry_platform::ipc::bind(&path).unwrap();
         let legacy = json!({"session_id":"legacy","app_id":"editor","backend":"native",
             "display":0,"controlled":false});
         let with_mode = |mode: &str| {
@@ -942,7 +1049,7 @@ mod unified_transport_tests {
         let directory = std::env::temp_dir().join(format!("rwp-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
         let path = directory.join("route.sock");
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let listener = paneferry_platform::ipc::bind(&path).unwrap();
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let (read, mut write) = socket.into_split();

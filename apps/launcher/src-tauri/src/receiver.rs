@@ -25,6 +25,7 @@ struct Connection {
     reader: AsyncMutex<BufReader<ReadHalf<LocalStream>>>,
     writer: AsyncMutex<WriteHalf<LocalStream>>,
     binary_frames: bool,
+    isolated: bool,
     windows: Mutex<HashSet<u64>>,
     stop: watch::Sender<bool>,
 }
@@ -153,19 +154,43 @@ pub(crate) fn mark_received(window: &tauri::WebviewWindow) -> bool {
         ) != 0
     })
 }
+fn take_connection(label: &str) -> Option<Arc<Connection>> {
+    let mut entries = entries().lock_recover();
+    let entry = entries.get_mut(label)?;
+    entry.epoch += 1;
+    entry.connection.take()
+}
+
 pub fn disconnect(label: &str) {
-    if let Some(entry) = entries().lock_recover().get_mut(label) {
-        entry.epoch += 1;
-        if let Some(connection) = entry.connection.take() {
-            connection.stop.send_replace(true);
-        }
+    if let Some(connection) = take_connection(label) {
+        connection.stop.send_replace(true);
     }
 }
+
+// A deliberate close returns a Mac isolation lease immediately. A transient
+// error or FPS renegotiation only drops the pipe, preserving the resume grace.
+async fn detach_connection(connection: Arc<Connection>) {
+    if connection.stop.send_replace(true) || !connection.isolated {
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        let mut writer = connection.writer.lock().await;
+        local_rpc::write(&mut *writer, &json!({"type":"session.detach","version":1})).await
+    })
+    .await;
+}
+
+pub async fn detach(label: &str) {
+    if let Some(connection) = take_connection(label) {
+        detach_connection(connection).await;
+    }
+}
+
 pub fn remove(label: &str) {
     let entry = entries().lock_recover().remove(label);
     if let Some(mut entry) = entry {
         if let Some(connection) = entry.connection.take() {
-            connection.stop.send_replace(true);
+            tauri::async_runtime::spawn(detach_connection(connection));
         }
         if let Some(close) = entry.on_close.take() {
             close();
@@ -249,17 +274,26 @@ pub async fn open(label: &str, selected_fps: Option<u8>) -> Result<Value, String
         }
         let windows = snapshot["windows"].as_array().ok_or("窗口目录无效。")?;
         if windows.is_empty() || windows.len() > 128 { return Err("窗口目录无效。".into()); }
-        let ids: HashSet<u64> = windows.iter().filter_map(|w| w["window_id"].as_u64().filter(|id| *id > 0)).collect();
+        let concurrent_window = capabilities.iter().any(|c| c == "window.concurrent.v1");
+        let launch_mode = match snapshot["launch_mode"].as_str() {
+            Some("isolated") if matches!(snapshot["mode"].as_str(),None | Some("app"))
+                && !windows.iter().any(|w| ["role","surface_type"].iter().any(|key|
+                    matches!(w[*key].as_str(),Some("desktop" | "session")))) => "isolated",
+            _ => "desktop",
+        };
+        let ids: HashSet<u64> = windows.iter().filter_map(|w| w["window_id"].as_u64()
+            .filter(|id| (1..=u32::MAX as u64).contains(id))).collect();
         if ids.len() != windows.len() { return Err("窗口目录无效。".into()); }
         let (stop, _) = watch::channel(false);
         let connection = Arc::new(Connection {
             reader: AsyncMutex::new(input), writer: AsyncMutex::new(output),
             binary_frames, windows: Mutex::new(ids), stop,
+            isolated: concurrent_window && launch_mode == "isolated",
         });
         let mut entries = entries().lock_recover();
         let entry = entries.get_mut(label).filter(|e| e.epoch == epoch).ok_or("连接已失效。")?;
         entry.connection = Some(connection);
-        Ok(json!({"epoch":epoch,"snapshot":snapshot,"capabilities":capabilities,"max_fps":max_fps,"selected_fps":fps,"picture_mode":picture_mode.as_str()}))
+        Ok(json!({"epoch":epoch,"snapshot":snapshot,"launch_mode":launch_mode,"concurrent_window":concurrent_window,"capabilities":capabilities,"max_fps":max_fps,"selected_fps":fps,"picture_mode":picture_mode.as_str()}))
     }).await.map_err(|_| "连接超时，请稍后重试。".to_string())?;
     result
 }
@@ -302,8 +336,14 @@ fn encode_event(
     {
         return Err("远端会话身份不匹配。".into());
     }
-    if value["type"] == "window.created" {
-        if let Some(id) = value["window_id"].as_u64().filter(|id| *id > 0) {
+    if value["type"] == "session.exited" {
+        connection.stop.send_replace(true);
+        connection.windows.lock_recover().clear();
+    } else if value["type"] == "window.created" {
+        if let Some(id) = value["window_id"]
+            .as_u64()
+            .filter(|id| (1..=u32::MAX as u64).contains(id))
+        {
             let mut windows = connection.windows.lock_recover();
             if windows.len() >= 128 {
                 return Err("窗口数量超限。".into());
@@ -336,6 +376,7 @@ pub async fn send(label: &str, epoch: u64, mut body: Value) -> Result<(), String
     ) {
         return Err("接收窗口请求无效。".into());
     }
+    local_rpc::validate_activation(&body, connection.isolated)?;
     if kind != "video.feedback"
         && !body["window_id"]
             .as_u64()

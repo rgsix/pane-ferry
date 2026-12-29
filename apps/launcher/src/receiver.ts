@@ -5,11 +5,12 @@ import {decodeIpcEvent,inspectFrame,keysym,logicalKey,metadata,pointer,resizePix
 import './receiver.css';
 
 const root=document.querySelector<HTMLDivElement>('#app')!;
-root.innerHTML=`<header><strong>窗渡 PaneFerry</strong><select id="members" aria-label="远端窗口"></select><label>显示 <select id="size"><option value="auto">自动适应窗口</option><option value="source">保留远端尺寸</option><option value="1280x720">1280 × 720</option><option value="1920x1080">1920 × 1080</option></select></label><label>帧率 <select id="fps"><option value="30">30</option><option value="60">60</option></select></label><button id="retry">重新连接</button><button id="close">断开</button></header><main id="view"><canvas></canvas><textarea id="ime" aria-label="远程输入" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea><div id="empty">正在连接远程应用…</div></main><footer><span id="status" role="status">正在连接…</span><span id="rate"></span><span>关闭窗口仅断开连接，远端应用继续运行</span></footer>`;
+root.innerHTML=`<header><strong>窗渡 PaneFerry</strong><span id="isolation" hidden>并发隔离</span><button id="activate" type="button" title="仅这一次将远端应用带到前台" hidden>临时激活</button><select id="members" aria-label="远端窗口"></select><label>显示 <select id="size"><option value="auto">自动适应窗口</option><option value="source">保留远端尺寸</option><option value="1280x720">1280 × 720</option><option value="1920x1080">1920 × 1080</option></select></label><label>帧率 <select id="fps"><option value="30">30</option><option value="60">60</option></select></label><button id="retry">重新连接</button><button id="close">断开</button></header><main id="view"><canvas></canvas><textarea id="ime" aria-label="远程输入" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea><div id="empty">正在连接远程应用…</div></main><footer><span id="status" role="status">正在连接…</span><span id="rate"></span><span>关闭窗口仅断开连接，远端应用继续运行</span></footer>`;
 const element=<T extends HTMLElement>(id:string)=>document.getElementById(id) as T;
 const view=element<HTMLDivElement>('view'),canvas=view.querySelector('canvas')!,context=canvas.getContext('2d')!;
 const ime=element<HTMLTextAreaElement>('ime'),members=element<HTMLSelectElement>('members'),size=element<HTMLSelectElement>('size'),fps=element<HTMLSelectElement>('fps');
 const status=element<HTMLSpanElement>('status'),empty=element<HTMLDivElement>('empty');
+const isolation=element<HTMLSpanElement>('isolation'),activate=element<HTMLButtonElement>('activate');
 const local=getCurrentWindow();
 let epoch=0,run=0,ready=false,selected=0,composing=false,closing=false,retryTimer:ReturnType<typeof setTimeout>|undefined;
 let capabilities:string[]=[],catalog=new Map<number,RemoteWindow>();
@@ -28,6 +29,7 @@ function clearVideo(id?:number) {
   for(const [wid,video] of videos)if(id===undefined||wid===id){if(video.decoder.state!=='closed')video.decoder.close();videos.delete(wid);}
 }
 function invalidate(text:string) {
+  isolation.hidden=activate.hidden=true;
   ready=false;outgoing.length=0;pressed.clear();buttons.clear();ime.value='';composing=false;displayed=undefined;waitingKey.clear();
   clearVideo();context.clearRect(0,0,canvas.width,canvas.height);empty.hidden=false;empty.textContent=text;message(text);
 }
@@ -41,12 +43,12 @@ async function drain() {
   if(sending)return;sending=true;
   try {
     while(outgoing.length){const item=outgoing.shift()!;if(!ready||item.epoch!==epoch)continue;
-      try{await invoke('receiver_send',item);}catch{if(item.epoch===epoch)void fail('输入连接中断，正在重新连接。');break;}}
+      try{await invoke('receiver_send',item);}catch{if(ready&&item.epoch===epoch)void fail('输入连接中断，正在重新连接。');break;}}
   } finally {sending=false;if(ready&&outgoing.length)void drain();}
 }
 async function fail(text:string,retry=true) {
   const token=++run;invalidate(text);
-  await invoke('receiver_disconnect').catch(()=>{});
+  await invoke('receiver_disconnect',{detach:closing}).catch(()=>{});
   if(retry&&!closing&&token===run){clearTimeout(retryTimer);retryTimer=setTimeout(()=>void connect(),2000);}
 }
 function refreshMembers() {
@@ -61,6 +63,11 @@ function release() {
   for(const key of pressed.values())transmit({...key,pressed:false});pressed.clear();
   for(const button of buttons)transmit({type:'input.pointer',...lastPoint,button,pressed:false});buttons.clear();
 }
+activate.onclick=()=>{
+  if(!ready||activate.hidden||!catalog.has(selected))return;
+  transmit({type:'window.focus',activate:true});
+  ime.focus({preventScroll:true});
+};
 function focusRemote(){if(ready){transmit({type:'window.focus'});ime.focus({preventScroll:true});}}
 members.onchange=()=>{release();stamp++;selected=Number(members.value);displayed=undefined;waitingKey.add(selected);sentResize='';clearVideo();context.clearRect(0,0,canvas.width,canvas.height);empty.hidden=false;empty.textContent='等待画面…';refreshMembers();transmit({type:'video.keyframe'});focusRemote();};
 async function followSourceSize() {
@@ -94,7 +101,7 @@ size.onchange=()=>{sentResize='';sourceGeometry='';void followSourceSize();resiz
 fps.onchange=()=>void connect(Number(fps.value));
 element<HTMLButtonElement>('retry').onclick=()=>void connect();
 element<HTMLButtonElement>('close').onclick=async()=>{closing=true;clearTimeout(retryTimer);await fail('已断开连接。',false);await local.close();};
-window.addEventListener('beforeunload',()=>{closing=true;ready=false;run++;clearVideo();void invoke('receiver_disconnect');});
+window.addEventListener('beforeunload',()=>{closing=true;ready=false;run++;clearVideo();void invoke('receiver_disconnect',{detach:true});});
 window.addEventListener('blur',release);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)release();});
 view.addEventListener('contextmenu',e=>e.preventDefault());
@@ -173,12 +180,13 @@ async function connect(chosenFps?:number) {
   clearTimeout(retryTimer);const token=++run;invalidate('正在连接远程应用…');
   try {
     if(typeof VideoDecoder==='undefined')throw Error('decoder_unavailable');
-    const response=await invoke<{epoch:number;snapshot:{windows:Record<string,unknown>[];scale_factor?:number};capabilities:string[];max_fps:number;selected_fps:number;picture_mode:'adapt'|'source'}>('receiver_open',{fps:chosenFps});
+    const response=await invoke<{epoch:number;launch_mode?:'desktop'|'isolated';concurrent_window?:boolean;snapshot:{windows:Record<string,unknown>[];scale_factor?:number};capabilities:string[];max_fps:number;selected_fps:number;picture_mode:'adapt'|'source'}>('receiver_open',{fps:chosenFps});
     if(token!==run)return;
     epoch=response.epoch;capabilities=response.capabilities;fps.value=String(response.selected_fps);
     if(initialPictureMode){size.value=response.picture_mode==='source'?'source':'auto';initialPictureMode=false;}
     sourceGeometry='';
     catalog=new Map(response.snapshot.windows.map(value=>{const w=metadata(value);return [w.window_id,w];}));
+    isolation.hidden=activate.hidden=!(response.concurrent_window===true&&response.launch_mode==='isolated');
     refreshMembers();ready=true;sentResize='';message(`已连接 · 帧率上限 ${response.max_fps} · 复制粘贴使用远端剪贴板`);focusRemote();resize();
     while(token===run&&!closing){
       const raw=await invoke<ArrayBuffer>('receiver_next',{epoch});if(token!==run)return;
@@ -193,8 +201,15 @@ async function connect(chosenFps?:number) {
         catalog.set(w.window_id,w);refreshMembers();
       }else if(event.type==='window.destroyed'){
         clearVideo(Number(event.window_id));catalog.delete(Number(event.window_id));if(!catalog.size){await fail('远端窗口已关闭。',false);return;}const previous=selected;refreshMembers();if(previous!==selected){displayed=undefined;waitingKey.add(selected);transmit({type:'video.keyframe'});}
-      }else if(event.type==='session.exited'){await fail('远端会话已结束。',false);return;}
-      else if(event.type==='error'){
+      }else if(event.type==='session.exited'){
+        const reclaimed=!isolation.hidden;
+        await fail(reclaimed?'并发隔离已结束，远端已收回或关闭窗口。':'远端会话已结束。',false);
+        if(reclaimed){
+          closing=true;
+          try { await local.close(); } catch { /* Keep the terminal notice visible. */ }
+        }
+        return;
+      }else if(event.type==='error'){
         const code=String(event.code);
         const terminal=['session_exited','session_expired','session_controlled','sharing_disabled','desktop_locked'];
         if(terminal.includes(code)){await fail('远端会话不可用，请检查共享状态后重新连接。',false);return;}
