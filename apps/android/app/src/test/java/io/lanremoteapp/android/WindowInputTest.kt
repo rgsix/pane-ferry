@@ -15,6 +15,16 @@ class WindowInputTest {
     private val mac = JSONObject("""{"type":"mobile.state","state":"connected",
         "concurrent_window":true,"launch_mode":"isolated","clipboard_remote_only":false}""")
 
+    @Test fun audioToggleUsesOnlyTheCurrentWindowHandshake() {
+        val supported = JSONObject().put("system_audio", true)
+        val active = origin.onConnected(supported, display = false)
+        assertTrue(active.systemAudio)
+        assertFalse(active.onConnected(JSONObject(), display = false).systemAudio)
+        assertFalse(active.onConnected(JSONObject().put("system_audio", "true"), display = false).systemAudio)
+        assertFalse(active.onConnected(supported, display = true).systemAudio)
+        assertFalse(active.stopped("session_exited", 4).systemAudio)
+    }
+
     @Test fun activationNeedsANegotiatedIsolatedAppOnEachConnection() {
         val active = origin.onConnected(mac, display = false)
         assertTrue(active.concurrentWindow)

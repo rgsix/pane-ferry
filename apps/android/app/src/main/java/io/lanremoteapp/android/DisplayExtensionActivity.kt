@@ -79,6 +79,7 @@ internal class DisplayExtensionActivity : SessionActivity() {
             AndroidView(factory = { input }, modifier = Modifier.fillMaxSize()) { view ->
                 view.bind(state, area, locked, ::toggle)
             }
+            AudioBanners(Modifier.align(Alignment.TopStart).safeDrawingPadding().padding(8.dp).widthIn(max = 360.dp))
             if (state.canTouchDisplay && !locked) {
                 Box(Modifier.align(Alignment.TopCenter).statusBarsPadding().displayCutoutPadding()
                     .size(64.dp, 32.dp).clickable(role = Role.Button, onClickLabel = "显示或隐藏副屏控制栏") { toggle() },

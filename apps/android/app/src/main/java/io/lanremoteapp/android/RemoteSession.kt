@@ -76,6 +76,7 @@ internal data class RemoteState(
     val authorization: String? = null,
     val remoteOnly: Boolean = true,
     val concurrentWindow: Boolean = false,
+    val systemAudio: Boolean = false,
     val launchMode: String = "desktop",
     val extension: DisplayExtensionState? = null,
     val adaptive: AdaptiveWindows = AdaptiveWindows(),
@@ -106,6 +107,7 @@ internal data class RemoteState(
     fun onConnected(data: JSONObject, display: Boolean) = copy(
         connected = true, status = null, remoteOnly = display || data.opt("clipboard_remote_only") != false,
         concurrentWindow = data.opt("concurrent_window") == true,
+        systemAudio = !display && data.opt("system_audio") == true,
         launchMode = if (display) "desktop" else data.launchMode(),
         adaptive = adaptive.connected(data),
     )
@@ -173,6 +175,7 @@ internal inline fun <L : Any> withStreamingWifiLock(acquire: () -> L?, release: 
 internal class RemoteSession(private val app: Application, launch: Launch?) :
     ViewModel(), NativeBridge.Callbacks, H264SurfaceDecoder.Listener {
     val display = launch is Launch.Display
+    val windowPeer = (launch as? Launch.Window)?.peer
     private val appLaunch = launch is Launch.Window && launch.target.optString("type") != "launch_desktop"
     val expired = launch == null
     private var pending = launch

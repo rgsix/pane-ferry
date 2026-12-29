@@ -91,6 +91,7 @@ class QrScanActivity : ComponentActivity() {
                             TextButton({ finish() }) { Text("返回") }
                             Text("扫描电脑端「生成本机邀请」二维码", color = Color.White)
                         }
+                        AudioBanners(Modifier.padding(horizontal = 8.dp))
                         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                             Box(Modifier.size(minOf(maxWidth * 0.8f, maxHeight * 0.92f))
                                 .border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)))

@@ -75,6 +75,7 @@ internal class RemoteWindowActivity : SessionActivity() {
                 Column(Modifier.safeDrawingPadding().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically)) {
                     Text(state.status.orEmpty(), style = MaterialTheme.typography.titleMedium)
+                    AudioBanners()
                     Button(::leave) { Text("返回工作台") }
                 }
             }
@@ -114,6 +115,8 @@ internal class RemoteWindowActivity : SessionActivity() {
                 view.bind(state, area, gesture, rate, toggle) { transform = it }
             }
             if (id != null) key(state.current?.lifetime) { AdaptiveHint(state.adaptive.states[id], ready, change) }
+            AudioBanners(Modifier.align(Alignment.BottomStart).padding(8.dp).widthIn(max = 380.dp),
+                exceptPeer = session.windowPeer?.id?.takeIf { state.systemAudio })
             FloatingControls(state, expanded, toggle, transform.zoom > 1.05f, { transform = ZoomState() },
                 mode = {
                     GestureMenu(gesture) {
@@ -155,6 +158,7 @@ internal class RemoteWindowActivity : SessionActivity() {
                         }
                         Text("操控", color = Color.White)
                     }
+                    session.windowPeer?.let { ComputerAudioButton(it, state.systemAudio) }
                     if (zoomed) FilledTonalButton(resetZoom, Modifier.padding(end = 5.dp).width(48.dp),
                         contentPadding = PaddingValues(0.dp)) { Text("1×") }
                 }
@@ -178,6 +182,7 @@ internal class RemoteWindowActivity : SessionActivity() {
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(toggle) { Text("收起") }
+                        session.windowPeer?.let { ComputerAudioButton(it, state.systemAudio) }
                         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                             verticalAlignment = Alignment.CenterVertically) {
                             mode()

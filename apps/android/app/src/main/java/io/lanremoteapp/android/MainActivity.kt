@@ -229,6 +229,7 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
         query = viewModelScope.launch {
             try {
                 val status = PaneFerryClient.status(getApplication())
+                getApplication<Application>().systemAudio.keepPaired(status.peers.mapTo(mutableSetOf()) { it.id })
                 devices = status
                 val peer = status.peers.firstOrNull { it.id == id } ?: status.peers.firstOrNull()
                 if (peer?.id != selected?.id) overview = null
@@ -306,6 +307,7 @@ private fun Home(model: HomeModel, scan: () -> Unit, launch: (Launch) -> Unit) {
                     style = MaterialTheme.typography.titleLarge)
                 TextButton(onClick = model::refresh, enabled = !model.loading && !model.saving) { Text("刷新") }
             }
+            AudioBanners(Modifier.padding(horizontal = 16.dp))
             TabRow(if (work) 0 else 1, Modifier.widthIn(max = 760.dp), containerColor = Color.Transparent) {
                 for ((index, label) in listOf("工作台", "设备").withIndex()) {
                     Tab(selected = work == (index == 0), onClick = {
@@ -361,7 +363,7 @@ private fun Workbench(model: HomeModel, peer: Peer, launch: (Launch) -> Unit) {
     val windowsState = rememberLazyListState()
     val appsState = rememberLazyListState()
     val open: (JSONObject) -> Unit = { target ->
-        launch(Launch.Window(peer.id, model.fps, target))
+        launch(Launch.Window(peer, model.fps, target))
     }
     Column(Modifier.widthIn(max = 760.dp).fillMaxSize().padding(horizontal = 16.dp)) {
         overview?.offer?.let { offer ->
@@ -436,6 +438,7 @@ private fun WorkbenchControls(model: HomeModel, selected: Peer) {
     var choose by remember { mutableStateOf(false) }
     var preferences by remember { mutableStateOf(false) }
     val online = model.devices?.peers?.firstOrNull { it.id == selected.id }?.connected ?: selected.connected
+    val supportsAudio = model.overview?.systemAudio == true
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.weight(1f)) {
@@ -460,8 +463,9 @@ private fun WorkbenchControls(model: HomeModel, selected: Peer) {
                 }
             }
         }
+        ComputerAudioButton(selected, supportsAudio)
         FilterChip(preferences, { preferences = !preferences }, {
-            Text("偏好 · ${model.fps}fps · ${model.gesture.label}",
+            Text(if (supportsAudio) "偏好" else "偏好 · ${model.fps}fps · ${model.gesture.label}",
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         })
     }
