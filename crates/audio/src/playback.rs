@@ -1,20 +1,32 @@
 //! Preserve useful PCM across isolated packet gaps; never reset the playback
 //! queue just because the transport discarded one late packet.
-use crate::{RATE, SAMPLES};
+use crate::{LOW_LATENCY_SAMPLES, RATE, SAMPLES};
 use anyhow::{ensure, Result};
 
 pub struct Decoder {
     codec: opus::Decoder,
     sequence: Option<u64>,
+    frame_samples: usize,
     pcm: [f32; SAMPLES * 2],
 }
 impl Decoder {
     pub fn new() -> Result<Self> {
+        Self::with_frame_samples(SAMPLES)
+    }
+    pub fn with_frame_samples(frame_samples: usize) -> Result<Self> {
+        ensure!(
+            matches!(frame_samples, LOW_LATENCY_SAMPLES | SAMPLES),
+            "unsupported Opus frame size"
+        );
         Ok(Self {
             codec: opus::Decoder::new(RATE, opus::Channels::Stereo)?,
             sequence: None,
+            frame_samples,
             pcm: [0.0; SAMPLES * 2],
         })
+    }
+    pub fn frame_samples(&self) -> usize {
+        self.frame_samples
     }
     pub fn decode(
         &mut self,
@@ -30,23 +42,24 @@ impl Decoder {
             0
         };
         output.clear();
+        let pcm = &mut self.pcm[..self.frame_samples * 2];
         let mut concealed = 0;
         if missing <= 3 {
             for _ in 0..missing {
-                self.codec.decode_float(&[], &mut self.pcm, false)?;
+                self.codec.decode_float(&[], pcm, false)?;
                 // If the device already ran dry, those samples' playback time
                 // has passed. Advance codec state without replaying the gap.
                 if conceal {
-                    output.extend_from_slice(&self.pcm);
+                    output.extend_from_slice(pcm);
                     concealed += 1;
                 }
             }
         } else {
             self.codec.reset_state()?;
         }
-        let count = self.codec.decode_float(packet, &mut self.pcm, false)?;
-        ensure!(count == SAMPLES, "invalid audio duration");
-        output.extend_from_slice(&self.pcm);
+        let count = self.codec.decode_float(packet, pcm, false)?;
+        ensure!(count == self.frame_samples, "invalid audio duration");
+        output.extend_from_slice(pcm);
         self.sequence = Some(sequence);
         Ok((missing, concealed))
     }
@@ -56,26 +69,49 @@ pub struct Prebuffer {
     pub milliseconds: u32,
     stable_frames: usize,
     rate: u32,
+    minimum_ms: u32,
+    maximum_ms: u32,
+    step_ms: u32,
+    decay_frames: usize,
 }
 impl Prebuffer {
     pub fn new(rate: u32) -> Self {
+        Self::with_limits(rate, 40, 80, 10, 10)
+    }
+    pub fn low_latency(rate: u32) -> Self {
+        Self::with_limits(rate, 15, 50, 5, 5)
+    }
+    fn with_limits(
+        rate: u32,
+        minimum_ms: u32,
+        maximum_ms: u32,
+        step_ms: u32,
+        seconds: usize,
+    ) -> Self {
         Self {
-            milliseconds: 40,
+            milliseconds: minimum_ms,
             stable_frames: 0,
             rate,
+            minimum_ms,
+            maximum_ms,
+            step_ms,
+            decay_frames: rate as usize * seconds,
         }
     }
     pub fn frames(&self, callback_frames: usize) -> usize {
         (self.rate as usize * self.milliseconds as usize / 1000).max(callback_frames)
     }
     pub fn underrun(&mut self) {
-        self.milliseconds = (self.milliseconds + 10).min(80);
+        self.milliseconds = (self.milliseconds + self.step_ms).min(self.maximum_ms);
         self.stable_frames = 0;
     }
     pub fn played(&mut self, frames: usize) {
         self.stable_frames += frames;
-        if self.stable_frames >= self.rate as usize * 10 {
-            self.milliseconds = self.milliseconds.saturating_sub(10).max(40);
+        if self.stable_frames >= self.decay_frames {
+            self.milliseconds = self
+                .milliseconds
+                .saturating_sub(self.step_ms)
+                .max(self.minimum_ms);
             self.stable_frames = 0;
         }
     }
@@ -84,6 +120,66 @@ impl Prebuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn negotiated_duration_applies_to_decoding_and_concealment() {
+        assert_eq!(Decoder::new().unwrap().frame_samples(), SAMPLES);
+        for samples in [0, 120, 241, 960] {
+            assert!(Decoder::with_frame_samples(samples).is_err());
+        }
+        for samples in [LOW_LATENCY_SAMPLES, SAMPLES] {
+            let mut decoder = Decoder::with_frame_samples(samples).unwrap();
+            assert_eq!(decoder.frame_samples(), samples);
+            let mut encoder = crate::encoder().unwrap();
+            let mut packet = [0; crate::MAX_PACKET];
+            let size = encoder
+                .encode_float(&vec![0.; samples * 2], &mut packet)
+                .unwrap();
+            let mut output = Vec::new();
+            decoder
+                .decode(1, &packet[..size], true, &mut output)
+                .unwrap();
+            assert_eq!(output.len(), 2 * samples);
+            assert_eq!(
+                decoder
+                    .decode(3, &packet[..size], true, &mut output)
+                    .unwrap(),
+                (1, 1)
+            );
+            assert_eq!(output.len(), 4 * samples);
+            let other = if samples == SAMPLES {
+                LOW_LATENCY_SAMPLES
+            } else {
+                SAMPLES
+            };
+            let mut wrong = Decoder::with_frame_samples(other).unwrap();
+            assert!(wrong.decode(1, &packet[..size], true, &mut output).is_err());
+        }
+    }
+
+    #[test]
+    fn low_latency_prebuffer_tracks_five_second_stable_intervals() {
+        let mut target = Prebuffer::low_latency(RATE);
+        assert_eq!(target.frames(240), 720);
+        assert_eq!(target.frames(1024), 1024);
+        target.underrun();
+        assert_eq!(target.milliseconds, 20);
+        target.played(5 * RATE as usize - 1);
+        assert_eq!(target.milliseconds, 20);
+        target.played(1);
+        assert_eq!(target.milliseconds, 15);
+        for _ in 0..20 {
+            target.underrun();
+        }
+        assert_eq!(target.milliseconds, 50);
+        target.played(4 * RATE as usize);
+        target.underrun();
+        target.played(RATE as usize);
+        assert_eq!(target.milliseconds, 50);
+        for expected in [45, 40, 35, 30, 25, 20, 15, 15] {
+            target.played(5 * RATE as usize);
+            assert_eq!(target.milliseconds, expected);
+        }
+    }
     #[test]
     fn small_loss_is_concealed_but_long_gaps_cannot_build_latency() {
         let mut encoder = crate::encoder().unwrap();

@@ -1,11 +1,13 @@
-//! Device audio: 48 kHz stereo Opus, 10 ms packets. No microphone capture.
+//! Device audio: 48 kHz stereo Opus, 10 ms or negotiated 5 ms packets. No microphone capture.
 use anyhow::{ensure, Result};
 use std::{collections::VecDeque, time::Instant};
 
 pub const RATE: u32 = 48_000;
 pub const SAMPLES: usize = 480;
+pub const LOW_LATENCY_SAMPLES: usize = 240;
 pub const MAX_PACKET: usize = 1275;
 pub const CAPABILITY: &str = "audio.system.opus.v1";
+pub const LOW_LATENCY_CAPABILITY: &str = "audio.low_latency.v1";
 pub const TAKEOVER_CAPABILITY: &str = "audio.takeover.v1";
 mod playback;
 pub use playback::{Decoder, Prebuffer};
@@ -18,7 +20,9 @@ pub struct Packet {
 }
 
 pub fn encoder() -> Result<opus::Encoder> {
-    let mut encoder = opus::Encoder::new(RATE, opus::Channels::Stereo, opus::Application::Audio)?;
+    // opus 0.4 names OPUS_APPLICATION_RESTRICTED_LOWDELAY "LowDelay".
+    let mut encoder =
+        opus::Encoder::new(RATE, opus::Channels::Stereo, opus::Application::LowDelay)?;
     encoder.set_bitrate(opus::Bitrate::Bits(128_000))?;
     encoder.set_complexity(5)?;
     Ok(encoder)
@@ -93,26 +97,35 @@ mod tests {
     }
     #[test]
     fn opus_ten_ms_stereo_roundtrip() {
+        stereo_roundtrip(SAMPLES);
+    }
+    #[test]
+    fn opus_five_ms_stereo_roundtrip() {
+        stereo_roundtrip(LOW_LATENCY_SAMPLES);
+    }
+    fn stereo_roundtrip(samples: usize) {
         let mut encoder = encoder().unwrap();
+        assert_eq!(encoder.get_lookahead().unwrap(), 120);
         let mut decoder = opus::Decoder::new(RATE, opus::Channels::Stereo).unwrap();
-        let pcm: Vec<_> = (0..SAMPLES)
+        let pcm: Vec<_> = (0..samples)
             .flat_map(|i| {
                 let signal = (i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.3;
                 [signal, -signal]
             })
             .collect();
         let mut packet = [0u8; MAX_PACKET];
-        let mut output = [0f32; SAMPLES * 2];
+        let mut output = vec![0f32; samples * 2];
         for _ in 0..10 {
             let size = encoder.encode_float(&pcm, &mut packet).unwrap();
             assert_eq!(
                 decoder
                     .decode_float(&packet[..size], &mut output, false)
                     .unwrap(),
-                SAMPLES
+                samples
             );
         }
         assert!(output.iter().all(|v| v.is_finite() && v.abs() < 1.0));
         assert!(output.iter().any(|v| v.abs() > 0.1));
+        assert!(output.chunks_exact(2).any(|s| s[0] * s[1] < -0.01));
     }
 }

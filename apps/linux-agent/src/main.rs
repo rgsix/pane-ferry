@@ -1797,7 +1797,11 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
             }
         };
         if let Some(req) = req {
-            if let Request::AudioSubscribe { mode } = req {
+            if let Request::AudioSubscribe {
+                mode,
+                frame_samples: None | Some(480),
+            } = req
+            {
                 if lease.is_none() && !video_enabled {
                     return audio::serve(&state, &rx, &mut out, mode);
                 }
@@ -1828,11 +1832,17 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
             let result: Result<()> = (|| {
                 match req {
                     Request::LocalBinaryFrameEnable => out.enable_binary_frames()?,
-                    Request::AudioSubscribe { .. } => {
+                    Request::AudioSubscribe {
+                        frame_samples: None | Some(480),
+                        ..
+                    } => {
                         bail!("audio requires a dedicated stream");
                     }
                     Request::AudioAck { .. } => bail!("no audio subscription"),
-                    Request::InvalidAudio | Request::AudioMode { .. } => {
+                    // Linux only advertises the default 480-sample format.
+                    Request::AudioSubscribe { .. }
+                    | Request::InvalidAudio
+                    | Request::AudioMode { .. } => {
                         send(
                             &mut out,
                             json!({"type":"error","code":"invalid_request"}),
@@ -2812,6 +2822,12 @@ mod tests {
         for mode in [json!(null), json!("unknown"), json!(false)] {
             assert_eq!(
                 request(json!({"type":"audio.subscribe","mode":mode}))?["code"],
+                "invalid_request"
+            );
+        }
+        for samples in [json!(null), json!(120), json!(240)] {
+            assert_eq!(
+                request(json!({"type":"audio.subscribe","frame_samples":samples}))?["code"],
                 "invalid_request"
             );
         }

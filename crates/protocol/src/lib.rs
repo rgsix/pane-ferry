@@ -81,6 +81,9 @@ pub enum Request {
     AudioSubscribe {
         #[serde(default)]
         mode: AudioMode,
+        /// Omitted by legacy clients (480 samples per channel).
+        #[serde(default, deserialize_with = "present_frame_samples")]
+        frame_samples: Option<u32>,
     },
     #[serde(rename = "audio.mode")]
     AudioMode { mode: AudioMode },
@@ -206,6 +209,12 @@ pub enum Request {
 // A malformed explicit ID (including null) must never broaden a restore to all windows.
 fn present_window<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<u32>, D::Error> {
     u32::deserialize(de).map(Some)
+}
+fn present_frame_samples<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<u32>, D::Error> {
+    match u32::deserialize(de)? {
+        samples @ (240 | 480) => Ok(Some(samples)),
+        _ => Err(serde::de::Error::custom("frame_samples must be 240 or 480")),
+    }
 }
 fn attach_by_default() -> bool {
     true
@@ -404,7 +413,8 @@ mod tests {
         assert!(matches!(
             parse_request(br#"{"type":"audio.subscribe","version":1}"#).unwrap(),
             Request::AudioSubscribe {
-                mode: AudioMode::Listen
+                mode: AudioMode::Listen,
+                frame_samples: None
             }
         ));
         assert!(matches!(
@@ -421,6 +431,32 @@ mod tests {
             r#"{"type":"audio.reclaim","local":true,"version":1}"#,
         ] {
             assert!(parse_request(invalid.as_bytes()).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn audio_subscribe_accepts_only_explicit_integer_packet_sizes() {
+        for samples in [240, 480] {
+            for mode in [None, Some(AudioMode::Listen), Some(AudioMode::Takeover)] {
+                let mut request = serde_json::json!({
+                    "version":1,"type":"audio.subscribe","frame_samples":samples
+                });
+                if let Some(mode) = mode {
+                    request["mode"] = serde_json::json!(mode);
+                }
+                assert!(matches!(
+                    parse_request(request.to_string().as_bytes()).unwrap(),
+                    Request::AudioSubscribe { mode: parsed, frame_samples: Some(n) }
+                        if n == samples && parsed == mode.unwrap_or_default()
+                ));
+            }
+        }
+        for value in [
+            "null", "0", "-240", "120", "960", "240.0", "4.8e2", r#""240""#, "true", "false",
+        ] {
+            let request =
+                format!(r#"{{"version":1,"type":"audio.subscribe","frame_samples":{value}}}"#);
+            assert!(parse_request(request.as_bytes()).is_err(), "{request}");
         }
     }
 

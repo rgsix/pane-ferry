@@ -1,6 +1,6 @@
 # 实现期 RWP/1 契约
 
-下文定义RWP/1 本机业务接口。原生 QUIC 通过 RWN/2 多可靠流承载相同业务语义、二进制视频及控制水位，见[统一传输指南](native-transport.md)。
+下文定义RWP/1 本机业务接口。原生 QUIC 通过 RWN/2 多可靠流承载相同业务语义、二进制视频及控制水位，音频帧可协商使用 QUIC DATAGRAM，见[统一传输指南](native-transport.md)。
 
 私有本机 IPC 与本机桥接的 stdin/stdout 默认承载 UTF-8 JSON Lines（Protobuf 留待兼容升级，当前不称 protobuf 实现）。客户端请求行最大 64 KiB，服务端事件行最大 16 MiB，H.264 视频帧默认用 Base64，双方可协商[本机二进制帧](#本机二进制帧)。视频宽高 1..4096，总像素 <= 8M；协议帧率上限 90 fps，旧控制端未指定时默认 60 fps，静止帧去重。所有请求与响应都必须包含 version:1，其他版本拒绝。每个消息 type 为以下字符串，version:1，服务端事件带 session_id、seq；窗口几何事件带 window_id（u32）与 geometry_revision（u64）。跨机传输只允许已配对的 QUIC 设备，不接受远端 shell 命令。
 
@@ -103,13 +103,30 @@ GNOME 50 原生 Wayland 使用合成器窗口身份、同 UID/进程启动时间
 
 发布端在 `hello` 声明 `audio.system.opus.v1`。配对设备在独立的可靠双向流上完成握手后发送 `{"version":1,"type":"audio.subscribe"}`。已启用视频或附着会话的连接不能订阅音频。音频按设备订阅，使用独立的 `sequence`，不依赖视频的 `session_id` 或 `seq`。
 
+- 发布端同时声明 `audio.low_latency.v1` 时，订阅可带 `"frame_samples":240`（5 ms）或 `480`（10 ms），可与 `mode` 独立组合。只接受这两个 JSON 整数，其他值（含 null、布尔、浮点数和字符串）返回 `invalid_request`。省略时为 480。对未声明能力的发布端省略此字段。
 - 首个成功响应为 `{"version":1,"type":"audio.format","codec":"opus","sample_rate":48000,"channels":2,"frame_samples":480,"mode":"listen","takeover_supported":true}`。旧发布端可省略最后两个字段，按 `listen`、不支持接管处理。Mac 未开启共享或缺少录屏权限时分别返回 `sharing_disabled`、`screen_recording_required`，采集或编码失败返回 `audio_unavailable`。
-- `audio.frame` 带严格递增的正整数 `sequence`、相对订阅起点的非负毫秒数 `timestamp_ms` 和 `data`。Mac 每条订阅从序号 1 开始，丢帧可产生序号间隙。`data` 使用标准 Base64 表示单个 Opus 包。每包最多 1275 字节，解码后每声道 480 个采样。发布端每秒发送 `audio.heartbeat`，没有音频帧时也维持心跳。
-- 订阅成功后客户端发送 `audio.ack`，例如 `{"version":1,"type":"audio.ack","sequence":1}`，可附带 `playback` 统计对象。累计确认序号不得倒退或超过已发送序号。未确认包达到 16 个时跳过新包，采集后超过 60 ms 的包也会被丢弃。最早未确认包等待超过 500 ms 时结束该订阅。关闭共享或停止节点会断开所有订阅。
+- `audio.frame` 带严格递增的正整数 `sequence`、相对订阅起点的非负毫秒数 `timestamp_ms` 和 `data`。Mac 每条订阅从序号 1 开始，丢帧可产生序号间隙。`data` 使用标准 Base64 表示单个 Opus 包。每包 1..1275 字节，每声道的实际采样数以 `audio.format.frame_samples` 为准（240 或 480）。发布端每秒发送 `audio.heartbeat`，没有音频帧时也维持心跳。
+- 订阅成功后客户端发送 `audio.ack`，例如 `{"version":1,"type":"audio.ack","sequence":1}`，可附带 `playback` 统计对象。累计确认序号不得倒退或超过已发送序号。Mac 的 240/480 采样订阅分别允许 10/8 个未确认包，采集后超过 40/50 ms 丢弃。窗口满时跳过新包。最早未确认包等待超过 500 ms 时结束该订阅。关闭共享或停止节点会断开所有订阅。
+
+### QUIC 音频数据报
+
+帧长与传输独立协商。接收端仅在 Quinn 的 `max_datagram_size() >= 1200` 时发送 RWN/2 开流头 `{"op":"rwp","channel":"<UUID>","audio_datagram":true}`，否则省略该字段。发布端仅在收到布尔值 true 且自身也满足同一条件时，用 RFC 9221 QUIC DATAGRAM 传输 `audio.frame`。格式、状态、心跳、错误、请求和累计确认始终走原可靠有序控制流。
+
+每个数据报含 33 字节头和一个 Opus 包。偏移从零起，区间右端不含。
+
+| 字节 | 内容 |
+| --- | --- |
+| `[0]` | 版本 `0x01` |
+| `[1,17)` | 当前连接的 RWP channel UUID 原始 16 字节 |
+| `[17,25)` | 大端 u64 `sequence`，从 1 起 |
+| `[25,33)` | 大端 u64 `timestamp_ms` |
+| `[33,末尾)` | 原始 Opus，1..1275 字节 |
+
+成功发送的数据报不重传、不占控制水位。未协商、超过当前数据报上限或传输层不支持时，该帧沿用可靠流 JSON 和原控制水位规则。接收端按连接和 UUID 分发，每路最多暂存 16 包，丢弃非法、未知、队满和过时数据报。先交付 `audio.format`，按递增序号交付音频，允许缺包。进程内接收数据报得到 `LocalMessage::BinaryAudio { sequence, timestamp_ms, payload }`，桌面本机 IPC 仍收到带标准 Base64 的 RWP/1 `audio.frame`。
 
 ### 系统声音接管
 
-Mac 和 Linux 在 `hello.capabilities` 额外声明 `audio.takeover.v1`。缺少此能力时客户端使用无参数的旧版订阅，禁止发送切换请求。共享开启时任一已配对设备可直接请求接管，无额外开关。同一主机只允许一条订阅接管，其余订阅可同时收听。
+Mac 和 Linux 在 `hello.capabilities` 额外声明 `audio.takeover.v1`。缺少此能力时客户端省略 `mode`，禁止发送切换请求。共享开启时任一已配对设备可直接请求接管，无额外开关。同一主机只允许一条订阅接管，其余订阅可同时收听。
 
 - `{"version":1,"type":"audio.subscribe","mode":"takeover"}` 的 `mode` 可省略，默认 `"listen"`。仅接受 `"listen"` 或 `"takeover"`，其他值（含 null）返回 `invalid_request`。`audio.format.mode` 是实际授予的模式。`takeover_supported` 表示输出支持接管，不表示当前空闲。
 - 订阅后可在原流发送 `{"version":1,"type":"audio.mode","mode":"listen"}`，模式必填、取值同上。切换保留音频序号、确认窗口和解码器，不重新发送格式。
