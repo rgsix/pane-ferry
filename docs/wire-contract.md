@@ -117,11 +117,16 @@ GNOME 50 原生 Wayland 使用合成器窗口身份、同 UID/进程启动时间
 
 首字节为 `0x00` 时必须按二进制帧处理。未激活、魔数错误、长度越界、元数据非法或顶层字段重复均拒绝并结束该连接。先校验两个长度再分配缓冲区，先校验元数据再读负载。空闲连接无读超时，从收到首字节起须在 15 秒内读完整条消息。
 
-## Windows 单窗口发布扩展（开发预览）
+## Windows 发布扩展（开发预览）
 
-Windows 发布器继续使用 RWP/1 与 RWN/2，hello 声明 `platform.windows`、`native.h264`、`input.key.logical`、`input.text.commit`、`clipboard.remote-only`、`window.list`、`session.list`、`session.resume`，报告 `video_max_fps:30`。首版不声明 `video.qos` 或跨设备剪贴板能力。
+Windows 发布器沿用 RWP/1 与 RWN/2。窗口和整桌面按 `hello` 的 `native.h264`、`video.qos`、`video_max_fps` 等能力协商。副屏发布和接收能力相互独立。
 
-- `app.list` 返回空列表；用户通过 `window.list` 获取当前已登录桌面的可见窗口 ID，再以 `app.launch {app_id:窗口目录ID,...}` 准备/附着现有窗口，不启动新进程。`attach:false`、request_id 去重及单控制端规则保持不变。
+- `app.list` 返回本机 AppsFolder 中允许启动的应用，`window.list` 列出现有窗口。`app.launch` 只接受已核验的目录 ID。`window.attach {id,request_id,isolated?,attach?}` 只接入已列出的现有窗口。`attach` 默认 true，false 时通过 `session.resume` 接入。两个入口共用请求历史，目标或模式变化返回 `request_id_conflict`。
+- 本机开启隔离后声明 `window.concurrent.v1` 和 `app.launch_mode`，应用目录项带 `launch_modes:["desktop","isolated"]`。省略 `launch_mode` 或 `isolated` 时默认普通窗口。隔离开关关闭时请求隔离返回 `launch_mode_unavailable`。应用会话的 `session.started`、`session.snapshot`、`session.list` 报告实际 `launch_mode`。
+- 隔离会话的常规输入使用后台窗口消息，只有 `window.focus {window_id:1,activate:true}` 请求一次前台激活。成功后在目标仍处于前台时使用系统输入，失去前台后恢复后台投递。`window.restore` 仅撤销自适应调整。预创建或意外断线的隔离会话保留 20 秒，主动断开立即归还。收回和关闭隔离均向已连接控制端发送 `session.exited`。
+- 本机管理管道独占 `isolation.set {enabled}` 和 `isolation.reclaim`。两者返回本机 `node.info`，含 `concurrent_isolation_supported`、`isolation_available`、`isolation_enabled`、`isolated_window_count` 和 `isolated_windows`。收回不修改开关。远端不返回这些管理字段。
+- Windows 声明 `display.extension.source.v1`、`display.extension.resume.v1`、`display.extension.feedback.v1`、`display.extension.mode.v1` 和 `display.extension.touch.v1`，沿用[屏幕扩展协议](#屏幕扩展)。本机 `display.extension.offer` 返回 `display.extension.offered`，`display.extension.local`（也接受 `display.extension.status`）、`display.extension.input` 和 `display.extension.stop` 返回 `display.extension.status`。本机状态可附带 `display_backend:"virtual"|"extended"` 与 `display_name`。本机 `node.info` 的 `display_extension_source:true` 表示实现该能力，缺少空闲输出时附带 `display_extension_hint`。此时发起邀请或开启隔离返回 `display_extension_unavailable`。
+- 扩展邀请绑定已有的非主扩展屏，优先虚拟显示器。已预留的输出从 `desktop.list` 排除，并拒绝普通桌面启动或重连。首次接入在协议预算内选择可用的相近分辨率，重连复用原模式。快照按实际物理像素和有效 DPI 报告，200% 对应 `scale:2`，其他缩放用 `scale:1` 做像素映射，另附 `dpi`。指针坐标限制在该屏物理范围内。释放时仅对身份相符且仍非主屏的设备恢复原模式。
 - 会话 `display:0` 为兼容占位，不是 Windows 显示器或桌面编号。每个会话的公开 `window_id:1` 只在该设备/会话内有效，不传递原始 HWND。源应用缩放保持原值，`scale_factor:1` 是当前协议的像素映射基准，不宣称读取到了 Windows 实际 DPI。
 - 兼容 Mac 的 `input.key {keysym,pressed}` 和 Ubuntu 的 `input.key.logical {key,pressed}`。后者的 `key` 使用既有 GDK/X11 符号名称，如 `Control_L`、`Return`、`a`；Windows 将其映射为本机虚拟键，Control 不转换成 Mac Command。文字仍通过 `input.text.commit` 提交。
 - `clipboard.remote-only` 表示接收端复制/剪切/粘贴快捷键作为普通 Control+C/X/V 发给源窗口，只操作源设备剪贴板。能力出现时不能读取、上传或覆盖接收端系统剪贴板；未出现时保持既有剪贴板协议。
