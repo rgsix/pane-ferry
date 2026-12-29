@@ -19,10 +19,17 @@ object NativeBridge {
         fun onVideoFrame(metaJson: String, annexB: ByteArray)
     }
 
+    @Keep
+    interface AudioCallbacks {
+        fun onEvent(eventJson: String)
+        fun onAudioFrame(pcm: ByteArray)
+    }
+
     external fun nativeCreate(stateDir: String, deviceName: String): Long
     external fun nativeClient(client: Long, requestJson: String): String
     external fun nativeOpenWindow(client: Long, requestJson: String, callbacks: Callbacks): Long
     external fun nativeOpenDisplay(client: Long, peerId: String, offer: String, callbacks: Callbacks): Long
+    external fun nativeOpenAudio(client: Long, peerId: String, callbacks: AudioCallbacks): Long
     external fun nativeCommand(session: Long, requestJson: String): String
     external fun nativeClose(handle: Long)
 }
@@ -45,7 +52,7 @@ object NativeBridge {
 | `pair` | 必填 `invitation`，可选 `address` 和 `addresses` | 单个已配对设备 |
 | `update_peer_address` | `peer_id, address` | 保存新地址，保留原证书绑定 |
 | `revoke_peer` | `peer_id` | 撤销信任并断开现有连接 |
-| `list_remote_overview`（兼容 `list_remote`） | `peer_id` | `apps[], windows[], concurrent_window, desktops[], sessions[], extension` |
+| `list_remote_overview`（兼容 `list_remote`） | `peer_id` | `apps[], system_audio, windows[], concurrent_window, desktops[], sessions[], extension` |
 
 已配对设备条目含 `device_id, name, address, fingerprint, connected`，其中 `fingerprint` 是完整证书的 SHA-256 十六进制指纹。每项只读目录查询分别握手。缺失的目录返回空数组。目录保留 UI 文本、ID 和必要属性，省略图标、可执行路径与参数。副屏不支持时 `extension` 为 null，支持时含可空的 `offer`、`pending_ms` 和布尔值 `allow_input`。无邀请或旧源端省略授权时按 false 处理。邀请状态仅用于提示，只在用户确认接受后用该设备的邀请打开副屏。
 
@@ -65,6 +72,16 @@ object NativeBridge {
 - 网络层先尝试手填地址，再尝试匹配邀请 UUID 和证书短指纹的发现地址、额外地址以及邀请自带地址。仅在 QUIC 完成 TLS 1.3 握手并精确匹配邀请证书后发送一次性凭据。配对成功返回实际连通的地址。
 - `discover_lan` 在约 1.5 秒内用临时 UDP 端口探测最多 3 次，间隔 350 ms，合并最近 20 秒的缓存，按设备 UUID 去重。没有结果时返回 `{"devices":[]}`。客户端不常驻监听发现端口，也不广播自己的身份、邀请、令牌、私钥或应用目录。
 - 发现结果中的 `fingerprint` 只有 16 位十六进制字符。`paired` 仅表示 UUID 和短指纹与本地记录相符，不能作为授权依据。重连时旧地址无响应，网络层可再探测约 600 ms。只有原证书通过完整 TLS 校验且对端接受 QUIC 连接上的 `auth` 后，才自动更新持久地址。扫描本身不修改配对记录。
+
+## 电脑系统声音
+
+`system_audio` 来自应用清单握手中的 `audio.system.opus.v1`，旧端为 false。窗口连接与恢复时的 `mobile.state` 也报告本次握手的 `system_audio`。只有用户显式打开「电脑声音」后才调用 `nativeOpenAudio`，每台设备共用一份订阅，与窗口句柄相互独立。请始终提供可见的停止入口。
+
+打开方法立即返回可取消句柄。独立线程在已配对 QUIC 连接上重新检查能力，订阅并验证格式。音频回调可能早于打开方法返回。
+
+- `onEvent` 只交付 `mobile.audio` 状态。格式确认后为 `connected`，断线后为 `reconnecting`，恢复为 `reconnected`。五秒无帧或心跳会重连，重试间隔从 300 毫秒递增到三秒。终止时发 `stopped` 和可空的 `code`，例如 `invalid_audio`、`unsupported_capability` 或 `unpaired_device`。
+- `onAudioFrame` 交付 1920 字节的原始 PCM（48 kHz、左右声道交错、16 位有符号小端、每声道 480 个样本）。立即移交给有界播放队列，禁止记录声音数据。音频确认由核心发送，声音句柄不接受 `nativeCommand`。
+- 关闭开关、撤销配对、退出或收到终止状态后，在 IO 线程调用 `nativeClose`。关闭会中断握手、重试和接收，等待音频线程释放回调引用。不要在回调中等待关闭。
 
 ## 会话和回调
 
@@ -152,7 +169,7 @@ object NativeBridge {
 
 ## 本地验证
 
-在仓库根目录执行。可选的 `host-jni` 使用本机 JDK 的 `java -Xcheck:jni`，实际载入共享库并通过配对 QUIC 测试全部六个方法。
+在仓库根目录执行。Opus 源码构建需要 CMake 和 C/C++ 工具链。可选的 `host-jni` 使用本机 JDK 的 `java -Xcheck:jni`，实际载入共享库并通过配对 QUIC 测试全部七个方法。
 
 ```sh
 cargo test -p paneferry-mobile-core
@@ -163,4 +180,4 @@ PATH="$HOME/.cargo/bin:$PATH" \
 cargo ndk -t arm64-v8a -P 26 build --release -p paneferry-mobile-core
 ```
 
-Android 产物位于 `target/aarch64-linux-android/release/libpaneferry_mobile.so`。JVM 测试覆盖无地址配对、附近设备查询和帧数据交付。不同 Wi-Fi 环境下的发现、MediaCodec 解码、实际绘制与 Android 生命周期仍需实机验收。
+Android 产物位于 `target/aarch64-linux-android/release/libpaneferry_mobile.so`。JVM 测试覆盖无地址配对、附近设备查询、视频与 PCM 数据交付和音频重连。不同 Wi-Fi 环境下的发现、MediaCodec 解码、实际绘制与 Android 生命周期仍需实机验收。

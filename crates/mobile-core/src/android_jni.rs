@@ -2,7 +2,10 @@
 //! See ../README.md for Kotlin declarations, operation schemas and lifetimes.
 //! No Java-visible raw pointers. Lookups clone the handle and release the table
 //! lock before any I/O, waiting, Java calls, or shutdown.
-use crate::{DisplayExtensionSession, MobileClient, SessionCallback, WindowSession};
+use crate::{
+    AudioCallback, AudioSession, DisplayExtensionSession, MobileClient, SessionCallback,
+    WindowSession,
+};
 use anyhow::{ensure, Context, Result};
 use jni::{
     objects::{GlobalRef, JObject, JString, JValue},
@@ -20,6 +23,7 @@ use std::{
 #[derive(Clone)]
 enum Resource {
     Client(Arc<MobileClient>),
+    Audio(Arc<AudioSession>),
     Window(Arc<WindowSession>),
     Display(Arc<DisplayExtensionSession>),
 }
@@ -97,58 +101,80 @@ struct Callbacks {
     target: GlobalRef,
 }
 
+const VIDEO: (&str, &str) = ("onVideoFrame", "(Ljava/lang/String;[B)V");
+const AUDIO: (&str, &str) = ("onAudioFrame", "([B)V");
+
 impl Callbacks {
-    fn create(env: &mut JNIEnv, target: JObject) -> Result<Arc<Self>> {
+    fn create(env: &mut JNIEnv, target: JObject, frame: (&str, &str)) -> Result<Arc<Self>> {
         let class = env.get_object_class(&target)?;
         env.get_method_id(&class, "onEvent", "(Ljava/lang/String;)V")?;
-        env.get_method_id(&class, "onVideoFrame", "(Ljava/lang/String;[B)V")?;
+        env.get_method_id(&class, frame.0, frame.1)?;
         Ok(Arc::new(Self {
             vm: env.get_java_vm()?,
             target: env.new_global_ref(target)?,
         }))
     }
 
-    fn deliver(&self, value: &Value, bytes: Option<&[u8]>) {
+    fn deliver(&self, call: impl FnOnce(&mut JNIEnv) -> jni::errors::Result<()>) {
         let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else {
             return;
         };
-        // Tokio workers live across frames. Limit JNI locals to this call,
-        // including the byte[] and temporary class refs used by call_method.
-        let result: jni::errors::Result<()> = env.with_local_frame(8, |env| {
-            let meta = env.new_string(value.to_string())?;
-            let text = JValue::Object(&meta);
-            if let Some(bytes) = bytes {
-                let payload = env.byte_array_from_slice(bytes)?;
-                env.call_method(
-                    self.target.as_obj(),
-                    "onVideoFrame",
-                    "(Ljava/lang/String;[B)V",
-                    &[text, JValue::Object(&payload)],
-                )?;
-            } else {
-                env.call_method(
-                    self.target.as_obj(),
-                    "onEvent",
-                    "(Ljava/lang/String;)V",
-                    &[text],
-                )?;
-            }
-            Ok(())
-        });
-        if result.is_err() {
-            // A thrown callback must not poison subsequent JNI work on this
-            // worker. Do not describe exceptions (which prints their contents).
+        // Workers live across frames. Limit JNI locals to this call, including
+        // the byte[] and temporary class refs used by call_method.
+        if env.with_local_frame(8, call).is_err() {
+            // Do not describe exceptions (which prints their contents).
             let _ = env.exception_clear();
         }
+    }
+
+    fn event(&self, value: &Value) {
+        self.deliver(|env| {
+            let meta = env.new_string(value.to_string())?;
+            env.call_method(
+                self.target.as_obj(),
+                "onEvent",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&meta)],
+            )?;
+            Ok(())
+        });
     }
 }
 
 impl SessionCallback for Callbacks {
     fn on_event(&self, event: &Value) {
-        self.deliver(event, None);
+        self.event(event);
     }
     fn on_video_frame(&self, meta: &Value, payload: &[u8]) {
-        self.deliver(meta, Some(payload));
+        self.deliver(|env| {
+            let text = env.new_string(meta.to_string())?;
+            let bytes = env.byte_array_from_slice(payload)?;
+            env.call_method(
+                self.target.as_obj(),
+                VIDEO.0,
+                VIDEO.1,
+                &[JValue::Object(&text), JValue::Object(&bytes)],
+            )?;
+            Ok(())
+        });
+    }
+}
+
+impl AudioCallback for Callbacks {
+    fn on_event(&self, event: &Value) {
+        self.event(event);
+    }
+    fn on_audio_frame(&self, pcm: &[u8]) {
+        self.deliver(|env| {
+            let bytes = env.byte_array_from_slice(pcm)?;
+            env.call_method(
+                self.target.as_obj(),
+                AUDIO.0,
+                AUDIO.1,
+                &[JValue::Object(&bytes)],
+            )?;
+            Ok(())
+        });
     }
 }
 
@@ -347,8 +373,10 @@ pub extern "system" fn Java_io_lanremoteapp_android_nativebridge_NativeBridge_na
     callback: JObject,
 ) -> jlong {
     invoke(env, |env| {
-        let session = client(handle)?
-            .open_window_session(parse(env, &request)?, Callbacks::create(env, callback)?)?;
+        let session = client(handle)?.open_window_session(
+            parse(env, &request)?,
+            Callbacks::create(env, callback, VIDEO)?,
+        )?;
         register(Resource::Window(session))
     })
 }
@@ -366,9 +394,26 @@ pub extern "system" fn Java_io_lanremoteapp_android_nativebridge_NativeBridge_na
         let session = client(handle)?.open_display_extension(
             string(env, &peer)?,
             string(env, &offer)?,
-            Callbacks::create(env, callback)?,
+            Callbacks::create(env, callback, VIDEO)?,
         )?;
         register(Resource::Display(session))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_lanremoteapp_android_nativebridge_NativeBridge_nativeOpenAudio(
+    env: JNIEnv,
+    _: JObject,
+    handle: jlong,
+    peer: JString,
+    callback: JObject,
+) -> jlong {
+    invoke(env, |env| {
+        let session = client(handle)?.open_audio(
+            string(env, &peer)?,
+            Callbacks::create(env, callback, AUDIO)?,
+        )?;
+        register(Resource::Audio(session))
     })
 }
 
@@ -398,6 +443,10 @@ pub extern "system" fn Java_io_lanremoteapp_android_nativebridge_NativeBridge_na
         );
         let entry = HANDLES.lock().unwrap().entries.remove(&handle);
         match entry {
+            Some(Resource::Audio(audio)) => {
+                audio.close();
+                Ok(())
+            }
             Some(Resource::Window(w)) => w.detach(),
             Some(Resource::Display(d)) => d.release(),
             Some(Resource::Client(_)) | None => Ok(()),

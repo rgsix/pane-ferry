@@ -1345,7 +1345,15 @@ fn jvm_calls_every_export_over_quic() -> Result<()> {
         writeln!(input, "{pair}")?;
     }
     drop(input);
+    let audio = f.attach();
+    audio.audio_ready();
+    audio.audio_packet(1, &tone()?[0]);
     let publisher = f.attach();
+    audio.audio(json!({"type":"error","code":"audio_unavailable"}));
+    audio.disconnected();
+    let restarted = f.attach();
+    restarted.audio_ready();
+    restarted.disconnected();
     assert!(publisher.expect("window.focus").get("activate").is_none());
     let resize = publisher.expect("window.configure");
     assert_eq!(resize["adaptive"], true);

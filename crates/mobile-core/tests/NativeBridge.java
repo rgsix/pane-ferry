@@ -12,8 +12,35 @@ public final class NativeBridge {
     native String nativeClient(long client, String request);
     native long nativeOpenWindow(long client, String request, NativeBridge callbacks);
     native long nativeOpenDisplay(long client, String peer, String offer, NativeBridge callbacks);
+    native long nativeOpenAudio(long client, String peer, AudioSink callbacks);
     native String nativeCommand(long session, String request);
     native void nativeClose(long handle);
+
+    static final class AudioSink {
+        final CountDownLatch pcm = new CountDownLatch(1);
+        final CountDownLatch recovered = new CountDownLatch(1);
+        final CountDownLatch closed = new CountDownLatch(1);
+        boolean connected, interrupted;
+
+        public void onEvent(String event) {
+            if (!event.contains("\"type\":\"mobile.audio\"")) return;
+            if (event.contains("\"state\":\"connected\"")) connected = true;
+            if (event.contains("\"state\":\"reconnecting\"")) interrupted = true;
+            if (interrupted && event.contains("\"state\":\"reconnected\"")) recovered.countDown();
+            if (event.contains("\"state\":\"stopped\"")) closed.countDown();
+        }
+
+        public void onAudioFrame(byte[] samples) {
+            if (!connected || samples.length != 1920) return;
+            for (int i = 0; i < samples.length; i += 2) {
+                short value = (short)((samples[i] & 255) | (samples[i + 1] << 8));
+                if (Math.abs(value) > 1024) {
+                    pcm.countDown();
+                    return;
+                }
+            }
+        }
+    }
 
     private volatile long session;
     private final CountDownLatch frames = new CountDownLatch(64);
@@ -77,10 +104,22 @@ public final class NativeBridge {
         String catalog = "{\"op\":\"list_remote_overview\",\"peer_id\":\"" + args[2] + "\"}";
         if (!b.nativeClient(client, catalog).contains("\"concurrent_window\":true"))
             throw new AssertionError("concurrent window catalog");
+        String audioCatalog = catalog.replace("list_remote_overview", "list_remote");
+        if (!b.nativeClient(client, audioCatalog).contains("\"system_audio\":true") ||
+                !b.nativeClient(client, audioCatalog.replace(args[2], args[3])).contains("\"system_audio\":false"))
+            throw new AssertionError("audio capability");
+        AudioSink sound = new AudioSink();
+        long audio = b.nativeOpenAudio(client, args[2], sound);
+        if (!sound.pcm.await(5, TimeUnit.SECONDS)) throw new AssertionError("PCM callback");
         String open = "{\"peer_id\":\"" + args[2]
             + "\",\"target\":{\"type\":\"resume_session\",\"session_id\":\"existing\"}}";
         b.session = b.nativeOpenWindow(client, open, b);
         String focus = "{\"op\":\"focus_window\",\"window_id\":1}";
+        b.expectRejected(audio, focus, "invalid_handle");
+        if (!sound.recovered.await(5, TimeUnit.SECONDS)) throw new AssertionError("audio recovery");
+        b.nativeClose(audio);
+        b.nativeClose(audio);
+        if (sound.closed.getCount() != 0) throw new AssertionError("audio still running");
         b.nativeCommand(b.session, focus);
         if (!b.adaptive.await(5, TimeUnit.SECONDS)) throw new AssertionError("adaptive negotiation");
         if (!b.isolated.await(5, TimeUnit.SECONDS)) throw new AssertionError("snapshot mode");
