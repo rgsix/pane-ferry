@@ -1,9 +1,13 @@
 //! PaneFerry's in-process receiver. Operations that open a channel, persist
 //! identity or wait for clipboard text are synchronous and belong on an IO
 //! thread. Session input and frame acknowledgements only enqueue bounded work.
+#[cfg(target_os = "android")]
+mod aaudio;
 mod audio;
 mod control;
 mod display;
+#[cfg(any(test, target_os = "android"))]
+mod pcm_ring;
 mod session;
 mod video;
 mod wire;

@@ -209,6 +209,9 @@ enum Command {
     SetAudioMode {
         mode: crate::AudioMode,
     },
+    SetAudioPaused {
+        paused: bool,
+    },
     SendPointer {
         window_id: u32,
         x: i32,
@@ -269,10 +272,11 @@ fn command(key: jlong, request: Command) -> Result<Value> {
     use Command::*;
     let session = resource(key)?;
     if let Resource::Audio(audio) = session {
-        let SetAudioMode { mode } = request else {
-            anyhow::bail!("invalid_handle");
-        };
-        audio.set_audio_mode(mode)?;
+        match request {
+            SetAudioMode { mode } => audio.set_audio_mode(mode)?,
+            SetAudioPaused { paused } => audio.set_paused(paused)?,
+            _ => anyhow::bail!("invalid_handle"),
+        }
         return Ok(json!({}));
     }
     if let Resource::Display(display) = session {
@@ -293,7 +297,7 @@ fn command(key: jlong, request: Command) -> Result<Value> {
         anyhow::bail!("invalid_handle")
     };
     match request {
-        SetAudioMode { .. } => anyhow::bail!("invalid_handle"),
+        SetAudioMode { .. } | SetAudioPaused { .. } => anyhow::bail!("invalid_handle"),
         SendPointer {
             window_id,
             x,

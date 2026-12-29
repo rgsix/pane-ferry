@@ -85,6 +85,10 @@ impl Capabilities {
         self.has(paneferry_audio::CAPABILITY)
     }
 
+    pub fn audio_low_latency(&self) -> bool {
+        self.system_audio() && self.has(paneferry_audio::LOW_LATENCY_CAPABILITY)
+    }
+
     pub fn audio_takeover(&self) -> bool {
         self.system_audio() && self.has(paneferry_audio::TAKEOVER_CAPABILITY)
     }

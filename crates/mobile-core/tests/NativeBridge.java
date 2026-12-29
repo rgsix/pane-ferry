@@ -18,6 +18,8 @@ public final class NativeBridge {
     native void nativeClose(long handle);
 
     static final class AudioSink {
+        final int frameSamples;
+        AudioSink(int frameSamples) { this.frameSamples = frameSamples; }
         final CountDownLatch pcm = new CountDownLatch(1);
         final CountDownLatch continuous = new CountDownLatch(2);
         final LinkedBlockingQueue<String> modes = new LinkedBlockingQueue<>();
@@ -29,6 +31,11 @@ public final class NativeBridge {
                     || !event.contains("\"takeover_supported\":" + supported)
                     || !event.contains("\"reason\":" + (reason == null ? "null" : "\"" + reason + "\"")))
                 throw new AssertionError("unexpected audio mode " + event);
+            if (state.equals("connected") || state.equals("reconnected")) {
+                int samples = state.equals("reconnected") ? 480 : frameSamples;
+                if (!event.contains("\"backend\":\"callback\"") || !event.contains("\"frame_samples\":" + samples))
+                    throw new AssertionError("missing output diagnostics");
+            }
         }
         final CountDownLatch recovered = new CountDownLatch(1);
         final CountDownLatch closed = new CountDownLatch(1);
@@ -44,7 +51,7 @@ public final class NativeBridge {
         }
 
         public void onAudioFrame(byte[] samples) {
-            if (!connected || samples.length != 1920) return;
+            if (!connected || samples.length != frameSamples * 4) return;
             for (int i = 0; i < samples.length; i += 2) {
                 short value = (short)((samples[i] & 255) | (samples[i + 1] << 8));
                 if (Math.abs(value) > 1024) {
@@ -129,7 +136,7 @@ public final class NativeBridge {
             throw new AssertionError("audio capability");
         String take = "{\"op\":\"set_audio_mode\",\"mode\":\"takeover\"}";
         String listen = take.replace("takeover", "listen");
-        AudioSink oldSound = new AudioSink();
+        AudioSink oldSound = new AudioSink(480);
         long oldAudio = b.nativeOpenAudio(client, args[3], oldSound);
         oldSound.expect("connected", "listen", false, null);
         if (!oldSound.pcm.await(5, TimeUnit.SECONDS)) throw new AssertionError("legacy PCM");
@@ -137,14 +144,19 @@ public final class NativeBridge {
         oldSound.expect("mode_changed", "listen", false, "unsupported");
         b.nativeClose(oldAudio);
 
-        AudioSink sound = new AudioSink();
+        AudioSink sound = new AudioSink(240);
         String options = "{\"peer_id\":\"" + args[2] + "\",\"mode\":\"takeover\"}";
         long audio = b.nativeOpenAudio(client, options, sound);
         sound.expect("connected", "takeover", true, null);
         if (!sound.pcm.await(5, TimeUnit.SECONDS)) throw new AssertionError("PCM callback");
         b.expectRejected(audio, take.replace("takeover", "unknown"), "invalid_request");
+        String pause = "{\"op\":\"set_audio_paused\",\"paused\":true}";
+        b.expectRejected(audio, pause.replace("true", "1"), "invalid_request");
+        if (!"{}".equals(b.nativeCommand(audio, pause))) throw new AssertionError("pause command");
         if (!"{}".equals(b.nativeCommand(audio, listen))) throw new AssertionError("listen command");
         sound.expect("mode_changed", "listen", true, null);
+        if (sound.continuous.await(30, TimeUnit.MILLISECONDS)) throw new AssertionError("PCM during pause");
+        b.nativeCommand(audio, pause.replace("true", "false"));
         b.nativeCommand(audio, take);
         sound.expect("mode_changed", "takeover", true, null);
         if (!sound.continuous.await(5, TimeUnit.SECONDS)) throw new AssertionError("PCM after switch");
@@ -163,6 +175,7 @@ public final class NativeBridge {
         sound.expect("reconnected", "listen", true, null);
         if (!b.takeover.await(5, TimeUnit.SECONDS)) throw new AssertionError("mobile.state takeover");
         b.expectRejected(b.session, take, "invalid_handle");
+        b.expectRejected(b.session, pause, "invalid_handle");
         b.nativeClose(audio);
         b.nativeClose(audio);
         if (sound.closed.getCount() != 0) throw new AssertionError("audio still running");

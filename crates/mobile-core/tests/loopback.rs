@@ -2,7 +2,7 @@
 //! production QUIC/TLS, invitation, control watermark and media stack.
 use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use paneferry_audio::{MAX_PACKET, RATE, SAMPLES};
+use paneferry_audio::{LOW_LATENCY_SAMPLES, MAX_PACKET, RATE, SAMPLES};
 use paneferry_mobile::{
     AudioCallback, AudioMode, LaunchMode, MobileClient, OpenWindowRequest, SessionCallback,
     WindowTarget,
@@ -37,6 +37,7 @@ const P: &[u8] = &[0, 0, 0, 1, 0x41, 0x9a, 0x38, 0x13, 0xe5, 0x80];
 const FULL: &[&str] = &[
     "audio.system.opus.v1",
     "audio.takeover.v1",
+    "audio.low_latency.v1",
     "native.h264",
     "app.launch_mode",
     "session.resume",
@@ -74,11 +75,15 @@ impl Publisher {
         self.audio_format("listen", "listen");
     }
     fn audio_format(&self, requested: &str, granted: &str) {
+        // A modern host can still grant a 10 ms stream.
+        self.audio_format_samples(requested, granted, SAMPLES);
+    }
+    fn audio_format_samples(&self, requested: &str, granted: &str, samples: usize) {
         assert_eq!(
             self.attach,
-            json!({"type":"audio.subscribe","version":1,"mode":requested})
+            json!({"type":"audio.subscribe","version":1,"mode":requested,"frame_samples":240})
         );
-        self.audio(json!({"type":"audio.format","codec":"opus","sample_rate":48000,"channels":2,"frame_samples":480,
+        self.audio(json!({"type":"audio.format","codec":"opus","sample_rate":48000,"channels":2,"frame_samples":samples,
             "mode":granted,"takeover_supported":true}));
         self.audio(json!({"type":"audio.heartbeat"}));
     }
@@ -97,7 +102,10 @@ impl Publisher {
         self.audio(json!({"type":"audio.heartbeat"}));
     }
     fn audio_packet(&self, sequence: u64, packet: &[u8]) {
-        self.audio(json!({"type":"audio.frame","sequence":sequence,"timestamp_ms":sequence * 10,"data":STANDARD.encode(packet)}));
+        self.audio_packet_at(sequence, sequence * 10, packet)
+    }
+    fn audio_packet_at(&self, sequence: u64, timestamp: u64, packet: &[u8]) {
+        self.audio(json!({"type":"audio.frame","sequence":sequence,"timestamp_ms":timestamp,"data":STANDARD.encode(packet)}));
         assert_eq!(
             self.expect("audio.ack"),
             json!({"version":1,"type":"audio.ack","sequence":sequence})
@@ -1208,10 +1216,14 @@ fn audio_sink() -> (
 }
 
 fn tone() -> Result<Vec<Vec<u8>>> {
+    tone_frames(SAMPLES)
+}
+
+fn tone_frames(samples: usize) -> Result<Vec<Vec<u8>>> {
     let mut encoder = paneferry_audio::encoder()?;
     (0..4)
         .map(|frame| {
-            let samples: Vec<_> = (frame * SAMPLES..(frame + 1) * SAMPLES)
+            let samples: Vec<_> = (frame * samples..(frame + 1) * samples)
                 .flat_map(|i| {
                     let phase = i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32;
                     [phase.sin() * 0.25, phase.cos() * 0.35]
@@ -1222,6 +1234,56 @@ fn tone() -> Result<Vec<Vec<u8>>> {
             Ok(packet[..size].to_vec())
         })
         .collect()
+}
+
+#[test]
+fn five_ms_audio_without_takeover_ignores_old_packets_and_acks_while_paused() -> Result<()> {
+    let f = Fixture::new(&["audio.system.opus.v1", "audio.low_latency.v1"])?;
+    let packets = tone_frames(LOW_LATENCY_SAMPLES)?;
+    let (sink, states, frames) = audio_sink();
+    let request = json!({"peer_id":f.peer(), "mode":"listen", "output":"callback"});
+    let handle = f.client.open_audio(request.to_string(), sink)?;
+    let source = f.attach();
+    assert_eq!(
+        source.attach,
+        json!({"type":"audio.subscribe","version":1,"frame_samples":240})
+    );
+    source.audio(json!({"type":"audio.format","codec":"opus","sample_rate":48000,"channels":2,"frame_samples":240}));
+    let connected = states.recv_timeout(WAIT)?;
+    assert_eq!(connected["state"], "connected");
+    assert_eq!(connected["backend"], "callback");
+    assert_eq!(connected["frame_samples"], 240);
+    assert!(connected.get("buffer_frames").is_none());
+    source.audio_packet_at(7, 5, &packets[0]);
+    assert_eq!(frames.recv_timeout(WAIT)?.len(), 960);
+    handle.set_paused(true)?;
+    // Same sequence with a different timestamp reaches the mobile decoder.
+    // Neither this nor a reordered packet may release credit a second time.
+    for sequence in [7, 6] {
+        source.audio(json!({"type":"audio.frame","sequence":sequence,"timestamp_ms":8,"data":STANDARD.encode(&packets[0])}));
+    }
+    source.audio_packet_at(8, 10, &packets[1]);
+    assert!(matches!(
+        frames.recv_timeout(Duration::from_millis(30)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    handle.set_paused(false)?;
+    source.audio_packet_at(9, 60, &packets[2]);
+    let pcm = frames.recv_timeout(WAIT)?;
+    let mut decoder = paneferry_audio::Decoder::with_frame_samples(LOW_LATENCY_SAMPLES)?;
+    let mut reference = Vec::new();
+    for (index, packet) in packets[..3].iter().enumerate() {
+        decoder.decode(index as u64 + 7, packet, false, &mut reference)?;
+    }
+    let expected: Vec<_> = reference
+        .iter()
+        .flat_map(|s| ((s * 32768.0).round() as i16).to_le_bytes())
+        .collect();
+    assert_eq!(pcm, expected);
+    handle.close();
+    assert!(handle.set_paused(true).is_err());
+    source.disconnected();
+    Ok(())
 }
 
 #[test]
@@ -1297,11 +1359,13 @@ fn takeover_switches_on_one_quic_stream_and_yields_across_reconnect() -> Result<
     let source = f.attach();
     source.audio_format("takeover", "takeover");
     let event = |state: &str, mode: &str, reason: Option<&str>| -> Result<()> {
-        assert_eq!(
-            states.recv_timeout(WAIT)?,
-            json!({"type":"mobile.audio","state":state,
-            "mode":mode,"takeover_supported":reason != Some("unsupported"),"reason":reason})
-        );
+        let mut expected = json!({"type":"mobile.audio","state":state,
+            "mode":mode,"takeover_supported":reason != Some("unsupported"),"reason":reason});
+        if matches!(state, "connected" | "reconnected") {
+            expected["backend"] = json!("callback");
+            expected["frame_samples"] = json!(480);
+        }
+        assert_eq!(states.recv_timeout(WAIT)?, expected);
         Ok(())
     };
     event("connected", "takeover", None)?;
@@ -1417,6 +1481,7 @@ fn denied_subscribe_keeps_playing_and_malformed_state_fails_closed() -> Result<(
     let (sink, states, frames) = audio_sink();
     for invalid in [
         json!({"peer_id":f.peer(),"mode":"unknown"}),
+        json!({"peer_id":f.peer(),"mode":"listen","output":"bogus"}),
         json!({"peer_id":f.peer(),"mode":null}),
         json!({"peer_id":f.peer(),"mode":"listen","extra":true}),
     ] {
@@ -1483,6 +1548,9 @@ fn audio_protocol_failure_and_revoke_stop_receiving() -> Result<()> {
     let packets = tone()?;
     source.audio_packet(5, &packets[0]);
     source.audio(json!({"type":"audio.frame","sequence":5,"timestamp_ms":60,"data":STANDARD.encode(&packets[1])}));
+    source.audio_packet(6, &packets[1]);
+    // A genuinely malformed advancing Opus packet is still fatal.
+    source.audio(json!({"type":"audio.frame","sequence":7,"timestamp_ms":70,"data":"Aw=="}));
     assert_eq!(states.recv_timeout(WAIT)?["code"], "invalid_audio");
     source.disconnected();
     handle.close();
@@ -1597,13 +1665,19 @@ fn jvm_calls_every_export_over_quic() -> Result<()> {
     old_audio.audio_packet(1, &packets[0]);
     old_audio.disconnected();
     let audio = f.attach();
-    audio.audio_format("takeover", "takeover");
-    audio.audio_packet(1, &packets[0]);
+    let packets = tone_frames(LOW_LATENCY_SAMPLES)?;
+    audio.audio_format_samples("takeover", "takeover", LOW_LATENCY_SAMPLES);
+    audio.audio_packet_at(10, 5, &packets[0]);
     audio.audio_mode("listen");
+    for sequence in [10, 9] {
+        audio.audio(json!({"type":"audio.frame","sequence":sequence,"timestamp_ms":7,"data":STANDARD.encode(&packets[0])}));
+    }
+    // Java paused before sending listen. Credit must still arrive.
+    audio.audio_packet_at(11, 10, &packets[1]);
     audio.audio_state("listen", None);
     audio.audio_mode("takeover");
     audio.audio_state("takeover", None);
-    audio.audio_packet(2, &packets[1]);
+    audio.audio_packet_at(12, 60, &packets[2]);
     audio.audio_state("listen", Some("local_override"));
     audio.audio_mode("takeover");
     audio.audio_state("listen", Some("busy"));
