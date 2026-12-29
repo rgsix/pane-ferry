@@ -45,10 +45,12 @@ internal data class RemoteState(
     val presentation: Long = 0,
     val authorization: String? = null,
     val remoteOnly: Boolean = true,
+    val extension: DisplayExtensionState? = null,
 ) {
     val current get() = windows.firstOrNull { it.id == selected }
     val video get() = current?.takeIf { it.visible }?.video
     val canInput get() = connected && authorization == null && picture != null && picture == video
+    val canTouchDisplay get() = canInput && extension?.inputEnabled == true && selected == 1L
     val canCopy get() = canInput && !remoteOnly
     fun sameClipboardOwner(origin: RemoteState) = canCopy && origin.canCopy && epoch == origin.epoch &&
         video == origin.video && presentation == origin.presentation
@@ -113,10 +115,17 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
     private var pending = launch
     private val closed = AtomicBoolean()
     private val epoch = AtomicLong()
+    // A live touch change invalidates queued pointers without losing frame acknowledgements.
+    private val displayGeneration = AtomicLong()
     private val state = MutableStateFlow(RemoteState())
     val ui = state.asStateFlow()
     private val handle = AtomicLong()
-    private class Command(val epoch: Long, val body: JSONObject, val videoGeneration: CodecGeneration?)
+    private class Command(
+        val epoch: Long,
+        val body: JSONObject,
+        val videoGeneration: CodecGeneration?,
+        val displayGeneration: Long?,
+    )
     private val commands = Channel<Command>(128)
     val decoder = H264SurfaceDecoder(this)
 
@@ -153,6 +162,7 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
         for (command in commands) {
             if (closed.get()) break
             if (command.epoch != epoch.get()) continue
+            if (command.displayGeneration != null && command.displayGeneration != displayGeneration.get()) continue
             if (command.videoGeneration != null && !decoder.current(command.videoGeneration)) continue
             try {
                 PaneFerryClient.commandOnIo(id, command.body)
@@ -175,25 +185,39 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
     @Keep
     override fun onEvent(eventJson: String) {
         // Invalidate pending input/feedback immediately, even if the decoder is in a codec call.
-        if (eventJson.length < 512 && eventJson.contains("\"mobile.state\"")) {
-            val data = try { JSONObject(eventJson) } catch (_: Exception) { null }
-            if (data?.optString("type") == "mobile.state" && data.optString("state") in listOf("reconnecting", "stopped")) {
-                epoch.incrementAndGet()
-                decoder.invalidate()
-            }
+        val urgent = if (eventJson.length < 512 && (eventJson.contains("\"mobile.state\"") ||
+            display && eventJson.contains("\"display.extension.input\""))) {
+            try { JSONObject(eventJson) } catch (_: Exception) { null }
+        } else null
+        if (urgent?.optString("type") == "mobile.state" && urgent.optString("state") in listOf("reconnecting", "stopped")) {
+            epoch.incrementAndGet()
+            decoder.invalidate()
         }
-        decoder.post { event(JSONObject(eventJson)) }
+        // Invalidate on revoke, even if an immediate re-grant is coalesced by StateFlow.
+        // Repeating an existing grant must not interrupt a held button.
+        if (display && urgent?.optString("type") == "display.extension.input" && urgent.opt("allow_input") != true) {
+            displayGeneration.incrementAndGet()
+        }
+        val generation = displayGeneration.get()
+        decoder.post { event(urgent ?: JSONObject(eventJson), generation) }
     }
 
-    private fun event(data: JSONObject) {
+    private fun event(data: JSONObject, generation: Long) {
         if (closed.get()) return
         val old = state.value
         when (data.getString("type")) {
             "session.snapshot" -> {
                 val next = data.objects("windows", ::RemoteWindow)
-                val fresh = RemoteState(epoch = epoch.get(), status = old.status).withWindows(next, old.selected)
+                val extension = if (display) DisplayExtensionState(data.getJSONArray("windows").getJSONObject(0), generation)
+                    else null
+                val fresh = RemoteState(epoch = epoch.get(), status = old.status, extension = extension)
+                    .withWindows(next, old.selected)
                 state.value = fresh
                 decoder.select(fresh.video)
+            }
+            "display.extension.input" -> if (display) {
+                state.update { it.copy(extension = it.extension?.copy(
+                    inputEnabled = data.opt("allow_input") == true, generation = generation)) }
             }
             "mobile.state" -> when (data.getString("state")) {
                 "connected", "reconnected" -> state.update {
@@ -247,10 +271,18 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
 
     private fun send(snapshot: RemoteState, body: JSONObject, videoGeneration: CodecGeneration? = null) {
         if (closed.get() || !snapshot.connected || snapshot.epoch != epoch.get()) return
-        if (display && body.optString("op") != "ack_frame") return
-        if (!commands.trySend(Command(snapshot.epoch, body, videoGeneration)).isSuccess && !closed.get()) {
+        val grant = if (display && body.optString("op") != "ack_frame") {
+            if (body.optString("op") != "send_pointer" || body.optLong("window_id") != 1L) return
+            snapshot.extension?.takeIf { it.inputEnabled && it.generation == displayGeneration.get() }?.generation ?: return
+        } else null
+        if (!commands.trySend(Command(snapshot.epoch, body, videoGeneration, grant)).isSuccess && !closed.get()) {
             failed("input_queue_full")
         }
+    }
+
+    fun displayPointer(origin: RemoteState, pointer: DisplayPointer) {
+        val current = state.value
+        if (display && current.acceptsDisplayPointer(origin, pointer)) send(current, pointer.command())
     }
 
     fun input(target: VideoTarget, expectedEpoch: Long, body: JSONObject) {

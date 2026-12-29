@@ -2,6 +2,11 @@ package io.lanremoteapp.android
 
 import org.json.JSONObject
 
+internal data class DisplayExtensionState(val mode: DisplayExtensionMode, val inputEnabled: Boolean, val generation: Long) {
+    constructor(window: JSONObject, generation: Long) :
+        this(DisplayExtensionMode.fromWindow(window), window.opt("input_enabled") == true, generation)
+}
+
 internal data class DisplayExtensionMode(
     val width: Int,
     val height: Int,
