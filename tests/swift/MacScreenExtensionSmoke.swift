@@ -123,14 +123,23 @@ private final class TestDisplay: ExtensionDisplay {
 @MainActor private final class ExtensionFixture: DesktopSystem {
     var creations = [ExtensionMode]()
     var fallback = false
+    var isLocked = false, canControl = true, active = true
+    var events = [CGEvent]()
+    var rect = CGRect(x: -1280, y: 100, width: 1280, height: 800)
+    override var mainDisplayID: CGDirectDisplayID { 42 }
     override var recording: Bool { true }
-    override var locked: Bool { false }
+    override var locked: Bool { isLocked }
+    override var trusted: Bool { canControl }
+    override func post(_ event: CGEvent) { events.append(event) }
+    override func bounds(_ id: CGDirectDisplayID) -> CGRect {
+        id == mainDisplayID ? CGRect(x: 0, y: 0, width: 1920, height: 1080) : rect
+    }
     override func authorizeExtension() throws {}
     override func makeExtension(_ mode: ExtensionMode, fps: Int) -> ExtensionDisplay? {
         creations.append(mode)
         return TestDisplay(fallback ? ExtensionMode(width: mode.width, height: mode.height, scale: 1) : mode)
     }
-    override func extensionActive(_ id: CGDirectDisplayID) -> Bool { id == extensionID }
+    override func extensionActive(_ id: CGDirectDisplayID) -> Bool { active && id == extensionID }
     override func startExtension(_ capture: WindowCapture, display: ExtensionDisplay,
                                  beforeStart: () throws -> Void) async throws {
         try beforeStart()
@@ -198,6 +207,168 @@ private func connection(local: Bool = false) -> (Client, Wire) {
     }
     precondition(system.creations.last?.scale == 2)
     print("PASS legacy and custom attach, actual 1x fallback, reconnect retains display and snapshot")
+}
+
+@MainActor private func checkTouch() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let system = ExtensionFixture(), peer = UUID(), other = UUID()
+    let node = try Node(directory, desktopSystem: system)
+    defer { close(node.instanceLock) }
+    let source = node.screenExtension
+    let (local, replies) = connection(local: true), (remote, queries) = connection()
+    let (client, stream) = connection()
+    let invite: [String:Any] = ["type":"display.extension.offer", "peer_id":peer.uuidString]
+    let enabled = invite.merging(["allow_input":true]) { _,new in new }
+    func manage(_ request: [String:Any]) async throws -> [String:Any] {
+        try await node.handle(request, local)
+        return try replies.read()!
+    }
+    try await reject(.invalid_request, node, remote, enabled)
+    for bad: Any in [0, 1, "true", NSNull(), 1.0] {
+        try await reject(.invalid_request, node, local, invite.merging(["allow_input":bad]) { _,new in new })
+    }
+    system.canControl = false
+    try await reject(.accessibility_required, node, local, enabled)
+    let pending = try await manage(invite)
+    precondition(pending["allow_input"] as? Bool == false)
+    let id = pending["offer"] as! String
+    func toggle(_ allow: Bool) -> [String:Any] {
+        ["type":"display.extension.input", "peer_id":peer.uuidString, "offer":id, "allow_input":allow]
+    }
+    try await reject(.accessibility_required, node, local, toggle(true))
+    try await reject(.invalid_request, node, remote, toggle(true))
+    try await reject(.invalid_request, node, local, toggle(true).filter { $0.key != "allow_input" })
+    try await reject(.invalid_request, node, local, toggle(true).merging(["allow_input":1]) { _,new in new })
+    system.canControl = true
+    try await reject(.session_expired, node, local, toggle(true).merging(["peer_id":other.uuidString]) { _,new in new })
+    try await reject(.session_expired, node, local, toggle(true).merging(["offer":"old"]) { _,new in new })
+    let repeated = try await manage(enabled)
+    precondition(repeated["allow_input"] as? Bool == false)
+    let on = try await manage(toggle(true))
+    precondition(on["allow_input"] as? Bool == true && on["state"] as? String == "pending")
+    for target in [peer, other] {
+        try await node.handle(["type":"display.extension.query", "peer_id":target.uuidString], remote)
+        let reply = try queries.read()!
+        precondition(reply["allow_input"] as? Bool == (target == peer) && reply["state"] == nil)
+    }
+    _ = try await manage(toggle(false))
+    let receiver = UUID().uuidString.lowercased()
+    func attach(_ attempt: Int) -> [String:Any] {
+        ["type":"display.extension.attach", "peer_id":peer.uuidString, "offer":id, "receiver_id":receiver,
+         "attempt":attempt, "width":2560, "height":1600, "scale":2]
+    }
+    func pointer(_ button: Int, _ pressed: Bool, _ x: Int = 1280, _ y: Int = 800) -> [String:Any] {
+        ["type":"input.pointer", "window_id":1, "x":x, "y":y, "button":button, "pressed":pressed]
+    }
+    try await node.handle(attach(1), client)
+    let snapshot = try stream.read()!
+    precondition((snapshot["windows"] as! [[String:Any]])[0]["input_enabled"] as? Bool == false)
+    try await reject(.input_unsupported, node, client, pointer(1,true))
+    try await reject(.invalid_request, node, client, toggle(true))
+    func notification(_ allow: Bool, _ seq: Int) throws {
+        let event = try stream.read()!
+        precondition(event["type"] as? String == "display.extension.input" && event["allow_input"] as? Bool == allow)
+        precondition(event["session_id"] as? String == id && event["seq"] as? Int == seq)
+    }
+    _ = try await manage(toggle(true))
+    try notification(true, 2)
+    _ = try await manage(toggle(true))
+    let status = try await manage(["type":"display.extension.local", "peer_id":peer.uuidString])
+    precondition(status["allow_input"] as? Bool == true && status["logical_width"] as? Int == 1280)
+    for kind in ["input.key.logical","input.text.commit","clipboard.paste","clipboard.copy","clipboard.cut",
+                 "clipboard.inline.copy","clipboard.inline.paste","window.focus","window.close.request","window.configure"] {
+        try await reject(.invalid_request, node, client, ["type":kind, "window_id":1])
+    }
+    for bad: [String:Any] in [["window_id":2], ["window_id":true], ["x":true], ["y":1.0], ["pressed":1],
+                              ["button":false], ["button":8], ["button":-1], ["copy_request_id":"forged"]] {
+        try await reject(.invalid_request, node, client, pointer(1,true).merging(bad) { _,new in new })
+    }
+    system.isLocked = true
+    try await reject(.desktop_locked, node, client, pointer(1,true))
+    system.isLocked = false
+    system.canControl = false
+    try await reject(.accessibility_required, node, client, pointer(1,true))
+    source.maintain()
+    try notification(false, 3)
+    system.canControl = true
+    try await reject(.input_unsupported, node, client, pointer(1,true))
+    _ = try await manage(toggle(true))
+    try notification(true, 4)
+    system.active = false
+    try await reject(.input_unsupported, node, client, pointer(1,true))
+    system.active = true
+    let original = system.rect
+    for unsafe in [CGRect.zero, CGRect.null, CGRect.infinite, CGRect(x:-1, y:0, width:10, height:10)] {
+        system.rect = unsafe
+        try await reject(.input_unsupported, node, client, pointer(1,true))
+    }
+    system.rect = original
+    precondition(system.events.isEmpty)
+    print("PASS local-only grants, default read-only, strict schema, lock, AX loss and overlapping display rejection")
+
+    try await node.handle(pointer(0,false,Int.min,Int.min), client)
+    precondition(system.events.last?.location == original.origin)
+    for (button, drag) in [(1,CGEventType.leftMouseDragged),(2,.otherMouseDragged),(3,.rightMouseDragged)] {
+        try await node.handle(pointer(button,true), client)
+        precondition(system.events.last?.location == CGPoint(x:-640, y:500))
+        try await node.handle(pointer(0,false,Int.max,Int.max), client)
+        precondition(system.events.last?.type == drag && system.events.last?.location == CGPoint(x:-1,y:899))
+        try await node.handle(pointer(button,false), client)
+    }
+    for button in 4...7 {
+        let before = system.events.count
+        try await node.handle(pointer(button,true,Int.max,Int.min), client)
+        try await node.handle(pointer(button,false), client)
+        let event = system.events.last!
+        precondition(system.events.count == before + 1 && event.type == .scrollWheel)
+        let axis: CGEventField = button <= 5 ? .scrollWheelEventDeltaAxis1 : .scrollWheelEventDeltaAxis2
+        precondition(event.getIntegerValueField(axis) == (button % 2 == 0 ? 3 : -3))
+        precondition(event.location == CGPoint(x:-1,y:100))
+    }
+    for button in 1...3 { try await node.handle(pointer(button,true), client) }
+    precondition(system.events.allSatisfy { original.contains($0.location) && $0.flags.isEmpty })
+    system.rect = CGRect(x: 0, y: -800, width: 1280, height: 800)
+    _ = try await manage(toggle(false))
+    try notification(false, 5)
+    let released = system.events.suffix(3)
+    precondition(Set(released.map { $0.type.rawValue }) == Set([CGEventType.leftMouseUp,.otherMouseUp,.rightMouseUp].map { $0.rawValue }))
+    precondition(released.allSatisfy { system.rect.contains($0.location) })
+    try await reject(.input_unsupported, node, client, pointer(1,true))
+    _ = try await manage(toggle(true))
+    try notification(true, 6)
+    try await node.handle(pointer(3,true), client)
+    let (next, readNext) = connection()
+    try await node.handle(attach(2), next)
+    precondition(system.events.last?.type == .rightMouseUp)
+    try await reject(.input_unsupported, node, client, pointer(1,true))
+    let second = try readNext.read()!
+    precondition((second["windows"] as! [[String:Any]])[0]["input_enabled"] as? Bool == true)
+    try await node.handle(pointer(1,true), next)
+    source.disconnected(client)
+    precondition(system.events.last?.type == .leftMouseDown)
+    source.disconnected(next)
+    precondition(system.events.last?.type == .leftMouseUp)
+    let (last, lastReader) = connection()
+    try await node.handle(attach(3), last)
+    _ = try lastReader.read()
+    try await node.handle(pointer(2,true), last)
+    source.stop()
+    precondition(system.events.last?.type == .otherMouseUp)
+    precondition(source.status(for: peer)["allow_input"] as? Bool == false)
+    print("PASS bounded move, clicks, drags and four scroll directions, balanced disable, replace, disconnect and stop")
+
+    let fresh = try await manage(enabled)
+    let freshID = fresh["offer"] as! String
+    precondition(fresh["allow_input"] as? Bool == true && freshID != id)
+    let (legacy, oldReader) = connection()
+    try await node.handle(["type":"display.extension.attach","peer_id":peer.uuidString,"offer":freshID], legacy)
+    _ = try oldReader.read()
+    try source.setInput(peer: peer, id: freshID, allow: false)
+    source.stop()
+    let exit = try oldReader.read()!
+    precondition(exit["type"] as? String == "session.exited" && exit["seq"] as? Int == 2)
+    print("PASS legacy frame-only stream does not receive unexpected control messages")
 }
 
 @MainActor private func checkWindowServer() async throws {
@@ -314,6 +485,7 @@ private func connection(local: Bool = false) -> (Client, Wire) {
         try checkReceiverContinuity()
         try checkModes()
         try await checkNegotiation()
+        try await checkTouch()
         let env = ProcessInfo.processInfo.environment
         guard env["PANEFERRY_TEST_VIRTUAL_DISPLAY"] == "1" || env["PANEFERRY_TEST_EXTENSION_CAPTURE"] == "1" else { return }
         let app = NSApplication.shared

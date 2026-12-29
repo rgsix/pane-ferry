@@ -49,6 +49,7 @@ func desktopDisplayAvailable(_ id: CGDirectDisplayID) -> Bool {
     var locked: Bool { desktopLocked() }
     var trusted: Bool { AXIsProcessTrusted() }
     func active(_ id: CGDirectDisplayID) -> Bool { desktopDisplayAvailable(id) }
+    var mainDisplayID: CGDirectDisplayID { CGMainDisplayID() }
     func bounds(_ id: CGDirectDisplayID) -> CGRect { CGDisplayBounds(id) }
     func post(_ event: CGEvent) { event.post(tap: .cghidEventTap) }
 
@@ -62,8 +63,19 @@ func desktopDisplayAvailable(_ id: CGDirectDisplayID) -> Bool {
                                     fps: fps, hiDPI: mode.scale == 2)
     }
     func extensionActive(_ id: CGDirectDisplayID) -> Bool {
-        id == extensionID && CGDisplayIsActive(id) != 0 && CGDisplayIsInMirrorSet(id) == 0
+        id == extensionID && CGDisplayIsActive(id) != 0 && CGDisplayIsOnline(id) != 0 &&
+            CGDisplayIsInMirrorSet(id) == 0
     }
+    final func extensionInputBounds(_ id: CGDirectDisplayID) -> CGRect? {
+        guard id != kCGNullDirectDisplay, extensionActive(id) else { return nil }
+        let main = mainDisplayID
+        let rect = bounds(id), primary = bounds(main)
+        guard id != main, !rect.isInfinite, !primary.isEmpty,
+              rect.width >= 1, rect.height >= 1, !rect.isEmpty,
+              !rect.intersects(primary) else { return nil }
+        return rect
+    }
+
     func startExtension(_ capture: WindowCapture, display: ExtensionDisplay,
                         beforeStart: () throws -> Void) async throws {
         try await capture.startExtension(configuredRefreshRate: display.configuredRefreshRate,
@@ -134,15 +146,80 @@ func desktopScreenPoint(x: Int, y: Int, width: Int, height: Int, displayBounds: 
                    y: displayBounds.minY + offset(y, height, displayBounds.height))
 }
 
+// The caller authorizes the display and determines the point. Each connection
+// owns its button sequence. Extension pointers never inherit desktop modifiers.
+@MainActor struct DisplayPointer {
+    private var buttons = Set<Int>()
+    private var clicks = MouseClickSequence()
+    private var lastPoint = CGPoint.zero
+
+    mutating func send(at point: CGPoint, button: Int, pressed: Bool, flags: CGEventFlags = [],
+                       post: (CGEvent) -> Void) throws {
+        if button >= 4 {
+            guard pressed else { return }
+            guard let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+                                       wheel1: button == 4 ? 3 : button == 5 ? -3 : 0,
+                                       wheel2: button == 6 ? 3 : button == 7 ? -3 : 0, wheel3: 0)
+            else { throw NodeError.input_unsupported }
+            scroll.location = point
+            scroll.flags = flags
+            post(scroll)
+            return
+        }
+        let active = button == 0 ? [1, 3, 2].first(where: buttons.contains) ?? 0 : button
+        let mouse: CGMouseButton
+        let type: CGEventType
+        switch active {
+        case 1:
+            mouse = .left
+            type = button == 0 ? .leftMouseDragged : pressed ? .leftMouseDown : .leftMouseUp
+        case 2:
+            mouse = .center
+            type = button == 0 ? .otherMouseDragged : pressed ? .otherMouseDown : .otherMouseUp
+        case 3:
+            mouse = .right
+            type = button == 0 ? .rightMouseDragged : pressed ? .rightMouseDown : .rightMouseUp
+        default:
+            mouse = .left
+            type = .mouseMoved
+        }
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: mouse)
+        else { throw NodeError.input_unsupported }
+        if button != 0 {
+            guard let click = clicks.event(button: button, pressed: pressed, point: point,
+                                           now: ProcessInfo.processInfo.systemUptime, interval: NSEvent.doubleClickInterval)
+            else { return }
+            event.setIntegerValueField(.mouseEventNumber, value: Int64(click.number))
+            event.setIntegerValueField(.mouseEventClickState, value: Int64(click.count))
+            if pressed { buttons.insert(button) } else { buttons.remove(button) }
+        }
+        event.flags = flags
+        lastPoint = point
+        post(event)
+    }
+
+    mutating func release(within bounds: CGRect? = nil, flags: CGEventFlags = [], post: (CGEvent) -> Void) {
+        var point = lastPoint
+        if let bounds {
+            // The user may have rearranged the displays during a drag.
+            point.x = max(bounds.minX, min(point.x, bounds.maxX - 1))
+            point.y = max(bounds.minY, min(point.y, bounds.maxY - 1))
+        }
+        for button in buttons {
+            try? send(at: point, button: button, pressed: false, flags: flags, post: post)
+        }
+        self = DisplayPointer()
+    }
+}
+
 @MainActor final class PublishedDesktop: PublishedSession, PublishedInput {
     let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     var controller: UUID?
     private(set) var monitor: DesktopMonitor
     private weak var publisher: Publisher?
     private let system: DesktopSystem
-    private var buttons = Set<Int>(), keys = Set<String>()
-    private var clicks = MouseClickSequence()
-    private var lastPoint = CGPoint.zero
+    private var mouse = DisplayPointer()
+    private var keys = Set<String>()
 
     init(_ monitor: DesktopMonitor, publisher: Publisher, system: DesktopSystem) {
         self.monitor = monitor
@@ -189,51 +266,7 @@ func desktopScreenPoint(x: Int, y: Int, width: Int, height: Int, displayBounds: 
         let bounds = system.bounds(displayID)
         guard !bounds.isEmpty else { throw NodeError.session_exited }
         let point = desktopScreenPoint(x: x, y: y, width: size.width, height: size.height, displayBounds: bounds)
-        if button >= 4 {
-            guard pressed else { return }
-            guard let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
-                                       wheel1: button == 4 ? 3 : button == 5 ? -3 : 0,
-                                       wheel2: button == 6 ? 3 : button == 7 ? -3 : 0, wheel3: 0)
-            else { throw NodeError.input_unsupported }
-            scroll.location = point
-            scroll.flags = modifierFlags(keys)
-            system.post(scroll)
-            return
-        }
-        try postMouse(at: point, button: button, pressed: pressed)
-    }
-
-    private func postMouse(at point: CGPoint, button: Int, pressed: Bool) throws {
-        let active = button == 0 ? [1, 3, 2].first(where: buttons.contains) ?? 0 : button
-        let mouse: CGMouseButton
-        let type: CGEventType
-        switch active {
-        case 1:
-            mouse = .left
-            type = button == 0 ? .leftMouseDragged : pressed ? .leftMouseDown : .leftMouseUp
-        case 2:
-            mouse = .center
-            type = button == 0 ? .otherMouseDragged : pressed ? .otherMouseDown : .otherMouseUp
-        case 3:
-            mouse = .right
-            type = button == 0 ? .rightMouseDragged : pressed ? .rightMouseDown : .rightMouseUp
-        default:
-            mouse = .left
-            type = .mouseMoved
-        }
-        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: mouse)
-        else { throw NodeError.input_unsupported }
-        if button != 0 {
-            guard let click = clicks.event(button: button, pressed: pressed, point: point,
-                                           now: ProcessInfo.processInfo.systemUptime, interval: NSEvent.doubleClickInterval)
-            else { return }
-            event.setIntegerValueField(.mouseEventNumber, value: Int64(click.number))
-            event.setIntegerValueField(.mouseEventClickState, value: Int64(click.count))
-            if pressed { buttons.insert(button) } else { buttons.remove(button) }
-        }
-        event.flags = modifierFlags(keys)
-        lastPoint = point
-        system.post(event)
+        try mouse.send(at: point, button: button, pressed: pressed, flags: modifierFlags(keys), post: system.post)
     }
 
     func keyEvent(_ key: String, _ pressed: Bool) throws {
@@ -259,11 +292,9 @@ func desktopScreenPoint(x: Int, y: Int, width: Int, height: Int, displayBounds: 
     }
     func release() {
         // Only balance downs we actually posted, even on lock, unplug or revocation.
-        for button in buttons { try? postMouse(at: lastPoint, button: button, pressed: false) }
+        mouse.release(flags: modifierFlags(keys), post: system.post)
         for key in keys { try? postKey(key, false) }
-        buttons.removeAll()
         keys.removeAll()
-        clicks = MouseClickSequence()
     }
 }
 

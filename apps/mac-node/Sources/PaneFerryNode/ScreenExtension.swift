@@ -97,7 +97,7 @@ struct DisplayAttachment {
 /// A local offer grants one paired device access to a newly created output.
 /// The offer is kept outside the application/session catalogue.
 @MainActor final class ScreenExtension {
-    private final class Offer {
+    @MainActor private final class Offer {
         let id = UUID().uuidString.lowercased()
         let peer: UUID
         var deadline: TimeInterval?
@@ -107,9 +107,13 @@ struct DisplayAttachment {
         var attachment: DisplayAttachment?
         var capture: WindowCapture?
         var ready = false
+        var allowInput: Bool
+        var notifyInput = false
+        var mouse = DisplayPointer()
 
-        init(peer: UUID, now: TimeInterval) {
+        init(peer: UUID, now: TimeInterval, allowInput: Bool) {
             self.peer = peer
+            self.allowInput = allowInput
             deadline = now + 120
         }
     }
@@ -145,10 +149,11 @@ struct DisplayAttachment {
     func status(for peer: UUID) -> [String: Any] {
         let now = uptime()
         expire(at: now)
-        var result: [String: Any] = ["type":"display.extension.status", "state":"idle", "offer":NSNull()]
+        var result: [String: Any] = ["type":"display.extension.status", "state":"idle", "offer":NSNull(), "allow_input":false]
         guard let offer = current else { return result }
         guard offer.peer == peer else { result["state"] = "busy"; return result }
         result["offer"] = offer.id
+        result["allow_input"] = offer.allowInput
         if let mode = offer.mode { result.merge(mode.metadata) { _, new in new } }
         if offer.ready { result["state"] = "active" }
         else if offer.client != nil { result["state"] = "connecting" }
@@ -159,14 +164,56 @@ struct DisplayAttachment {
         }
         return result
     }
-    func offer(to peer: UUID, authorize: (() throws -> Void)? = nil) throws {
+    func offer(to peer: UUID, allowInput: Bool = false, authorize: (() throws -> Void)? = nil) throws {
         expire(at: uptime())
         if let current {
             guard current.peer == peer else { throw NodeError.session_controlled }
             return
         }
+        if allowInput { try ensureTouchPermission() }
         try (authorize ?? system.authorizeExtension)()
-        current = Offer(peer: peer, now: uptime())
+        current = Offer(peer: peer, now: uptime(), allowInput: allowInput)
+    }
+    private func ensureTouchPermission() throws {
+        guard !system.locked else { throw NodeError.desktop_locked }
+        guard system.trusted else { throw NodeError.accessibility_required }
+    }
+    func setInput(peer: UUID, id: String, allow: Bool) throws {
+        expire(at: uptime())
+        guard let offer = current, offer.peer == peer, offer.id == id else { throw NodeError.session_expired }
+        if allow { try ensureTouchPermission() }
+        updateInput(offer, allow: allow)
+    }
+    private func updateInput(_ offer: Offer, allow: Bool) {
+        guard allow != offer.allowInput else { return }
+        if !allow { releaseButtons(offer) }
+        offer.allowInput = allow
+        if offer.notifyInput {
+            offer.client?.wire.send(["type":"display.extension.input", "allow_input":allow], session: offer.id)
+        }
+    }
+    private func releaseButtons(_ offer: Offer) {
+        // Never inject a synthetic up on the primary screen, after revocation
+        // or into a locked session. Always discard this connection's state.
+        guard offer.allowInput, !system.locked, system.trusted, let display = offer.display,
+              let bounds = system.extensionInputBounds(display.displayID) else {
+            offer.mouse = DisplayPointer()
+            return
+        }
+        offer.mouse.release(within: bounds, post: system.post)
+    }
+    func pointer(_ request: [String:Any], client: Client) throws {
+        guard let offer = current, offer.ready, offer.client === client, offer.allowInput,
+              let display = offer.display, let mode = offer.mode else { throw NodeError.input_unsupported }
+        guard extensionInteger(request["window_id"]) == 1,
+              let x = extensionInteger(request["x"]), let y = extensionInteger(request["y"]),
+              let button = extensionInteger(request["button"]), (0...7).contains(button),
+              let pressed = wireBoolean(request["pressed"]) else { throw NodeError.invalid_request }
+        try ensureTouchPermission()
+        guard system.recording, let bounds = system.extensionInputBounds(display.displayID)
+        else { throw NodeError.input_unsupported }
+        let point = desktopScreenPoint(x: x, y: y, width: mode.width, height: mode.height, displayBounds: bounds)
+        try offer.mouse.send(at: point, button: button, pressed: pressed, post: system.post)
     }
     func stop(peer: UUID, id: String) throws {
         guard let offer = current else { return }
@@ -180,6 +227,7 @@ struct DisplayAttachment {
     }
     func stop(reason: NodeError? = nil) {
         guard let offer = current else { return }
+        releaseButtons(offer)
         current = nil
         offer.capture?.stop()
         offer.capture = nil
@@ -193,6 +241,8 @@ struct DisplayAttachment {
     }
     func disconnected(_ client: Client) {
         guard let offer = current, offer.client === client else { return }
+        releaseButtons(offer)
+        offer.notifyInput = false
         offer.capture?.stop()
         offer.capture = nil
         offer.ready = false
@@ -203,6 +253,7 @@ struct DisplayAttachment {
         expire(at: uptime())
         guard let offer = current else { return }
         if system.locked || !system.recording { stop(); return }
+        if offer.allowInput && !system.trusted { updateInput(offer, allow: false) }
         if offer.ready, let display = offer.display, !system.extensionActive(display.displayID) { stop() }
     }
     func keyframe(_ client: Client, window: UInt32?) throws {
@@ -258,10 +309,14 @@ struct DisplayAttachment {
                 try system.ensureView()
                 guard current === offer, offer.client === client else { throw NodeError.session_expired }
                 var window: [String:Any] = ["window_id":1, "title":"屏幕扩展", "role":"desktop", "surface_type":"desktop",
-                                            "geometry_revision":1, "visible":true, "parent_id":NSNull(), "input_enabled":false]
+                                            "geometry_revision":1, "visible":true, "parent_id":NSNull(),
+                                            "input_enabled":offer.allowInput]
                 window.merge(actual.metadata) { _, new in new }
                 guard client.wire.send(["type":"session.snapshot","mode":"extension","windows":[window]], session: id)
                 else { throw NodeError.session_expired }
+                // Legacy Windows and Linux streams reject any non-frame after
+                // the snapshot. A mode-aware attachment can consume updates.
+                offer.notifyInput = mode != nil
             }
             guard current === offer, offer.client === client else { capture.stop(); throw NodeError.session_expired }
             offer.ready = true

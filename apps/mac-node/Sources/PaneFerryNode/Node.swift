@@ -12,7 +12,7 @@ private func validFrameID(_ value: Any?) -> UInt64? {
           let id=UInt64(number.stringValue),id>0 else { return nil }
     return id
 }
-private func validFeedbackFlag(_ value: Any?) -> Bool? {
+func wireBoolean(_ value: Any?) -> Bool? {
     guard let number=value as? NSNumber,CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
     return number.boolValue
 }
@@ -87,7 +87,8 @@ final class Client {
                         var capabilities = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos","input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list","app.discovery","window.list","desktop.list","desktop.start"]
                         if ScreenExtension.available {
                             capabilities += ["display.extension.source.v1", "display.extension.feedback.v1",
-                                             "display.extension.resume.v1", "display.extension.mode.v1"]
+                                             "display.extension.resume.v1", "display.extension.mode.v1",
+                                             "display.extension.touch.v1"]
                         }
                         wire.send(["type":"hello","capabilities":capabilities,"video_max_fps":90])
                         while let request=try wire.read() {
@@ -259,7 +260,8 @@ final class Client {
         // treated as input or executable/path arguments.
         let schemas:[String:Set<String>] = [
             "display.extension.local":["peer_id"], "display.extension.query":["peer_id"], "display.extension.shutdown":[],
-            "display.extension.offer":["peer_id"], "display.extension.stop":["peer_id","offer"],
+            "display.extension.offer":["peer_id","allow_input"], "display.extension.stop":["peer_id","offer"],
+            "display.extension.input":["peer_id","offer","allow_input"],
             "display.extension.attach":["peer_id","offer","receiver_id","attempt","width","height","scale"],
             "display.extension.release":["peer_id","offer","receiver_id"],
             "node.info":[],"node.shutdown":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":[],"session.list":[],
@@ -272,6 +274,7 @@ final class Client {
             "clipboard.cut":["window_id","request_id"],"clipboard.inline.paste":["window_id","bundle"],"clipboard.inline.copy":["window_id","request_id","cut"]]
         guard let schema=schemas[type],Set(request.keys).subtracting(["type","version"]).isSubset(of:schema) else { throw NodeError.invalid_request }
         if client.extensionOnly {
+            if type == "input.pointer" { try screenExtension.pointer(request, client: client); return }
             if type == "video.keyframe" { try screenExtension.keyframe(client, window: request["window_id"] as? UInt32); return }
             if type == "video.feedback" {
                 guard let frame = validFrameID(request["frame_id"]) else { throw NodeError.invalid_request }
@@ -288,10 +291,18 @@ final class Client {
                 return
             }
             guard let value = request["peer_id"] as? String, let peer = UUID(uuidString: value) else { throw NodeError.invalid_request }
-            let localAction = ["display.extension.local","display.extension.offer","display.extension.stop"].contains(type)
+            let localAction = ["display.extension.local","display.extension.offer","display.extension.input",
+                               "display.extension.stop"].contains(type)
             guard localAction == client.local else { throw NodeError.invalid_request }
             switch type {
-            case "display.extension.offer": try screenExtension.offer(to: peer)
+            case "display.extension.offer":
+                let allow = request["allow_input"] == nil ? false : wireBoolean(request["allow_input"])
+                guard let allow else { throw NodeError.invalid_request }
+                try screenExtension.offer(to: peer, allowInput: allow)
+            case "display.extension.input":
+                guard let id = request["offer"] as? String, let allow = wireBoolean(request["allow_input"])
+                else { throw NodeError.invalid_request }
+                try screenExtension.setInput(peer: peer, id: id, allow: allow)
             case "display.extension.attach":
                 try await screenExtension.attach(peer: peer, id: request["offer"] as? String ?? "",
                                                  client: client, attachment: DisplayAttachment.parse(request),
@@ -376,7 +387,7 @@ final class Client {
         case "video.enable":
             guard client.session==nil,request["codec"] as? String == "h264" else { throw NodeError.invalid_request }
             let rate = request["max_fps"] == nil ? 60 : validVideoRate(request["max_fps"])
-            let feedback = request["feedback"] == nil ? false : validFeedbackFlag(request["feedback"])
+            let feedback = request["feedback"] == nil ? false : wireBoolean(request["feedback"])
             guard let rate,let feedback else { throw NodeError.invalid_request }
             client.rate.configure(cap:rate,feedback:feedback)
             client.video=true;client.wire.send(["type":"video.ready","codec":"h264","max_fps":rate])
