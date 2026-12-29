@@ -9,7 +9,8 @@ import Darwin
         DesktopMonitor(displayID: 6, name: "Inactive", width: 800, height: 600, primary: false),
         DesktopMonitor(displayID: 42, name: "Main", width: 3840, height: 2160, primary: true),
         DesktopMonitor(displayID: 9, name: nil, width: 2560, height: 1440, primary: false),
-        DesktopMonitor(displayID: 33, name: "Virtual", width: 1920, height: 1080, primary: false)
+        DesktopMonitor(displayID: 33, name: "Virtual", width: 1920, height: 1080, primary: false),
+        DesktopMonitor(displayID: 34, name: "Isolation", width: 1920, height: 1080, primary: false)
     ]
     var events = [CGEvent]()
     var resolving: (() -> Void)?
@@ -235,6 +236,7 @@ import Darwin
         try await reject(.desktop_locked, list)
         try await reject(.desktop_locked, first)
         system.isLocked = false
+        system.isolationID = 34
         let filtered = try system.monitors()
         precondition(filtered.map(\.id) == ["display-42", "display-9", "display-17"])
         precondition(filtered[0].primary && filtered[1].name == "显示器 9")
@@ -251,7 +253,7 @@ import Darwin
         }
         try await reject(.invalid_request, ["type":"desktop.list", "window_id":9])
         try await reject(.invalid_request, first.merging(["command":"run"]) { $1 })
-        for unavailable in ["display-0", "display-6", "display-33", "display-999", "window-9"] {
+        for unavailable in ["display-0", "display-6", "display-33", "display-34", "display-999", "window-9"] {
             try await reject(.desktop_monitor_unavailable, start(unavailable, "missing"))
         }
         other.extensionOnly = true

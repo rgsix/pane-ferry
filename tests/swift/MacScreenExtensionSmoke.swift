@@ -416,6 +416,19 @@ private func connection(local: Bool = false) -> (Client, Wire) {
     panel.orderFront(nil)
     precondition(panel.screen == screen)
     panel.close()
+    let system = DesktopSystem()
+    var isolation = system.makeIsolation()
+    guard let isolatedID = isolation?.displayID else { throw NodeError.display_extension_unavailable }
+    _ = try await isolation!.waitForMode { true }
+    precondition(id != isolatedID && active() == before.union([id, isolatedID]))
+    for (output, model) in [(id, UInt32(1)), (isolatedID, UInt32(2))] {
+        precondition(CGDisplayVendorNumber(output) == 0x5046 && CGDisplayModelNumber(output) == model)
+        precondition(CGDisplaySerialNumber(output) == model && !desktopDisplayAvailable(output))
+    }
+    isolation = nil
+    for _ in 0..<50 where active().contains(isolatedID) { try await Task.sleep(nanoseconds: 50_000_000) }
+    precondition(active() == before.union([id]))
+    print("PASS separate isolation and extension identities, desktop exclusion and independent unplug")
     device = nil
     for _ in 0..<50 where active().contains(id) { try await Task.sleep(nanoseconds: 50_000_000) }
     precondition(active() == before)
@@ -502,22 +515,27 @@ private func connection(local: Bool = false) -> (Client, Wire) {
             else { print("SKIP live ScreenCaptureKit test requires existing Screen Recording permission") }
         }
     }
-    @MainActor static func main() async throws {
+    @MainActor static func boundaries() async throws {
         try checkOffers()
         try checkReceiverContinuity()
         try checkModes()
         try await checkNegotiation()
         try await checkTouch()
         try await checkCapture(mode: ExtensionMode(width:2560, height:1600, scale:2), synthetic: true)
+    }
+    @MainActor static func main() {
+        // Enter AppKit from synchronous main. Nesting app.run() inside a
+        // resumed main-queue task can starve the very probe it schedules.
         let env = ProcessInfo.processInfo.environment
-        guard env["PANEFERRY_TEST_VIRTUAL_DISPLAY"] == "1" || env["PANEFERRY_TEST_EXTENSION_CAPTURE"] == "1" else { return }
+        let live = env["PANEFERRY_TEST_VIRTUAL_DISPLAY"] == "1" || env["PANEFERRY_TEST_EXTENSION_CAPTURE"] == "1"
+        Task { @MainActor in
+            do { try await boundaries(); try await checks() }
+            catch { fputs("Display smoke failed: \(error)\n", stderr); exit(1) }
+            exit(0)
+        }
+        guard live else { dispatchMain() }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        Task { @MainActor in
-            do { try await checks() }
-            catch { fputs("Display smoke failed: \(error)\n", stderr); exit(1) }
-            app.terminate(nil)
-        }
         app.run()
     }
 }

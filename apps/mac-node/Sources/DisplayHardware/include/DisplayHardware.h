@@ -16,6 +16,10 @@ NS_ASSUME_NONNULL_BEGIN
                            refreshRate:(double)refreshRate;
 - (nullable instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height
                            refreshRate:(double)refreshRate hiDPI:(BOOL)hiDPI;
+- (nullable instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height
+                           refreshRate:(double)refreshRate hiDPI:(BOOL)hiDPI
+                                  name:(NSString *)name productID:(unsigned int)productID
+                             serialNum:(unsigned int)serialNum;
 - (instancetype)init NS_UNAVAILABLE;
 @end
 NS_ASSUME_NONNULL_END

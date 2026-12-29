@@ -66,14 +66,21 @@
 }
 - (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height
                   refreshRate:(double)refreshRate hiDPI:(BOOL)hiDPI {
+    return [self initWithWidth:width height:height refreshRate:refreshRate hiDPI:hiDPI
+                          name:@"窗渡 PaneFerry" productID:1 serialNum:1];
+}
+- (instancetype)initWithWidth:(unsigned int)width height:(unsigned int)height
+                  refreshRate:(double)refreshRate hiDPI:(BOOL)hiDPI
+                         name:(NSString *)name productID:(unsigned int)productID
+                    serialNum:(unsigned int)serialNum {
     if (!(self = [super init]) || !PFExtensionDisplay.available || !width || !height ||
         (hiDPI && ((width | height) & 1))) return nil;
     @try {
         id<PFDescriptor> descriptor = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
-        descriptor.name = @"窗渡 PaneFerry";
+        descriptor.name = name;
         descriptor.vendorID = 0x5046;
-        descriptor.productID = 1;
-        descriptor.serialNum = 1;
+        descriptor.productID = productID;
+        descriptor.serialNum = serialNum;
         descriptor.queue = dispatch_get_main_queue();
         descriptor.maxPixelsWide = width;
         descriptor.maxPixelsHigh = height;

@@ -1,4 +1,5 @@
 import AppKit
+import DisplayHardware
 import ScreenCaptureKit
 
 struct DesktopMonitor {
@@ -37,7 +38,7 @@ func desktopDisplayAvailable(_ id: CGDirectDisplayID) -> Bool {
     guard id != kCGNullDirectDisplay, CGDisplayIsActive(id) != 0, CGDisplayIsOnline(id) != 0,
           !(CGDisplayIsInMirrorSet(id) != 0 && CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay)
     else { return false }
-    return CGDisplayVendorNumber(id) != 0x5046 || CGDisplayModelNumber(id) != 1
+    return CGDisplayVendorNumber(id) != 0x5046 || ![1, 2].contains(CGDisplayModelNumber(id))
 }
 
 /// OS operations for a desktop session. The boundary probe supplies a display
@@ -45,6 +46,11 @@ func desktopDisplayAvailable(_ id: CGDirectDisplayID) -> Bool {
 @MainActor class DesktopSystem {
     weak var screenExtension: ScreenExtension?
     var extensionID: CGDirectDisplayID? { screenExtension?.activeDisplayID }
+    var isolationID: CGDirectDisplayID?
+    func makeIsolation() -> ExtensionDisplay? {
+        PFExtensionDisplay(width: 1920, height: 1080, refreshRate: 60, hiDPI: false,
+                           name: "窗渡并发隔离屏", productID: 2, serialNum: 2)
+    }
     var recording: Bool { CGPreflightScreenCaptureAccess() }
     var locked: Bool { desktopLocked() }
     var trusted: Bool { AXIsProcessTrusted() }
@@ -120,7 +126,7 @@ func desktopDisplayAvailable(_ id: CGDirectDisplayID) -> Bool {
     }
 
     final func eligible(_ id: CGDirectDisplayID) -> Bool {
-        id != kCGNullDirectDisplay && id != extensionID && active(id)
+        id != kCGNullDirectDisplay && id != extensionID && id != isolationID && active(id)
     }
 
     final func monitors() throws -> [DesktopMonitor] {
