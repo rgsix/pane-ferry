@@ -109,7 +109,14 @@ const runtimeBusy = computed(() => connectionBusy.value || runtimeLoading.value)
 const busy = computed(() => catalogBusy.value || runtimeBusy.value);
 type StartingApp = { endpoint: string; appId: string; name: string; requestKey: string; missingReads: number; mode?: LaunchMode };
 const startingApps = ref<StartingApp[]>([]), launchingAppId = ref<string | null>(null);
-type LocalNode = {device_id:string; name:string; platform?:string; sharing_enabled:boolean; display_extension_source?:boolean; display_extension_receive?:boolean; permissions?:{screen_recording:boolean; accessibility:boolean}; launcher_defaults?:{applicationScene:boolean}; legacy_saved_connections?:unknown};
+type LocalNode = {
+  device_id: string; name: string; platform?: string; sharing_enabled: boolean;
+  display_extension_source?: boolean; display_extension_receive?: boolean;
+  isolation_available?: boolean; isolation_enabled?: boolean; isolated_window_count?: number;
+  isolated_windows?: { window_id: number; title: string; app_name: string }[];
+  permissions?: { screen_recording: boolean; accessibility: boolean };
+  launcher_defaults?: { applicationScene: boolean }; legacy_saved_connections?: unknown;
+};
 let platformDefaultsApplied = false;
 const localNode = ref<LocalNode|null>(null), localWarning=ref(""), localBusy=ref(false);
 type NativePeer = {device_id:string; name:string; address:string; fingerprint:string; connected:boolean};
@@ -473,6 +480,23 @@ async function toggleSharing() {
   localBusy.value=true;
   try {localNode.value=await invoke<LocalNode>("set_local_sharing",{enabled:!localNode.value?.sharing_enabled});
   } catch {localWarning.value="共享状态未能更新，请重试。";} finally {localBusy.value=false;}
+}
+async function changeIsolation(action: "toggle" | "reclaim") {
+  const info = localNode.value;
+  if (localBusy.value || info?.platform !== "macos") return;
+  if (action === "toggle" && !info.isolation_available && !info.isolation_enabled) return;
+  if (action === "reclaim" && !(info.isolated_window_count ?? 0)) return;
+  ++localRevision;
+  localBusy.value = true;
+  localWarning.value = "";
+  try {
+    localNode.value = action === "toggle"
+      ? await invoke<LocalNode>("set_concurrent_isolation", { enabled: !info.isolation_enabled })
+      : await invoke<LocalNode>("reclaim_isolated_windows");
+  } catch (error) {
+    localWarning.value = typeof error === "string" ? error :
+      action === "toggle" ? "未能更新并发隔离屏设置，请重试。" : "未能收回全部窗口，请重试。";
+  } finally { localBusy.value = false; }
 }
 async function requestPermissions() {
   if (localBusy.value) return;
@@ -1017,6 +1041,12 @@ onUnmounted(() => {
         <div v-if="activePage === 'apps'" class="workspace-search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 5 5" /></svg><input v-model="search" type="search" placeholder="搜索应用或窗口…" aria-label="搜索应用或窗口" /></div>
       </header>
 
+      <div v-if="localNode?.platform === 'macos' && (localNode.isolated_window_count ?? 0) > 0" class="isolation-banner alert notice">
+        <strong role="status">当前有 {{ localNode.isolated_window_count }} 个窗口正在并发隔离屏运行</strong>
+        <button type="button" :disabled="localBusy" @click="changeIsolation('reclaim')">收回全部窗口</button>
+        <span v-if="localWarning && activePage !== 'sharing'" class="alert error" role="alert">{{ localWarning }}</span>
+      </div>
+
       <section v-if="activePage === 'devices' && (savedConnections.length || savedConnectionError || savedConnectionNotice)" class="panel saved-connections" aria-labelledby="saved-connections-title">
         <div class="section-title"><h2 id="saved-connections-title">已保存连接 <span class="count">{{ savedConnections.length }}</span></h2></div>
         <div class="saved-connection-list">
@@ -1298,7 +1328,19 @@ onUnmounted(() => {
             <div><h3>{{ localNode?.name || "这台设备" }}</h3><p class="hint">{{ localNode?.sharing_enabled ? "已配对设备可以读取并打开本机应用。" : "开启后，已配对设备可以读取并打开本机应用。" }}</p></div>
             <button :class="{ 'primary-action': !localNode?.sharing_enabled }" :disabled="localBusy || !localNode" @click="toggleSharing">{{ localNode?.sharing_enabled ? "停止共享" : "开启共享" }}</button>
           </div>
-          <p class="hint separated">应用仍在本机运行并显示。收到的远程应用不会再次共享给其他设备。</p>
+          <div v-if="localNode?.platform === 'macos' && localNode.isolation_available !== undefined" class="setting-row separated">
+            <div>
+              <h3 id="isolation-label">双人并发隔离屏</h3>
+              <p id="isolation-hint" class="hint">
+                <template v-if="!localNode.isolation_available">这台 Mac 暂不支持虚拟隔离屏。</template>
+                <template v-else>远端选择「独立运行」时，应用窗口会移至独立虚拟屏，不遮挡主屏，常规输入不抢前台焦点。部分菜单和快捷键可能需要临时激活应用。</template>
+              </p>
+            </div>
+            <button type="button" role="switch" class="isolation-switch" aria-labelledby="isolation-label" aria-describedby="isolation-hint"
+              :aria-checked="!!localNode.isolation_enabled" :disabled="localBusy || (!localNode.isolation_available && !localNode.isolation_enabled)"
+              @click="changeIsolation('toggle')"><span aria-hidden="true" /></button>
+          </div>
+          <p class="hint separated">{{ localNode?.platform === 'macos' ? "应用默认在本机原桌面运行。" : "应用仍在本机运行并显示。" }}收到的远程应用不会再次共享给其他设备。</p>
           <p v-if="localWarning" class="alert error" role="alert">{{ localWarning }}</p>
         </section>
         <section v-if="localNode?.platform === 'windows'" class="panel">
