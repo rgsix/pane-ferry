@@ -3,12 +3,15 @@ package io.lanremoteapp.android
 import android.app.Application
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRouting
 import android.media.AudioTrack
+import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.util.Log
 import io.lanremoteapp.android.nativebridge.NativeBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,37 +20,68 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 
-// The track holds at least two 10 ms blocks. Allow half a block of JNI
-// scheduling jitter before inserting silence. A timeout must not shift every
-// subsequent deadline, and draining a burst must not build up a long wait.
-internal class PcmClock(startMs: Long) {
-    private var deadlineMs = startMs + 5
+/** One IO owner for native open, focus and mode commands, and close. */
+internal class AudioCommands {
+    // Focus and mode changes are independent. Conflation could swallow a pause.
+    private val pending = Channel<JSONObject>(Channel.UNLIMITED)
 
-    fun waitForNext(nowMs: Long): Long {
-        deadlineMs = (deadlineMs + 10).coerceIn(nowMs, nowMs + 15)
-        return deadlineMs - nowMs
+    fun setMode(mode: AudioMode) { pending.trySend(mode.command()) }
+    fun pause(paused: Boolean) { pending.trySend(op("set_audio_paused").put("paused", paused)) }
+    fun close() = pending.cancel()
+
+    suspend fun <L : Any> play(
+        acquire: () -> L?,
+        release: (L) -> Unit,
+        open: () -> Long,
+        send: (Long, JSONObject) -> Unit,
+        closeHandle: (Long) -> Unit,
+    ) {
+        withStreamingWifiLock(acquire, release) {
+            val handle = open()
+            check(handle > 0L) { "audio_open_failed" }
+            try {
+                while (true) {
+                    val command = pending.receiveCatching().getOrNull() ?: break
+                    send(handle, command)
+                }
+            } finally {
+                closeHandle(handle)
+            }
+        }
     }
 }
 
-/** JNI delivers complete 10 ms blocks. Never wait on a slow audio device in that callback. */
+/** JNI fallback only. Keep complete 5 or 10 ms blocks and never wait on the driver here. */
 internal class PcmQueue {
-    companion object {
-        const val BYTES = 480 * 2 * 2
-        private val silence = ByteArray(BYTES)
-    }
-
     private val blocks = ArrayBlockingQueue<ByteArray>(4)
 
-    fun offer(pcm: ByteArray) {
-        if (pcm.size != BYTES) return
+    fun offer(pcm: ByteArray): Boolean {
+        if (pcm.size != 960 && pcm.size != 1920) return false
         while (!blocks.offer(pcm)) blocks.poll()
+        return true
     }
 
     fun poll(waitMs: Long = 0): ByteArray? = blocks.poll(waitMs, TimeUnit.MILLISECONDS)
-    fun next(waitMs: Long = 0): ByteArray = poll(waitMs) ?: silence
     fun clear() = blocks.clear()
+}
+
+internal fun compactBufferBytes(burstFrames: Int?, blockBytes: Int): Int {
+    val burst = burstFrames?.takeIf { it in 1..Int.MAX_VALUE / 8 } ?: 192
+    return maxOf(2 * burst * 4, 2 * blockBytes)
+}
+
+internal fun audioDiagnostics(event: JSONObject): String? {
+    if (event.optString("type") != "mobile.audio") return null
+    val state = event.optString("state")
+    if (state != "connected" && state != "reconnected") return null
+    val backend = when (event.optString("backend")) {
+        "aaudio" -> "aaudio"
+        "callback" -> "callback"
+        else -> "unknown"
+    }
+    return "$state backend=$backend frame_samples=${event.optInt("frame_samples")}" +
+        " buffer_frames=${event.optInt("buffer_frames")} burst_frames=${event.optInt("burst_frames")}"
 }
 
 internal class SystemAudioPlayer(
@@ -57,66 +91,76 @@ internal class SystemAudioPlayer(
     private val report: (AudioUpdate) -> Unit,
 ) : AudioStream, NativeBridge.AudioCallbacks {
     private val main = Handler(Looper.getMainLooper())
-    private val queue = PcmQueue()
-    private val modes = Channel<AudioMode>(Channel.CONFLATED)
-    private val revision = AtomicLong()
+    private val commands = AudioCommands()
+    @Volatile private var fallback: PcmQueue? = null
     @Volatile private var paused = false
     @Volatile private var closed = false
 
     override fun start() {
-        // One IO owner serializes open, mode changes and close. Callbacks can
-        // precede open's return, and close must not wait on the output driver.
         CoroutineScope(Dispatchers.IO).launch {
-            var handle = 0L
+            if (closed) return@launch
             try {
-                if (closed) return@launch
-                handle = PaneFerryClient.openAudioOnIo(app, request, this@SystemAudioPlayer)
-                if (closed) return@launch
-                Thread(::run, "PaneFerry-AudioTrack").start()
-                for (mode in modes) {
-                    if (closed) break
-                    PaneFerryClient.commandOnIo(handle, mode.command())
-                }
+                commands.play(
+                    acquire = { acquireStreamingWifiLock(app) },
+                    release = WifiManager.WifiLock::release,
+                    open = { PaneFerryClient.openAudioOnIo(app, request, this@SystemAudioPlayer) },
+                    send = { handle, command -> PaneFerryClient.commandOnIo(handle, command) },
+                    closeHandle = PaneFerryClient::closeOnIo,
+                )
             } catch (_: Exception) {
                 if (!closed) main.post { report(AudioUpdate(AudioPhase.FAILED)) }
             } finally {
                 close()
-                if (handle != 0L) PaneFerryClient.closeOnIo(handle)
             }
         }
     }
 
-    override fun setMode(mode: AudioMode) {
-        modes.trySend(mode)
-    }
+    override fun setMode(mode: AudioMode) = commands.setMode(mode)
 
     @Synchronized
     override fun close() {
         if (closed) return
         closed = true
-        modes.cancel()
+        commands.close()
         invalidate()
     }
 
     @Synchronized
     override fun pause(paused: Boolean) {
+        if (closed) return
         this.paused = paused
+        commands.pause(paused)
         invalidate()
     }
 
-    private fun invalidate() {
-        revision.incrementAndGet()
-        queue.clear()
+    @Synchronized
+    private fun invalidate(queue: PcmQueue? = fallback) {
+        if (fallback !== queue) return
+        fallback = null
+        queue?.clear()
     }
 
+    // AAudio has no PCM callbacks. Create neither a Java queue nor a writer
+    // until native output actually falls back, even on a mid-stream reroute.
     @Synchronized
     override fun onAudioFrame(pcm: ByteArray) {
-        if (!closed && !paused) queue.offer(pcm)
+        if (closed || paused) return
+        val queue = fallback ?: PcmQueue()
+        if (!queue.offer(pcm) || fallback != null) return
+        fallback = queue
+        val blockBytes = pcm.size
+        try {
+            Thread({ run(queue, blockBytes) }, "PaneFerry-AudioTrack").start()
+        } catch (_: RuntimeException) {
+            failOutput(queue)
+        }
     }
 
     override fun onEvent(eventJson: String) {
         if (closed) return
-        val update = audioUpdate(JSONObject(eventJson)) ?: return
+        val event = JSONObject(eventJson)
+        val update = audioUpdate(event) ?: return
+        audioDiagnostics(event)?.let { Log.i("PaneFerryAudio", it) }
         when (update.phase) {
             AudioPhase.RECONNECTING -> invalidate()
             AudioPhase.FAILED, AudioPhase.UNSUPPORTED -> close()
@@ -125,69 +169,75 @@ internal class SystemAudioPlayer(
         main.post { report(update) }
     }
 
-    private fun run() {
+    private fun run(queue: PcmQueue, blockBytes: Int) {
         try {
-            if (closed) return
+            if (fallback !== queue) return
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             } catch (_: SecurityException) {
                 // Devices may restrict scheduling priority for ordinary apps.
             }
-            while (!closed) {
-                val generation = revision.get()
-                val first = queue.poll(20) ?: continue
-                if (paused || generation != revision.get()) continue
-                play(generation, first)
-            }
+            play(queue, blockBytes)
         } catch (_: Exception) {
-            if (!closed) main.post { report(AudioUpdate(AudioPhase.FAILED)) }
-        } finally {
-            close()
+            failOutput(queue)
         }
     }
 
-    private fun track(): AudioTrack {
+    @Synchronized
+    private fun failOutput(queue: PcmQueue) {
+        if (fallback !== queue) return
+        close()
+        main.post { report(AudioUpdate(AudioPhase.FAILED)) }
+    }
+
+    private fun track(blockBytes: Int): AudioTrack {
         val stereo = AudioFormat.CHANNEL_OUT_STEREO
         val pcm = AudioFormat.ENCODING_PCM_16BIT
-        val minimum = AudioTrack.getMinBufferSize(48000, stereo, pcm)
-        check(minimum > 0)
         val format = AudioFormat.Builder().setSampleRate(48000).setChannelMask(stereo).setEncoding(pcm).build()
-        return AudioTrack.Builder()
+        val burst = app.getSystemService(AudioManager::class.java)
+            ?.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull()
+        fun builder(bytes: Int) = AudioTrack.Builder()
             .setAudioAttributes(attributes)
             .setAudioFormat(format)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            .setBufferSizeInBytes(maxOf(minimum, 2 * PcmQueue.BYTES))
-            .build()
+            .setBufferSizeInBytes(bytes)
+
+        val compact = builder(compactBufferBytes(burst, blockBytes))
+        return try {
+            compact.build()
+        } catch (_: RuntimeException) {
+            val minimum = AudioTrack.getMinBufferSize(48000, stereo, pcm)
+            check(minimum > 0)
+            builder(maxOf(minimum, 2 * blockBytes)).build()
+        }
     }
 
-    // Only this thread touches the track. A route change discards old PCM and
-    // rebuilds against the new default output without reopening the QUIC stream.
-    private fun play(generation: Long, first: ByteArray) {
-        val track = track()
+    // A queue belongs to one output generation. Invalidating it discards
+    // pending PCM and the next frame builds a track for the current route.
+    private fun play(queue: PcmQueue, blockBytes: Int) {
+        val track = track(blockBytes)
         var deviceId: Int? = null
         val routing = AudioRouting.OnRoutingChangedListener { route ->
-            if (generation == revision.get()) {
-                val next = route.routedDevice?.id
-                if (deviceId != null && deviceId != next) invalidate()
-                deviceId = next
-            }
+            val next = route.routedDevice?.id
+            if (deviceId != null && deviceId != next) invalidate(queue)
+            deviceId = next
         }
         try {
             check(track.state == AudioTrack.STATE_INITIALIZED)
+            if (fallback !== queue) return
             track.addOnRoutingChangedListener(routing, main)
             track.play()
-            val clock = PcmClock(SystemClock.elapsedRealtime())
-            var frame = first
-            while (!closed && generation == revision.get()) {
+            while (fallback === queue) {
+                // Wake on arrival, with a short timeout only to observe teardown.
+                val frame = queue.poll(5) ?: continue
                 var offset = 0
                 val deadline = SystemClock.elapsedRealtime() + 100
-                while (offset < frame.size && !closed && generation == revision.get()) {
-                    // Even a stalled driver cannot hold the native handle indefinitely.
+                while (offset < frame.size && fallback === queue) {
                     val count = track.write(frame, offset, frame.size - offset, AudioTrack.WRITE_NON_BLOCKING)
                     when {
                         count == AudioTrack.ERROR_DEAD_OBJECT -> {
-                            invalidate()
+                            invalidate(queue)
                             return
                         }
                         count < 0 -> error("audio_output_failed")
@@ -198,7 +248,6 @@ internal class SystemAudioPlayer(
                         else -> offset += count
                     }
                 }
-                if (generation == revision.get()) frame = queue.next(clock.waitForNext(SystemClock.elapsedRealtime()))
             }
         } finally {
             try {

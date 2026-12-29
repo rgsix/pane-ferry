@@ -210,30 +210,43 @@ class SystemAudioTest {
         assertTrue(warnings.last().contains("已停止"))
     }
 
-    @Test fun smallSchedulingJitterDoesNotInsertSilenceOrAccumulateWaitTime() {
-        val clock = PcmClock(100)
-        var now = 100L
-        for (arrival in listOf(112L, 120L, 131L, 143L, 151L)) {
-            assertTrue(arrival <= now + clock.waitForNext(now))
-            now = arrival
-        }
-        // Miss the next packet, then wake one millisecond late during silence.
-        val silenceAt = now + clock.waitForNext(now)
-        assertEquals(165L, silenceAt)
-        assertEquals(9L, clock.waitForNext(silenceAt + 1))
-        assertEquals(0L, clock.waitForNext(300))
-        repeat(8) { assertTrue(clock.waitForNext(300) <= 15) }
+    @Test fun connectedDiagnosticsAcceptBothBackendsAndDoNotLogPeerOrArbitraryFields() {
+        val event = JSONObject().put("type", "mobile.audio").put("state", "connected")
+            .put("mode", "takeover").put("takeover_supported", true)
+            .put("backend", "aaudio").put("frame_samples", 240)
+            .put("buffer_frames", 384).put("burst_frames", 192)
+            .put("peer_id", "private").put("data", "private")
+        assertEquals(AudioUpdate(AudioPhase.PLAYING, AudioMode.TAKEOVER, true), audioUpdate(event))
+        assertEquals("connected backend=aaudio frame_samples=240 buffer_frames=384 burst_frames=192",
+            audioDiagnostics(event))
+        event.put("state", "reconnected").put("backend", "callback").put("frame_samples", 480)
+        event.remove("buffer_frames")
+        event.remove("burst_frames")
+        assertEquals("reconnected backend=callback frame_samples=480 buffer_frames=0 burst_frames=0",
+            audioDiagnostics(event))
+        event.put("backend", "private").put("frame_samples", "private")
+        assertFalse(audioDiagnostics(event)!!.contains("private"))
+        assertNull(audioDiagnostics(event.put("state", "mode_changed")))
     }
 
-    @Test fun queueKeepsNewestFortyMillisecondsAndUsesSilenceForUnderruns() {
+    @Test fun compactTrackRequestsTwoBurstsAndAtLeastTwoWholeBlocks() {
+        assertEquals(1920, compactBufferBytes(192, 960))
+        assertEquals(3840, compactBufferBytes(192, 1920))
+        assertEquals(4096, compactBufferBytes(512, 960))
+        for (invalid in listOf(null, 0, -1, Int.MAX_VALUE)) {
+            assertEquals(1920, compactBufferBytes(invalid, 960))
+        }
+    }
+
+    @Test fun fallbackQueueAcceptsOnlyWholeBlocksAndKeepsTheNewestFour() {
         val queue = PcmQueue()
-        queue.offer(ByteArray(1919))
-        queue.offer(ByteArray(1921))
+        for (size in listOf(0, 959, 961, 1919, 1921)) assertFalse(queue.offer(ByteArray(size)))
         assertNull(queue.poll())
-        repeat(40) { n -> queue.offer(ByteArray(1920) { n.toByte() }) }
-        for (n in 36..39) assertArrayEquals(ByteArray(1920) { n.toByte() }, queue.next())
-        assertArrayEquals(ByteArray(1920), queue.next())
-        queue.offer(ByteArray(1920) { 1 })
+        val frames = List(40) { n -> ByteArray(if (n % 2 == 0) 960 else 1920) { n.toByte() } }
+        frames.forEach { assertTrue(queue.offer(it)) }
+        frames.takeLast(4).forEach { assertSame(it, queue.poll()) }
+        assertNull(queue.poll())
+        queue.offer(ByteArray(960))
         queue.clear()
         assertNull(queue.poll())
     }

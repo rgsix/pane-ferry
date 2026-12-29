@@ -194,7 +194,7 @@ internal class SystemAudio(
 class PaneFerryApplication : Application(), DefaultLifecycleObserver {
     internal val audio by lazy {
         val attributes = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setUsage(AudioAttributes.USAGE_GAME)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
             .build()
         SystemAudio(AndroidMediaFocus(this, attributes),
