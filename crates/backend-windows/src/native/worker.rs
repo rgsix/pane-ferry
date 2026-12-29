@@ -173,6 +173,9 @@ impl WindowSystem for PublishingDesktop {
     fn launch_application(&mut self, id: &str, start: bool) -> Result<Target> {
         self.control.launch_application(id, start)
     }
+    fn launch_isolated_application(&mut self, id: &str, start: bool) -> Result<Target> {
+        self.control.launch_isolated_application(id, start)
+    }
     fn windows(&mut self) -> Result<Vec<Target>> {
         self.control.windows()
     }

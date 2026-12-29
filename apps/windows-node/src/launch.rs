@@ -82,7 +82,11 @@ impl Client {
                     true
                 }
             };
-            self.system.launch_application(&app_id, start)?
+            if isolated {
+                self.system.launch_isolated_application(&app_id, start)?
+            } else {
+                self.system.launch_application(&app_id, start)?
+            }
         };
         ensure!(target.monitor.is_none(), "window_unavailable");
         let geometry = self.system.geometry(&target)?;

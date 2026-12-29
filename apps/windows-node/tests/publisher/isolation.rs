@@ -68,6 +68,7 @@ async fn isolated_handoff_adaptive_reclaim_local_drag_and_restart() -> Result<()
         assert_eq!(read_value(&mut rd).await["code"], "window_unavailable");
     }
     assert!(desktop().lock().unwrap().launches.is_empty());
+    desktop().lock().unwrap().dpi_resize_once = true;
     let started = paneferry_transport::attach_isolated_window(&endpoint, "win-fixture", "w")
         .await
         .unwrap();
@@ -186,6 +187,7 @@ async fn isolated_handoff_adaptive_reclaim_local_drag_and_restart() -> Result<()
         }
         wait_for(|| desktop().lock().unwrap().rect == Some(home)).await;
     }
+    assert_eq!(desktop().lock().unwrap().isolated_launches, 2);
     send(&mut wr, launch("local-drag")).await;
     assert_eq!(read_value(&mut rd).await["launch_mode"], "isolated");
     let local = Rect { x: 180, ..home };

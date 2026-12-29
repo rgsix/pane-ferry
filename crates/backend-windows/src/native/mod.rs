@@ -320,6 +320,23 @@ impl Desktop {
             |s| s.foreground_for(target),
         )
     }
+    fn application_target(&mut self, id: &str, start: bool, isolated: bool) -> Result<Target> {
+        ensure!(self.application_approved(id)?, "app_not_approved");
+        if let Some(target) = self.application_window(id)? {
+            return Ok(target);
+        }
+        if start {
+            applications::launch(id, isolated)?;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if let Some(target) = self.application_window(id)? {
+                return Ok(target);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        bail!("application_window_pending")
+    }
     fn application_window(&mut self, id: &str) -> Result<Option<Target>> {
         let mut windows = window_catalog()?
             .into_iter()
@@ -648,21 +665,10 @@ impl WindowSystem for Desktop {
         applications::approved(id)
     }
     fn launch_application(&mut self, id: &str, start: bool) -> Result<Target> {
-        ensure!(self.application_approved(id)?, "app_not_approved");
-        if let Some(target) = self.application_window(id)? {
-            return Ok(target);
-        }
-        if start {
-            applications::launch(id)?;
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while std::time::Instant::now() < deadline {
-            if let Some(target) = self.application_window(id)? {
-                return Ok(target);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        bail!("application_window_pending")
+        self.application_target(id, start, false)
+    }
+    fn launch_isolated_application(&mut self, id: &str, start: bool) -> Result<Target> {
+        self.application_target(id, start, true)
     }
     fn windows(&mut self) -> Result<Vec<Target>> {
         let mut entries = window_catalog()?;

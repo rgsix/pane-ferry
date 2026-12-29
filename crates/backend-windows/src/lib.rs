@@ -157,6 +157,10 @@ pub trait WindowSystem {
     fn launch_application(&mut self, _id: &str, _start: bool) -> Result<Target> {
         anyhow::bail!("app_not_approved")
     }
+    /// Ask the shell to show a new application without foreground activation.
+    fn launch_isolated_application(&mut self, _id: &str, _start: bool) -> Result<Target> {
+        anyhow::bail!("launch_mode_unavailable")
+    }
     fn windows(&mut self) -> Result<Vec<Target>>;
     fn geometry(&mut self, target: &Target) -> Result<Geometry>;
     /// Both methods must revalidate the local window and its process, even

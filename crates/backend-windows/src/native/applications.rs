@@ -9,7 +9,10 @@ use windows::{
         Foundation::CloseHandle,
         Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_Link_TargetParsingPath},
         System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED},
-        UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
+        UI::{
+            Shell::*,
+            WindowsAndMessaging::{SW_SHOWNOACTIVATE, SW_SHOWNORMAL},
+        },
     },
 };
 
@@ -213,7 +216,7 @@ pub fn approved(id: &str) -> Result<bool> {
     })
 }
 
-pub fn launch(id: &str) -> Result<()> {
+pub fn launch(id: &str, isolated: bool) -> Result<()> {
     let id = id.to_owned();
     shell_thread(move || unsafe {
         // Only an exact entry re-enumerated from the local Windows application
@@ -232,7 +235,13 @@ pub fn launch(id: &str) -> Result<()> {
             fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
             lpVerb: windows::core::w!("open"),
             lpFile: PCWSTR(file.as_ptr()),
-            nShow: SW_SHOWNORMAL.0,
+            // The application can still choose its own startup behavior.
+            nShow: if isolated {
+                SW_SHOWNOACTIVATE
+            } else {
+                SW_SHOWNORMAL
+            }
+            .0,
             ..Default::default()
         };
         ShellExecuteExW(&mut info).map_err(|_| anyhow::anyhow!("application_start_failed"))?;

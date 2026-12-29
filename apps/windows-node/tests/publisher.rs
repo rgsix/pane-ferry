@@ -33,6 +33,8 @@ struct Observed {
     attached: usize,
     spare: bool,
     isolated: Vec<(Input, bool)>,
+    isolated_launches: usize,
+    dpi_resize_once: bool,
     modes: Vec<Mode>,
     restored: usize,
     detached: usize,
@@ -162,6 +164,10 @@ impl WindowSystem for Fixture {
         }
         Ok(target())
     }
+    fn launch_isolated_application(&mut self, id: &str, start: bool) -> Result<Target> {
+        self.observed.lock().unwrap().isolated_launches += 1;
+        self.launch_application(id, start)
+    }
     fn windows(&mut self) -> Result<Vec<Target>> {
         let mut utility = target();
         utility.id = "win-utility".into();
@@ -225,9 +231,13 @@ impl WindowSystem for Fixture {
             fullscreen: observed.fullscreen,
         })
     }
-    fn place(&mut self, t: &Target, rect: Rect) -> Result<()> {
+    fn place(&mut self, t: &Target, mut rect: Rect) -> Result<()> {
         self.geometry(t)?;
-        self.observed.lock().unwrap().rect = Some(rect);
+        let mut observed = self.observed.lock().unwrap();
+        if std::mem::take(&mut observed.dpi_resize_once) {
+            rect.width += 120;
+        }
+        observed.rect = Some(rect);
         Ok(())
     }
     fn attach(&mut self, t: &Target, fps: u32) -> Result<()> {

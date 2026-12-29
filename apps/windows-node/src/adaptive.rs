@@ -15,6 +15,28 @@ use std::{
 pub(super) const GRACE: Duration = Duration::from_secs(20);
 const TOLERANCE: u32 = 12;
 
+// A WM_DPICHANGED handler can replace the requested bounds during a move.
+// Correct one such adjustment, but never pull a locally moved window back.
+fn isolated_bounds(
+    system: &mut dyn WindowSystem,
+    target: &Target,
+    monitor: Rect,
+    mut live: Placement,
+) -> Result<Placement> {
+    ensure!(live.monitor == monitor, "session_exited");
+    let bounded = live.outer.bounded(live.work);
+    if !live.fullscreen && bounded != live.outer {
+        system.place(target, bounded)?;
+        live = system.placement(target)?;
+        ensure!(live.monitor == monitor, "session_exited");
+        ensure!(
+            live.outer.near(live.outer.bounded(live.work), TOLERANCE),
+            "window_resize_failed"
+        );
+    }
+    Ok(live)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -243,10 +265,8 @@ impl Windows {
             );
             system.move_to(t, destination, wanted)?;
             let after = system.placement(t)?;
-            ensure!(
-                after.monitor == destination.bounds && !after.fullscreen,
-                "window_resize_failed"
-            );
+            let after = isolated_bounds(system, t, destination.bounds, after)?;
+            ensure!(!after.fullscreen, "window_resize_failed");
             let entry = self.entries.get_mut(&t.id).unwrap();
             entry.expected = after.outer;
             entry.deadline = None;
@@ -364,6 +384,11 @@ impl Windows {
         entry.pending = None;
         entry.expected = wanted;
         let after = system.placement(t)?;
+        let after = if let Some(home) = &entry.original.home {
+            isolated_bounds(system, t, home.isolation, after)?
+        } else {
+            after
+        };
         entry.fullscreen = after.fullscreen;
         if after.fullscreen {
             return Ok(Status::UnsupportedFullscreen);
