@@ -106,6 +106,13 @@ import Darwin
     target.fullscreen = true
     try check(windows.restore("app", id: 7), .fullscreen)
     target.fullscreen = false
+    target.minWidth = 1000
+    do {
+        _ = try windows.restore("app", id: 7)
+        fatalError("cleared an unconfirmed restore")
+    } catch NodeError.window_unavailable {}
+    precondition(windows.ids("app") == [7])
+    target.minWidth = 570
     try check(windows.restore("app", id: 7), .restored)
     try check(windows.restore("app", id: 7), nil)
     precondition(target.frame == original)

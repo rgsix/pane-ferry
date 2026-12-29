@@ -492,15 +492,20 @@ final class Client {
             guard publisher.sharing else { throw NodeError.sharing_disabled }
             guard let current = client.session, current.controller == client.id else { throw NodeError.window_unavailable }
             guard let session = current as? PublishedApplication else { throw NodeError.input_unsupported }
-            let ids = wireUInt32(request["window_id"]).map { [$0] } ?? adaptive.ids(session.id)
-            for id in ids where adaptive.ids(session.id).contains(id) {
-                guard owns(session,client), let member = session.member(id) else { throw NodeError.window_unavailable }
-                try member.ensureInput()
-                if let state = try adaptive.restore(session.id, id:id) {
-                    client.adaptiveState(state, id:id, session:session.id)
-                    if state == .restored { try await updateWindow(member, session, client) }
-                }
+            let requested = wireUInt32(request["window_id"])
+            var failure: Error?
+            for id in adaptive.ids(session.id) where requested == nil || requested == id {
+                guard owns(session,client) else { throw NodeError.session_exited }
+                do {
+                    guard let member = session.member(id) else { throw NodeError.window_unavailable }
+                    try member.ensureInput()
+                    if let state = try adaptive.restore(session.id, id:id) {
+                        client.adaptiveState(state, id:id, session:session.id)
+                        if state == .restored { try await updateWindow(member, session, client) }
+                    }
+                } catch { failure = error }
             }
+            if let failure { throw failure }
         default:
             guard publisher.sharing else { throw NodeError.sharing_disabled }
             guard let session = client.session, session.controller == client.id,

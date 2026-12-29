@@ -60,7 +60,8 @@ struct WindowIdentity: Equatable, Codable {
 
     init(_ member: PublishedWindow, exact: Bool) throws {
         let owner = member.target.identity
-        guard let bundle = member.target.application.bundleIdentifier, !bundle.isEmpty else { throw NodeError.window_unavailable }
+        let bundle = member.target.application.bundleIdentifier ?? ""
+        guard !exact || !bundle.isEmpty else { throw NodeError.window_unavailable }
         identity = WindowIdentity(pid: owner.pid, started: owner.started, bundle_id: bundle,
                                   window_id: member.target.window.windowID)
         window = try member.axWindow()
@@ -233,7 +234,7 @@ enum AdaptiveState: String {
         let accepted = try target.apply(desired, on: screen)
         entries[id]?.expected = accepted
         entries[id]?.paused = false
-        entries[id]?.settling = accepted.size == actual.frame.size && accepted.size != desired.size ? (now() + 0.6, desired.size) : nil
+        entries[id]?.settling = accepted.size == actual.frame.size && accepted.size != desired.size ? (now() + 0.25, desired.size) : nil
         return .active
     }
 
@@ -242,7 +243,13 @@ enum AdaptiveState: String {
         var result: AdaptiveState?
         if let target = try resolve(entry.saved.identity), target.identity == entry.saved.identity {
             guard try !target.read().fullscreen else { return .fullscreen }
-            _ = try target.apply(entry.saved.frame, on: nil)
+            let original = entry.saved.frame
+            let actual = try target.apply(original, on: nil)
+            // A successful AX setter can still be clamped by the application.
+            // Retain the durable original until the readback confirms the move.
+            guard abs(actual.minX - original.minX) <= 1, abs(actual.minY - original.minY) <= 1,
+                  abs(actual.width - original.width) <= 1, abs(actual.height - original.height) <= 1
+            else { throw NodeError.window_unavailable }
             result = .restored
         }
         entries.removeValue(forKey: id)
