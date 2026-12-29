@@ -1312,23 +1312,77 @@ fn audio_protocol_failure_and_revoke_stop_receiving() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "host-jni")]
+fn host_jni_library() -> Result<std::path::PathBuf> {
+    use std::{env, fs, path::PathBuf, time::SystemTime};
+
+    let name = format!(
+        "{}paneferry_mobile{}",
+        env::consts::DLL_PREFIX,
+        env::consts::DLL_SUFFIX
+    );
+    let exe = env::current_exe()?;
+    let mut candidates: Vec<PathBuf> = vec![exe.with_file_name(&name)];
+    for var in [
+        "LD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+    ] {
+        if let Some(paths) = env::var_os(var) {
+            for dir in env::split_paths(&paths) {
+                candidates.push(dir.join(&name));
+            }
+        }
+    }
+    // Cargo's per-unit build-dir layout places integration tests at
+    // `<profile>/build/<pkg>/<hash>/out/<test>` while the cdylib lives in a
+    // sibling unit directory or uplifted under `<profile>/`.
+    if let Some(pkg_build_dir) = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+    {
+        if let Ok(entries) = fs::read_dir(pkg_build_dir) {
+            for entry in entries.flatten() {
+                candidates.push(entry.path().join("out").join(&name));
+            }
+        }
+    }
+    for ancestor in exe.ancestors().skip(1).take(5) {
+        candidates.push(ancestor.join(&name));
+        candidates.push(ancestor.join("deps").join(&name));
+    }
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for path in candidates {
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.is_file() {
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+                    best = Some((mtime, path));
+                }
+            }
+        }
+    }
+    best.map(|(_, path)| path).ok_or_else(|| {
+        anyhow::anyhow!(
+            "missing host-jni library {name} near {}; run `cargo build -p paneferry-mobile-core --lib --features host-jni`",
+            exe.display()
+        )
+    })
+}
+
 // A host JVM exercises the real symbol lookup, GlobalRef, local frames,
 // callbacks into Java and reentrant acknowledgements back into Rust.
 #[cfg(feature = "host-jni")]
 #[test]
 fn jvm_calls_every_export_over_quic() -> Result<()> {
     use std::{
-        env,
         io::Write,
         process::{Command, Stdio},
     };
     let f = Fixture::new(FULL)?;
     let legacy = Fixture::new(&["native.h264", "window.list", "session.resume"])?;
-    let lib = env::current_exe()?.with_file_name(format!(
-        "{}paneferry_mobile{}",
-        env::consts::DLL_PREFIX,
-        env::consts::DLL_SUFFIX
-    ));
+    let lib = host_jni_library()?;
     let mut java = Command::new("java")
         .arg("-Xcheck:jni")
         .arg("tests/NativeBridge.java")

@@ -171,6 +171,7 @@ fn delayed_minimum_is_calibrated_once_and_force_never_exits_fullscreen() -> Resu
 #[test]
 fn grace_is_cancelled_by_resume_and_restart_rechecks_identity() -> Result<()> {
     let dir = tempfile::tempdir()?;
+    storage::private_directory(dir.path())?;
     let mut d = Desktop::default();
     let t = d.target.clone();
     let mut w = Windows::open(dir.path())?;
@@ -215,6 +216,7 @@ fn grace_is_cancelled_by_resume_and_restart_rechecks_identity() -> Result<()> {
 #[test]
 fn failed_journal_prevents_move_and_failed_readback_keeps_original() -> Result<()> {
     let dir = tempfile::tempdir()?;
+    storage::private_directory(dir.path())?;
     let mut d = Desktop::default();
     let t = d.target.clone();
     let mut w = Windows::open(&dir.path().join("missing"))?;
