@@ -107,13 +107,14 @@ private fun Preferences(model: HomeModel, peer: Peer, dismiss: () -> Unit) {
 }
 
 @Composable
-internal fun DisplayInvite(overview: Overview, peer: Peer, launch: (Launch) -> Unit) {
+internal fun DisplayInvite(overview: Overview, peer: Peer, compact: Boolean, launch: (Launch) -> Unit) {
     val offer = overview.offer ?: return
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp),
         shape = RoundedCornerShape(18.dp), color = colors.primaryContainer, border = colors.cardBorder) {
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
+        Row(Modifier.padding(horizontal = 12.dp, vertical = if (compact) 3.dp else 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(9.dp)) {
             Icon(UiIcons.Cast, null, tint = colors.primary)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -144,43 +145,42 @@ internal fun Workbench(model: HomeModel, peer: Peer, imeVisible: Boolean, compac
         }
         return
     }
-    // In short landscape or split-screen layouts the banners scroll with the catalog
-    // so that even with audio and an invitation the rows remain reachable.
-    fun LazyListScope.banners() {
-        if (!compact || imeVisible) return
-        item {
-            Column {
-                AudioBanners()
-                DisplayInvite(overview, peer, launch)
-            }
-        }
+    val tabs: @Composable () -> Unit = {
+        ChoiceStrip(listOf(false, true), apps, {
+            if (it) "应用 · ${overview.apps.size}" else "窗口 · ${overview.windows.size}"
+        }, { apps = it })
+    }
+    val filtered = remember(overview, search) {
+        val query = search.trim()
+        if (query.isEmpty()) overview.apps else overview.apps.filter { it.name.contains(query, ignoreCase = true) }
     }
     LaunchedEffect(search) { if (apps) appsState.scrollToItem(0) }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (!imeVisible) {
-            ChoiceStrip(listOf(false, true), apps, {
-                if (it) "应用 · ${overview.apps.size}" else "窗口 · ${overview.windows.size}"
-            }, { apps = it })
-        }
-        if (apps) {
-            OutlinedTextField(search, { search = it.take(128) }, Modifier.fillMaxWidth(),
-                placeholder = { Text("搜索应用") }, singleLine = true, shape = RoundedCornerShape(14.dp),
-                leadingIcon = { Icon(UiIcons.Search, null) },
-                trailingIcon = if (search.isEmpty()) null else {{
-                    IconButton({ search = "" }) { Icon(UiIcons.Clear, "清空搜索") }
-                }},
-                colors = OutlinedTextFieldDefaults.colors(
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                ))
-            val filtered = remember(overview, search) {
-                val query = search.trim()
-                overview.apps.filter { it.name.contains(query, ignoreCase = true) }
+        if (!compact && !imeVisible) tabs()
+        LazyColumn(Modifier.fillMaxSize(), state = if (apps) appsState else windowsState,
+            contentPadding = PaddingValues(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            // Keep the invitation pinned even on short displays. Other controls
+            // can scroll away so there's always room to reach a catalog row.
+            if (compact && !imeVisible) item(key = "controls") {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AudioBanners()
+                    tabs()
+                }
             }
-            LazyColumn(Modifier.fillMaxSize(), state = appsState,
-                contentPadding = PaddingValues(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                banners()
+            if (apps) {
+                item(key = "search") {
+                    OutlinedTextField(search, { search = it.take(128) }, Modifier.fillMaxWidth(),
+                        placeholder = { Text("搜索应用") }, singleLine = true, shape = RoundedCornerShape(14.dp),
+                        leadingIcon = { Icon(UiIcons.Search, null) },
+                        trailingIcon = if (search.isEmpty()) null else {{
+                            IconButton({ search = "" }) { Icon(UiIcons.Clear, "清空搜索") }
+                        }},
+                        colors = OutlinedTextFieldDefaults.colors(
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                        ))
+                }
                 if (filtered.isEmpty()) item {
                     if (search.isBlank()) EmptyState(UiIcons.Apps, "暂无可用应用", "检查电脑端共享设置后下拉刷新。")
                     else EmptyState(UiIcons.Search, "未找到匹配的应用", "试试其他名称或清空搜索。")
@@ -189,14 +189,10 @@ internal fun Workbench(model: HomeModel, peer: Peer, imeVisible: Boolean, compac
                     val separate = app.supports("isolated")
                     val isolation = isolationName(overview.concurrentWindow)
                     CatalogRow(app, if (app.desktop) "在原桌面打开" else "仅支持$isolation",
-                        enabled = app.desktop, open = { open(app.launchApp()) }, isolationAction = isolation,
+                        enabled = app.desktop, open = { open(app.launchApp()) }, concurrent = overview.concurrentWindow,
                         isolated = if (separate) ({ open(app.launchApp(isolated = true)) }) else null)
                 }
-            }
-        } else {
-            LazyColumn(Modifier.fillMaxSize(), state = windowsState,
-                contentPadding = PaddingValues(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                banners()
+            } else {
                 catalog("运行中的窗口", overview.windows, "连接窗口", UiIcons.Windows,
                     onIsolate = { open(it.connect(isolated = true)) }) { open(it.connect()) }
                 if (overview.sessions.isNotEmpty()) {
@@ -242,7 +238,7 @@ private fun CatalogRow(
     action: String,
     enabled: Boolean = true,
     open: () -> Unit,
-    isolationAction: String = "并发隔离",
+    concurrent: Boolean = true,
     isolated: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -262,7 +258,7 @@ private fun CatalogRow(
             if (isolated != null) {
                 FilledTonalButton(isolated, enabled = item.reason == null,
                     contentPadding = PaddingValues(horizontal = 11.dp, vertical = 7.dp)) {
-                    ActionLabel(if (isolationAction == "并发隔离") UiIcons.Layers else UiIcons.OpenInNew, isolationAction)
+                    ActionLabel(if (concurrent) UiIcons.Layers else UiIcons.OpenInNew, isolationName(concurrent))
                 }
             } else {
                 item.isolationBadge?.let { IsolationBadge(it) }

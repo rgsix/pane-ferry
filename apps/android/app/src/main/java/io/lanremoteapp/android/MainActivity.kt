@@ -416,10 +416,11 @@ private fun Home(model: HomeModel, scan: () -> Unit, launch: (Launch) -> Unit) {
                         IconButton(model::refresh, enabled = canRefresh) { Icon(UiIcons.Refresh, "刷新") }
                     }
                     if (!compact || !work || peer == null || model.overview == null) {
-                        AudioBanners(Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                        AudioBanners(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                            .heightIn(max = if (compact) 56.dp else 112.dp))
                     }
-                    if (!compact && work && peer != null) {
-                        model.overview?.let { DisplayInvite(it, peer, launch) }
+                    if (work && peer != null) {
+                        model.overview?.let { DisplayInvite(it, peer, compact, launch) }
                     }
                 }
                 PullToRefreshBox(
