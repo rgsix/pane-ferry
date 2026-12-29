@@ -12,6 +12,62 @@ class WindowInputTest {
     private fun pointer(button: Int, pressed: Boolean) = op("send_pointer")
         .put("x", 700).put("y", 500).put("button", button).put("pressed", pressed)
 
+    private val mac = JSONObject("""{"type":"mobile.state","state":"connected",
+        "concurrent_window":true,"launch_mode":"isolated","clipboard_remote_only":false}""")
+
+    @Test fun activationNeedsANegotiatedIsolatedAppOnEachConnection() {
+        val active = origin.onConnected(mac, display = false)
+        assertTrue(active.concurrentWindow)
+        assertEquals("isolated", active.launchMode)
+        assertEquals("并发隔离", active.isolationBadge)
+        assertTrue(active.showActivation)
+        val request = active.activationCommand(active)!!
+        assertEquals(3, request.length())
+        assertEquals("focus", request.getString("op"))
+        assertEquals(7L, request.getLong("window_id"))
+        assertEquals(true, request.get("activate"))
+        val ubuntu = active.onConnected(JSONObject("""{"state":"reconnected","launch_mode":"isolated"}"""), false)
+        assertEquals("独立运行", ubuntu.isolationBadge)
+        assertFalse(ubuntu.concurrentWindow)
+        val legacy = active.onConnected(JSONObject("""{"state":"reconnected"}"""), false)
+        assertEquals("desktop", legacy.launchMode)
+        assertNull(legacy.isolationBadge)
+        for (state in listOf(
+            ubuntu, legacy, active.copy(connected = false), active.copy(launchMode = "desktop"),
+            active.onConnected(mac, display = true),
+            active.onConnected(JSONObject("""{"concurrent_window":"true","launch_mode":"isolated"}"""), false),
+            active.onConnected(JSONObject("""{"concurrent_window":true,"launch_mode":"auto"}"""), false),
+            active.withWindows(listOf(main.copy(role = "desktop"))),
+            active.withWindows(listOf(main.copy(role = "session"))),
+        )) {
+            assertFalse(state.showActivation)
+            assertNull(state.activationCommand(active))
+            assertNull(active.activationCommand(state))
+        }
+    }
+
+    @Test fun activationCannotMoveToAnotherWindowOrOutliveReclaim() {
+        val active = origin.onConnected(mac, display = false)
+        val dialog = RemoteWindow(VideoTarget(8, 1, main.video.size), "dialog", true, "dialog")
+        for (next in listOf(
+            active.copy(authorization = "paused"), active.copy(epoch = 4),
+            active.copy(picture = null), active.copy(presentation = 5),
+            active.withWindows(listOf(main, dialog), dialog.id).copy(picture = dialog.video),
+            active.withWindows(listOf(main.copy(lifetime = Any()))).copy(picture = main.video),
+        )) assertNull(next.activationCommand(active))
+
+        val stopped = active.stopped("session_exited", 5)
+        assertTrue(stopped.ended)
+        assertTrue(stopped.message!!.contains("会话已结束"))
+        assertTrue(stopped.message!!.contains("收回"))
+        assertFalse(stopped.connected || stopped.showActivation || stopped.canInput || stopped.canCopy)
+        assertTrue(stopped.windows.isEmpty())
+        assertNull(stopped.picture)
+        assertNull(stopped.activationCommand(active))
+        assertNull(stopped.windowInput(active, pointer(1, false)))
+        assertFalse(origin.stopped("session_exited", 5).message!!.contains("收回"))
+    }
+
     @Test fun delayedLayoutFollowsMetadataButCannotCrossWindowsLifetimesOrReconnects() {
         val layout = AdaptiveWindows().snapshot(JSONObject("""{"mode":"app","windows":[{"window_id":7}]}"""), true)
             .connected(JSONObject("""{"adaptive_window":true}"""))

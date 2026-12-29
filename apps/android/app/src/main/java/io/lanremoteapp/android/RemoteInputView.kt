@@ -177,6 +177,7 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
 
     override fun onDetachedFromWindow() {
         releaseInput()
+        owner = null
         super.onDetachedFromWindow()
     }
 

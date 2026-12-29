@@ -66,6 +66,20 @@ internal class RemoteWindowActivity : SessionActivity() {
 
     @Composable
     private fun RemoteScreen(state: RemoteState) {
+        if (state.ended) {
+            // Removing the video and input views also cancels drags, flings and held keys.
+            LaunchedEffect(Unit) {
+                WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
+            }
+            Surface(Modifier.fillMaxSize()) {
+                Column(Modifier.safeDrawingPadding().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically)) {
+                    Text(state.status.orEmpty(), style = MaterialTheme.typography.titleMedium)
+                    Button(::leave) { Text("返回工作台") }
+                }
+            }
+            return
+        }
         var gesture by remember { mutableStateOf(session.gestureMode) }
         var expanded by rememberSaveable { mutableStateOf(false) }
         val toggle = { expanded = !expanded }
@@ -135,6 +149,10 @@ internal class RemoteWindowActivity : SessionActivity() {
                         val status = if (state.canInput) Color(0xFF69E1BE) else Color(0xFFFFC470)
                         Box(Modifier.size(7.dp).background(status, CircleShape))
                         Spacer(Modifier.width(7.dp))
+                        state.isolationBadge?.let {
+                            IsolationBadge(it)
+                            Spacer(Modifier.width(7.dp))
+                        }
                         Text("操控", color = Color.White)
                     }
                     if (zoomed) FilledTonalButton(resetZoom, Modifier.padding(end = 5.dp).width(48.dp),
@@ -143,6 +161,21 @@ internal class RemoteWindowActivity : SessionActivity() {
             } else {
                 var more by rememberSaveable { mutableStateOf(false) }
                 Column(Modifier.padding(horizontal = 4.dp)) {
+                    state.isolationBadge?.let { label ->
+                        Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            IsolationBadge(label)
+                            if (state.showActivation) {
+                                Text("菜单、输入法或复制无响应时，可临时切到 Mac 前台。",
+                                    Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                FilledTonalButton({ session.activate(state) }, enabled = state.canInput,
+                                    contentPadding = PaddingValues(horizontal = 12.dp)) {
+                                    Text("临时激活")
+                                }
+                            }
+                        }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(toggle) { Text("收起") }
                         Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),

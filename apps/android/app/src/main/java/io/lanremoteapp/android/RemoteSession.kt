@@ -66,6 +66,7 @@ internal fun RemoteState.windowInput(origin: RemoteState, body: JSONObject): JSO
 internal data class RemoteState(
     val epoch: Long = 0,
     val connected: Boolean = false,
+    val ended: Boolean = false,
     val status: String? = "连接中…",
     val notice: String? = null,
     val windows: List<RemoteWindow> = emptyList(),
@@ -74,6 +75,8 @@ internal data class RemoteState(
     val presentation: Long = 0,
     val authorization: String? = null,
     val remoteOnly: Boolean = true,
+    val concurrentWindow: Boolean = false,
+    val launchMode: String = "desktop",
     val extension: DisplayExtensionState? = null,
     val adaptive: AdaptiveWindows = AdaptiveWindows(),
 ) {
@@ -82,6 +85,10 @@ internal data class RemoteState(
     val canInput get() = connected && authorization == null && picture != null && picture == video
     val canTouchDisplay get() = canInput && extension?.inputEnabled == true && selected == 1L
     val canCopy get() = canInput && !remoteOnly
+    private val isolatedApp get() = connected && launchMode == "isolated" && extension == null &&
+        current?.role !in listOf("desktop", "session")
+    val isolationBadge get() = if (isolatedApp) isolationName(concurrentWindow) else null
+    val showActivation get() = concurrentWindow && isolatedApp
     val adaptiveId get() = video?.windowId?.takeIf {
         connected && adaptive.supported && current?.role !in listOf("desktop", "session")
     }
@@ -94,6 +101,27 @@ internal data class RemoteState(
         !current!!.visible -> "窗口已隐藏，可在窗口列表恢复"
         picture == null -> "正在接收画面…"
         else -> authorization
+    }
+
+    fun onConnected(data: JSONObject, display: Boolean) = copy(
+        connected = true, status = null, remoteOnly = display || data.opt("clipboard_remote_only") != false,
+        concurrentWindow = data.opt("concurrent_window") == true,
+        launchMode = if (display) "desktop" else data.launchMode(),
+        adaptive = adaptive.connected(data),
+    )
+
+    fun activationCommand(origin: RemoteState): JSONObject? {
+        if (!showActivation || !origin.showActivation) return null
+        return windowInput(origin, op("focus").put("activate", true))
+    }
+
+    fun stopped(code: String?, nextEpoch: Long): RemoteState {
+        val reason = when {
+            code == "session_exited" && showActivation -> "并发隔离会话已结束，电脑端已收回或关闭窗口"
+            code == null -> "已断开"
+            else -> "已断开 · ${messageFor(code)}"
+        }
+        return RemoteState(epoch = nextEpoch, ended = true, status = reason)
     }
 
     fun withWindows(next: List<RemoteWindow>, preferred: Long? = selected): RemoteState {
@@ -169,6 +197,7 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
         val videoGeneration: CodecGeneration?,
         val displayGeneration: Long?,
         val scrollGeneration: Long?,
+        val activationTarget: Any?,
     )
     private val commands = Channel<Command>(128)
     val decoder = H264SurfaceDecoder(this)
@@ -209,6 +238,10 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
             if (command.displayGeneration != null && command.displayGeneration != displayGeneration.get()) continue
             if (command.scrollGeneration != null && command.scrollGeneration != scrollGeneration.get()) continue
             if (command.videoGeneration != null && !decoder.current(command.videoGeneration)) continue
+            if (command.activationTarget != null) {
+                val live = state.value
+                if (!live.showActivation || !live.canInput || live.current?.lifetime !== command.activationTarget) continue
+            }
             if (command.body.optString("op") == "resize" && !state.value.adaptive.canResize(
                     command.body.getLong("window_id"), command.body.optBoolean("force"))) continue
             try {
@@ -268,10 +301,7 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
                     inputEnabled = data.opt("allow_input") == true, generation = generation)) }
             }
             "mobile.state" -> when (data.getString("state")) {
-                "connected", "reconnected" -> state.update {
-                    it.copy(connected = true, status = null, remoteOnly = display || data.opt("clipboard_remote_only") != false,
-                        adaptive = it.adaptive.connected(data))
-                }
+                "connected", "reconnected" -> state.update { it.onConnected(data, display) }
                 "reconnecting" -> {
                     state.value = RemoteState(epoch = epoch.get(), status = "断线重连中…", selected = old.selected,
                         adaptive = old.adaptive.disconnected())
@@ -329,6 +359,12 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
         }
     }
 
+    fun activate(origin: RemoteState) {
+        if (display) return
+        val current = state.value
+        send(current, current.activationCommand(origin) ?: return)
+    }
+
     private fun send(snapshot: RemoteState, body: JSONObject, videoGeneration: CodecGeneration? = null) {
         if (closed.get() || !snapshot.connected || snapshot.epoch != epoch.get()) return
         val grant = if (display && body.optString("op") != "ack_frame") {
@@ -336,7 +372,9 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
             snapshot.extension?.takeIf { it.inputEnabled && it.generation == displayGeneration.get() }?.generation ?: return
         } else null
         val scroll = if (!display && body.optInt("button") in 4..7) scrollGeneration.get() else null
-        if (!commands.trySend(Command(snapshot.epoch, body, videoGeneration, grant, scroll)).isSuccess && !closed.get()) {
+        val activation = if (body.opt("activate") == true) snapshot.current?.lifetime ?: return else null
+        val command = Command(snapshot.epoch, body, videoGeneration, grant, scroll, activation)
+        if (!commands.trySend(command).isSuccess && !closed.get()) {
             failed("input_queue_full")
         }
     }
@@ -427,11 +465,10 @@ internal class RemoteSession(private val app: Application, launch: Launch?) :
 
     fun finish(code: String? = null) {
         if (!closed.compareAndSet(false, true)) return
-        epoch.incrementAndGet()
+        val next = epoch.incrementAndGet()
         commands.cancel()
         decoder.stop()
-        val reason = code?.let { "已断开 · ${messageFor(it)}" } ?: "已断开"
-        state.value = RemoteState(status = reason)
+        state.update { it.stopped(code, next) }
     }
 
     override fun onCleared() = finish()
