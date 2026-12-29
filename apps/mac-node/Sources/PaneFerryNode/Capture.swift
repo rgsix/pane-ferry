@@ -57,6 +57,26 @@ final class WindowCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                                     configured: configuredRefreshRate)
         try await start(filter: SCContentFilter(display: display, excludingWindows: []))
     }
+    @MainActor func startExtension(configuredRefreshRate: Double, scale: Int, beforeStart: () throws -> Void) async throws {
+        guard let displayID else { throw NodeError.display_extension_unavailable }
+        let (pixelsWide, pixelsHigh) = metadataLock.withLock { (width, height) }
+        // WindowServer may publish an output before its selected mode becomes
+        // active. SCDisplay sizes can be logical points, never use them for NV12.
+        for _ in 0..<24 {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard !rawLock.withLock({ stopped }) else { throw NodeError.session_expired }
+            if displayAvailable(displayID), let mode = CGDisplayCopyDisplayMode(displayID),
+               mode.pixelWidth == pixelsWide, mode.pixelHeight == pixelsHigh,
+               mode.width * scale == pixelsWide, mode.height * scale == pixelsHigh,
+               let display = content.displays.first(where: { $0.displayID == displayID }) {
+                try beforeStart()
+                try await start(display, configuredRefreshRate: configuredRefreshRate)
+                return
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        throw NodeError.display_extension_unavailable
+    }
     static func displayFPS(reported: Double?, configured: Double) -> Int? {
         // WindowServer can already list the virtual output while its mode
         // still reports 0 Hz. Only the mode we successfully applied is known.

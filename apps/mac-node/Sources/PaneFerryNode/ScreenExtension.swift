@@ -1,6 +1,68 @@
 import AppKit
 import DisplayHardware
-import ScreenCaptureKit
+
+// Foundation bridges booleans and integral doubles to Int. RWP accepts
+// integer JSON tokens only, including for coordinates and button numbers.
+func extensionInteger(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(number) else { return nil }
+    return Int(number.stringValue)
+}
+
+struct ExtensionMode: Equatable {
+    let width: Int, height: Int, scale: Int
+    static let standard = ExtensionMode(width: 1920, height: 1080, scale: 1)
+
+    static func parse(_ request: [String:Any]) throws -> Self? {
+        guard request["width"] != nil || request["height"] != nil || request["scale"] != nil else { return nil }
+        func positive(_ key: String, _ fallback: Int) throws -> Int {
+            guard let value = request[key] else { return fallback }
+            guard let n = extensionInteger(value), n > 0 else { throw NodeError.invalid_request }
+            return n
+        }
+        let w = Double(try positive("width", standard.width))
+        let h = Double(try positive("height", standard.height))
+        let scale = try positive("scale", standard.scale)
+        guard scale == 1 || scale == 2 else { throw NodeError.invalid_request }
+        let (minW, minH) = scale == 1 ? (640, 360) : (w < h ? (720, 1280) : (1280, 720))
+        // Calculate in Double before multiplying untrusted dimensions. Only
+        // convert back to Int after imposing the wire and NV12 limits.
+        let lower = max(Double(minW) / w, Double(minH) / h)
+        let upper = min(3840 / w, 2160 / h, sqrt(Double(pixelLimit) / (w * h)))
+        let factor = min(upper, max(1, lower))
+        return Self(width: max(minW, Int(w * factor) & ~1),
+                    height: max(minH, Int(h * factor) & ~1), scale: scale)
+    }
+
+    var metadata: [String:Any] {
+        ["width":width, "height":height, "scale":scale, "logical_width":width / scale, "logical_height":height / scale]
+    }
+}
+
+protocol ExtensionDisplay: AnyObject {
+    var displayID: CGDirectDisplayID { get }
+    var mode: ExtensionMode { get }
+    var configuredRefreshRate: Double { get }
+    func activateMode() -> Bool
+}
+
+extension ExtensionDisplay {
+    @MainActor func waitForMode(owned: () -> Bool) async throws -> ExtensionMode {
+        // The display can be listed as active before its modes are visible.
+        for _ in 0..<24 {
+            guard owned() else { throw NodeError.session_expired }
+            if activateMode() { return mode }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        throw NodeError.display_extension_unavailable
+    }
+}
+
+extension PFExtensionDisplay: ExtensionDisplay {
+    var mode: ExtensionMode {
+        ExtensionMode(width: Int(pixelWidth), height: Int(pixelHeight), scale: hiDPI ? 2 : 1)
+    }
+}
 
 // One receiver process keeps its identity across transports. A delayed attach
 // must not displace a newer connection, even for the same paired device.
@@ -17,7 +79,7 @@ struct DisplayAttachment {
     static func parse(_ request: [String: Any]) throws -> Self? {
         guard request["receiver_id"] != nil || request["attempt"] != nil else { return nil }
         guard let receiver = try receiverID(request), let number = request["attempt"] as? NSNumber,
-              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              CFGetTypeID(number) != CFBooleanGetTypeID(), !CFNumberIsFloatType(number),
               let attempt = UInt64(number.stringValue), attempt > 0 else { throw NodeError.invalid_request }
         return Self(receiver: receiver, attempt: attempt)
     }
@@ -39,7 +101,8 @@ struct DisplayAttachment {
         let id = UUID().uuidString.lowercased()
         let peer: UUID
         var deadline: TimeInterval?
-        var display: PFExtensionDisplay?
+        var display: ExtensionDisplay?
+        var mode: ExtensionMode?
         var client: Client?
         var attachment: DisplayAttachment?
         var capture: WindowCapture?
@@ -54,11 +117,13 @@ struct DisplayAttachment {
     private var current: Offer?
     var hasSession: Bool { current?.client != nil || current?.display != nil }
     var activeDisplayID: CGDirectDisplayID? { current?.display?.displayID }
-    private let width = 1920, height = 1080
+    private let system: DesktopSystem
     private let uptime: () -> TimeInterval
 
-    init(uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+    init(system: DesktopSystem? = nil, uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.system = system ?? DesktopSystem()
         self.uptime = uptime
+        self.system.screenExtension = self
     }
 
     // A request can arrive between maintenance ticks. Never return or
@@ -70,11 +135,11 @@ struct DisplayAttachment {
     /// Give a 60 fps receiver two opportunities to get a fresh surface per
     /// frame. Keep the same display through reconnects, including on systems
     /// where WindowServer only accepts the original 60 Hz mode.
-    nonisolated static func makeDisplay(width: UInt32, height: UInt32, fps: Int) -> PFExtensionDisplay? {
-        if fps == 60, let display = PFExtensionDisplay(width: width, height: height, refreshRate: 120) {
+    nonisolated static func makeDisplay(width: UInt32, height: UInt32, fps: Int, hiDPI: Bool = false) -> PFExtensionDisplay? {
+        if fps == 60, let display = PFExtensionDisplay(width: width, height: height, refreshRate: 120, hiDPI: hiDPI) {
             return display
         }
-        return PFExtensionDisplay(width: width, height: height, refreshRate: 60)
+        return PFExtensionDisplay(width: width, height: height, refreshRate: 60, hiDPI: hiDPI)
     }
 
     func status(for peer: UUID) -> [String: Any] {
@@ -84,6 +149,7 @@ struct DisplayAttachment {
         guard let offer = current else { return result }
         guard offer.peer == peer else { result["state"] = "busy"; return result }
         result["offer"] = offer.id
+        if let mode = offer.mode { result.merge(mode.metadata) { _, new in new } }
         if offer.ready { result["state"] = "active" }
         else if offer.client != nil { result["state"] = "connecting" }
         else if offer.display != nil { result["state"] = "reconnecting" }
@@ -93,21 +159,14 @@ struct DisplayAttachment {
         }
         return result
     }
-    func offer(to peer: UUID, authorize: () throws -> Void = ScreenExtension.authorize) throws {
+    func offer(to peer: UUID, authorize: (() throws -> Void)? = nil) throws {
         expire(at: uptime())
         if let current {
             guard current.peer == peer else { throw NodeError.session_controlled }
             return
         }
-        try authorize()
+        try (authorize ?? system.authorizeExtension)()
         current = Offer(peer: peer, now: uptime())
-    }
-    nonisolated static func authorize() throws {
-        guard Self.available else { throw NodeError.display_extension_unavailable }
-        guard !desktopLocked() else { throw NodeError.desktop_locked }
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
-            throw NodeError.screen_recording_required
-        }
     }
     func stop(peer: UUID, id: String) throws {
         guard let offer = current else { return }
@@ -143,9 +202,8 @@ struct DisplayAttachment {
     func maintain() {
         expire(at: uptime())
         guard let offer = current else { return }
-        if desktopLocked() || !CGPreflightScreenCaptureAccess() { stop(); return }
-        if offer.ready, let display = offer.display,
-           CGDisplayIsActive(display.displayID) == 0 || CGDisplayIsInMirrorSet(display.displayID) != 0 { stop() }
+        if system.locked || !system.recording { stop(); return }
+        if offer.ready, let display = offer.display, !system.extensionActive(display.displayID) { stop() }
     }
     func keyframe(_ client: Client, window: UInt32?) throws {
         guard window == 1, let offer = current, offer.client === client else { throw NodeError.window_unavailable }
@@ -157,12 +215,13 @@ struct DisplayAttachment {
         // ScreenCaptureKit at every rate change would interrupt capture.
         offer.capture?.acknowledgeDisplay(frame)
     }
-    func attach(peer: UUID, id: String, client: Client, attachment: DisplayAttachment? = nil) async throws {
+    func attach(peer: UUID, id: String, client: Client, attachment: DisplayAttachment? = nil,
+                mode: ExtensionMode? = nil) async throws {
         expire(at: uptime())
         guard let offer = current, offer.id == id, offer.peer == peer else { throw NodeError.session_expired }
         guard !client.local, client.session == nil, !client.extensionOnly, client.video else { throw NodeError.invalid_request }
         try DisplayAttachment.validate(attachment, after: offer.attachment, occupied: offer.client != nil)
-        guard !desktopLocked(), CGPreflightScreenCaptureAccess() else { throw NodeError.screen_recording_required }
+        try system.ensureView()
         // A restarted peer may reconnect before the old QUIC stream expires.
         // Retire its capture and wire, retaining the same virtual display.
         if let old = offer.client {
@@ -175,35 +234,35 @@ struct DisplayAttachment {
         offer.deadline = uptime() + 10
         do {
             if offer.display == nil {
-                offer.display = Self.makeDisplay(width: UInt32(width), height: UInt32(height), fps: client.rate.maximum())
+                offer.display = system.makeExtension(mode ?? .standard, fps: client.rate.maximum())
             }
-            guard let displayID = offer.display?.displayID, let refresh = offer.display?.configuredRefreshRate else {
+            guard let display = offer.display else {
                 throw NodeError.display_extension_unavailable
             }
-            // WindowServer can publish the display a few turns after creation.
-            var target: SCDisplay?
-            for _ in 0..<24 {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            if offer.mode == nil {
+                let confirmed = try await display.waitForMode { current === offer && offer.client === client }
                 guard current === offer, offer.client === client else { throw NodeError.session_expired }
-                if CGDisplayIsActive(displayID) != 0 && CGDisplayIsInMirrorSet(displayID) == 0 {
-                    target = content.displays.first { $0.displayID == displayID }
-                }
-                if target != nil { break }
-                try await Task.sleep(nanoseconds: 100_000_000)
+                offer.mode = confirmed
             }
-            guard let target, current === offer else { throw NodeError.display_extension_unavailable }
+            guard let actual = offer.mode else { throw NodeError.display_extension_unavailable }
             let token = UUID()
-            let capture = WindowCapture(wire: client.wire, session: id, windowID: 1, width: width,
-                                        height: height, revision: 1, token: token, rate: client.rate, displayID: displayID) { [weak self] in
+            let capture = WindowCapture(wire: client.wire, session: id, windowID: 1, width: actual.width,
+                                        height: actual.height, revision: 1, token: token, rate: client.rate,
+                                        displayID: display.displayID) { [weak self] in
                 Task { @MainActor in
                     if self?.current?.capture?.token == token { self?.stop(reason: .capture_failed) }
                 }
             }
             offer.capture = capture
-            let window: [String:Any] = ["window_id":1, "title":"屏幕扩展", "role":"desktop", "surface_type":"desktop",
-                                        "width":width, "height":height, "geometry_revision":1, "visible":true, "parent_id":NSNull()]
-            client.wire.send(["type":"session.snapshot","mode":"extension","windows":[window]], session: id)
-            try await capture.start(target, configuredRefreshRate: refresh)
+            try await system.startExtension(capture, display: display) {
+                try system.ensureView()
+                guard current === offer, offer.client === client else { throw NodeError.session_expired }
+                var window: [String:Any] = ["window_id":1, "title":"屏幕扩展", "role":"desktop", "surface_type":"desktop",
+                                            "geometry_revision":1, "visible":true, "parent_id":NSNull(), "input_enabled":false]
+                window.merge(actual.metadata) { _, new in new }
+                guard client.wire.send(["type":"session.snapshot","mode":"extension","windows":[window]], session: id)
+                else { throw NodeError.session_expired }
+            }
             guard current === offer, offer.client === client else { capture.stop(); throw NodeError.session_expired }
             offer.ready = true
             offer.deadline = nil

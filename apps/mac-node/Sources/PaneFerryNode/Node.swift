@@ -37,7 +37,7 @@ final class Client {
     let publisher:Publisher
     private let icons = AppIconCache()
     let desktopSystem: DesktopSystem
-    var screenExtension: ScreenExtension { desktopSystem.screenExtension }
+    let screenExtension: ScreenExtension
     let instanceLock:Int32
     private var listeners = [String: Int32]()
     private var stopping = false
@@ -50,6 +50,7 @@ final class Client {
     }) throws {
         self.terminate = terminate
         self.desktopSystem = desktopSystem ?? DesktopSystem()
+        self.screenExtension = ScreenExtension(system: self.desktopSystem)
         try privateDirectory(directory)
         instanceLock=open(directory.appendingPathComponent(".service.lock").path,O_RDWR|O_CREAT|O_NOFOLLOW,0o600)
         guard instanceLock>=0,flock(instanceLock,LOCK_EX|LOCK_NB)==0 else { throw NodeError.invalid_request }
@@ -86,7 +87,7 @@ final class Client {
                         var capabilities = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos","input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list","app.discovery","window.list","desktop.list","desktop.start"]
                         if ScreenExtension.available {
                             capabilities += ["display.extension.source.v1", "display.extension.feedback.v1",
-                                             "display.extension.resume.v1"]
+                                             "display.extension.resume.v1", "display.extension.mode.v1"]
                         }
                         wire.send(["type":"hello","capabilities":capabilities,"video_max_fps":90])
                         while let request=try wire.read() {
@@ -259,7 +260,7 @@ final class Client {
         let schemas:[String:Set<String>] = [
             "display.extension.local":["peer_id"], "display.extension.query":["peer_id"], "display.extension.shutdown":[],
             "display.extension.offer":["peer_id"], "display.extension.stop":["peer_id","offer"],
-            "display.extension.attach":["peer_id","offer","receiver_id","attempt"],
+            "display.extension.attach":["peer_id","offer","receiver_id","attempt","width","height","scale"],
             "display.extension.release":["peer_id","offer","receiver_id"],
             "node.info":[],"node.shutdown":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":[],"session.list":[],
             "desktop.list":[], "desktop.start":["monitor_id","request_id"],
@@ -293,7 +294,8 @@ final class Client {
             case "display.extension.offer": try screenExtension.offer(to: peer)
             case "display.extension.attach":
                 try await screenExtension.attach(peer: peer, id: request["offer"] as? String ?? "",
-                                                 client: client, attachment: DisplayAttachment.parse(request))
+                                                 client: client, attachment: DisplayAttachment.parse(request),
+                                                 mode: ExtensionMode.parse(request))
                 return
             case "display.extension.release":
                 try screenExtension.release(peer: peer, id: request["offer"] as? String ?? "",

@@ -43,14 +43,32 @@ func desktopDisplayAvailable(_ id: CGDirectDisplayID) -> Bool {
 /// OS operations for a desktop session. The boundary probe supplies a display
 /// inventory and an event sink without recording or operating the real desktop.
 @MainActor class DesktopSystem {
-    let screenExtension = ScreenExtension()
-    var extensionID: CGDirectDisplayID? { screenExtension.activeDisplayID }
+    weak var screenExtension: ScreenExtension?
+    var extensionID: CGDirectDisplayID? { screenExtension?.activeDisplayID }
     var recording: Bool { CGPreflightScreenCaptureAccess() }
     var locked: Bool { desktopLocked() }
     var trusted: Bool { AXIsProcessTrusted() }
     func active(_ id: CGDirectDisplayID) -> Bool { desktopDisplayAvailable(id) }
     func bounds(_ id: CGDirectDisplayID) -> CGRect { CGDisplayBounds(id) }
     func post(_ event: CGEvent) { event.post(tap: .cghidEventTap) }
+
+    func authorizeExtension() throws {
+        guard ScreenExtension.available else { throw NodeError.display_extension_unavailable }
+        guard !locked else { throw NodeError.desktop_locked }
+        guard recording || CGRequestScreenCaptureAccess() else { throw NodeError.screen_recording_required }
+    }
+    func makeExtension(_ mode: ExtensionMode, fps: Int) -> ExtensionDisplay? {
+        ScreenExtension.makeDisplay(width: UInt32(mode.width), height: UInt32(mode.height),
+                                    fps: fps, hiDPI: mode.scale == 2)
+    }
+    func extensionActive(_ id: CGDirectDisplayID) -> Bool {
+        id == extensionID && CGDisplayIsActive(id) != 0 && CGDisplayIsInMirrorSet(id) == 0
+    }
+    func startExtension(_ capture: WindowCapture, display: ExtensionDisplay,
+                        beforeStart: () throws -> Void) async throws {
+        try await capture.startExtension(configuredRefreshRate: display.configuredRefreshRate,
+                                         scale: display.mode.scale, beforeStart: beforeStart)
+    }
 
     func displays() throws -> [DesktopMonitor] {
         var count: UInt32 = 0
