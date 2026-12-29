@@ -1,5 +1,6 @@
 mod adaptive;
 mod audio;
+mod extension;
 mod request;
 mod video_flow;
 use anyhow::{bail, ensure, Result};
@@ -22,6 +23,23 @@ use tokio::{
     sync::{watch, Semaphore},
 };
 
+#[derive(Clone, Copy)]
+enum Notice {
+    Input(bool),
+    Replaced,
+    Exit,
+}
+
+async fn next_notice(receiver: &mut Option<watch::Receiver<Notice>>) -> Notice {
+    let Some(rx) = receiver else {
+        return std::future::pending().await;
+    };
+    if rx.changed().await.is_err() {
+        return Notice::Exit;
+    }
+    *rx.borrow_and_update()
+}
+
 struct Session {
     app_id: String,
     target: Target,
@@ -30,6 +48,7 @@ struct Session {
 pub struct State {
     device_id: String,
     sharing: bool,
+    extension: Option<extension::Offer>,
     stopping: watch::Sender<bool>,
     adaptive: Arc<Mutex<adaptive::Windows>>,
     approved: HashMap<String, Target>,
@@ -51,7 +70,15 @@ impl State {
         Ok(state)
     }
     pub fn recover(state: &Mutex<Self>, system: &mut dyn WindowSystem, all: bool) {
-        let windows = state.lock().unwrap().adaptive.clone();
+        let windows = {
+            let mut state = state.lock().unwrap();
+            if all {
+                state.stop_extension(system);
+            } else {
+                state.maintain_extension(system, Instant::now(), true);
+            }
+            state.adaptive.clone()
+        };
         windows.lock().unwrap().recover(system, Instant::now(), all);
     }
     pub fn stop(&mut self) {
@@ -62,6 +89,7 @@ impl State {
         Arc::new(Mutex::new(Self {
             device_id,
             sharing,
+            extension: None,
             stopping: watch::channel(false).0,
             adaptive: Arc::default(),
             approved: HashMap::new(),
@@ -125,6 +153,8 @@ struct Client {
     state: Arc<Mutex<State>>,
     system: Box<dyn WindowSystem>,
     session: Option<(String, Target)>,
+    extension: bool,
+    notices: Option<watch::Receiver<Notice>>,
     video: bool,
     binary_frames: bool,
     color: paneferry_backend_windows::color::ColorMode,
@@ -140,6 +170,10 @@ struct Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.system.detach();
+        if self.extension {
+            self.extension_disconnect();
+            return;
+        }
         if let Some((id, target)) = &self.session {
             let (windows, immediate) = {
                 let state = self.state.lock().unwrap();
@@ -262,6 +296,13 @@ impl Client {
         ensure!(self.video && self.session.is_none(), "invalid_request");
         let target = {
             let mut state = self.state.lock().unwrap();
+            if let Some(monitor) = state
+                .sessions
+                .get(id)
+                .and_then(|s| s.target.monitor.as_deref())
+            {
+                ensure!(!state.reserved(monitor), "desktop_monitor_unavailable");
+            }
             let session = state
                 .sessions
                 .get_mut(id)
@@ -302,18 +343,44 @@ impl Client {
         self.revision = 1;
         Ok(())
     }
+    fn node_info(&mut self, local: bool) -> Value {
+        let state = self.state.lock().unwrap();
+        let mut value = json!({"type":"node.info","device_id":state.device_id,
+            "name":std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),
+            "platform":"windows","publishing_supported":true,"receiving_supported":true,
+            "display_extension_receive":true,"display_extension_source":true,
+            "sharing_enabled":state.sharing,"session_count":state.sessions.len()});
+        if local {
+            let outputs = self.system.outputs().unwrap_or_default();
+            if state.extension.is_none() && state.spare(&outputs).is_none() {
+                value["display_extension_hint"] = json!(extension::HINT);
+            }
+        }
+        value
+    }
+
     async fn handle<W: AsyncWrite + Unpin>(
         &mut self,
         request: Request,
         write: &mut W,
         local: bool,
     ) -> Result<bool> {
+        if self.extension {
+            match request {
+                Request::Pointer { .. } => {
+                    self.extension_input(request)?;
+                    return Ok(false);
+                }
+                Request::KeyFrame { .. }
+                | Request::VideoFeedback { .. }
+                | Request::Display(extension::Command::Release { .. }) => {}
+                _ => bail!("input_unsupported"),
+            }
+        }
         match request {
+            Request::Display(cmd) => self.display_command(write, cmd, local).await?,
             Request::Info => {
-                let value = {
-                    let state = self.state.lock().unwrap();
-                    json!({"type":"node.info","device_id":state.device_id,"name":std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),"platform":"windows","publishing_supported":true,"receiving_supported":true,"display_extension_receive":true,"sharing_enabled":state.sharing,"session_count":state.sessions.len()})
-                };
+                let value = self.node_info(local);
                 self.send(write, value).await?;
             }
             Request::Sharing { enabled } => {
@@ -341,7 +408,11 @@ impl Client {
             }
             Request::Desktops => {
                 self.shared()?;
-                let monitors = self.system.monitors()?;
+                let mut monitors = self.system.monitors()?;
+                {
+                    let state = self.state.lock().unwrap();
+                    monitors.retain(|m| !state.reserved(&m.id));
+                }
                 self.send(
                     write,
                     json!({"type":"desktop.list","monitors":monitors,"unavailable_reason":null}),
@@ -371,6 +442,7 @@ impl Client {
                 let id = {
                     let mut state = self.state.lock().unwrap();
                     ensure!(state.sharing, "sharing_disabled");
+                    ensure!(!state.reserved(&monitor_id), "desktop_monitor_unavailable");
                     ensure!(
                         !state.launch_attempts.contains_key(&request_id),
                         "request_id_conflict"
@@ -471,7 +543,9 @@ impl Client {
             Request::KeyFrame { window_id } => {
                 eprintln!("PF_VIDEO keyframe_reason=request");
                 self.video_epoch = self.video_epoch.wrapping_add(1);
-                self.shared()?;
+                if !self.extension {
+                    self.shared()?;
+                }
                 ensure!(window_id == 1, "window_unavailable");
                 let (_, target) = self
                     .session
@@ -727,7 +801,13 @@ impl Client {
         &mut self,
         write: &mut W,
     ) -> Result<Option<paneferry_backend_windows::FrameTask>> {
-        self.shared()?;
+        if self.extension {
+            if !self.extension_live()? {
+                return Ok(None);
+            }
+        } else {
+            self.shared()?;
+        }
         let target = self.session.as_ref().unwrap().1.clone();
         let geometry = self.system.geometry(&target)?;
         self.publish_geometry(write, geometry).await?;
@@ -779,7 +859,13 @@ impl Client {
         write: &mut W,
         frame: Option<paneferry_backend_windows::VideoFrame>,
     ) -> Result<()> {
-        self.shared()?;
+        if self.extension {
+            if !self.extension_live()? {
+                return Ok(());
+            }
+        } else {
+            self.shared()?;
+        }
         let target = self.session.as_ref().unwrap().1.clone();
         if let Some(frame) = frame {
             // The worker publishes the layout used by this capture before it
@@ -829,6 +915,7 @@ impl Client {
 }
 fn public_error(error: &anyhow::Error) -> &'static str {
     match error.root_cause().to_string().as_str() {
+        "display_extension_unavailable" => "display_extension_unavailable",
         "sharing_disabled" => "sharing_disabled",
         "desktop_locked" => "desktop_locked",
         "session_exited" => "session_exited",
@@ -884,6 +971,8 @@ pub async fn client(
         state,
         system,
         session: None,
+        notices: None,
+        extension: false,
         video: false,
         binary_frames: false,
         color: Default::default(),
@@ -902,6 +991,8 @@ pub async fn client(
             LOCAL_BINARY_FRAME_CAPABILITY,paneferry_protocol::ADAPTIVE_WINDOW,"audio.system.opus.v1","native.h264",
             "video.color.444-atlas-v1","video.color.444-atlas-v2","video.keyframe",
             "video.qos","video.feedback.timing.v1","platform.windows","display.extension.receive.v1",
+            "display.extension.source.v1","display.extension.resume.v1","display.extension.feedback.v1",
+            "display.extension.mode.v1","display.extension.touch.v1",
             "desktop.list","desktop.start","node.info","input.key.logical","input.text.commit",
             "clipboard.remote-only","window.list","session.list","session.resume",
         ],
@@ -936,6 +1027,18 @@ pub async fn client(
         tokio::select! {
             biased;
             _ = stopping.changed() => return Ok(()),
+            notice = next_notice(&mut client.notices) => {
+                match notice {
+                    Notice::Exit => {
+                        client.send(&mut write,json!({"type":"session.exited"})).await?;
+                        return Ok(());
+                    }
+                    Notice::Replaced => return Ok(()),
+                    Notice::Input(allow) => {
+                        client.send(&mut write,json!({"type":"display.extension.input","allow_input":allow})).await?;
+                    }
+                }
+            },
             request=rx.recv(), if input_burst < 8 =>{
                 input_burst += 1;
                 let (value,received)=request.ok_or_else(||anyhow::anyhow!("connection closed"))??;
@@ -943,7 +1046,7 @@ pub async fn client(
                     paneferry_backend_windows::metrics::sample("input.dispatch_delay",received.elapsed());
                 }
                 let result=match request::parse(value){
-                    Ok(Request::LocalBinaryFrameEnable) => {
+                    Ok(Request::LocalBinaryFrameEnable) if !client.extension => {
                         // A failed partial write must terminate this stream.
                         client.enable_binary_frames(&mut write).await?;
                         continue;
@@ -1099,6 +1202,8 @@ mod geometry_tests {
             state: State::new("test".into(), true),
             system: Box::new(system),
             session: Some(("fixture".into(), target)),
+            notices: None,
+            extension: false,
             video: true,
             binary_frames: false,
             color: ColorMode::Full,
@@ -1289,6 +1394,8 @@ mod geometry_tests {
             state: State::new("test".into(), true),
             system: Box::new(system),
             session: Some(("session".into(), target)),
+            notices: None,
+            extension: false,
             video: true,
             binary_frames: false,
             color: Default::default(),

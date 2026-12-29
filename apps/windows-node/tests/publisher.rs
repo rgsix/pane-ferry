@@ -1,6 +1,9 @@
 //! Actual QUIC and RWP state machine, with a synthetic desktop (no OS capture claim).
 use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+#[path = "publisher/displays.rs"]
+mod displays;
+use paneferry_backend_windows::extension::{Backend, Display, Mode, Output};
 use paneferry_backend_windows::{
     Application, Geometry, Input, Placement, Rect, Target, VideoFrame, WindowSystem,
 };
@@ -26,6 +29,9 @@ use tokio::{
 struct Observed {
     input: Vec<Input>,
     attached: usize,
+    spare: bool,
+    modes: Vec<Mode>,
+    restored: usize,
     detached: usize,
     dead: bool,
     rect: Option<Rect>,
@@ -65,16 +71,69 @@ fn target() -> Target {
 }
 impl WindowSystem for Fixture {
     fn monitors(&mut self) -> Result<Vec<paneferry_backend_windows::Monitor>> {
-        Ok(vec![paneferry_backend_windows::Monitor {
+        let mut list = vec![paneferry_backend_windows::Monitor {
             id: "monitor-fixture".into(),
             name: "Fixture display".into(),
             width: 640,
             height: 480,
             primary: true,
-        }])
+        }];
+        if self.observed.lock().unwrap().spare {
+            list.push(paneferry_backend_windows::Monitor {
+                id: "monitor-vdd".into(),
+                name: "VDD".into(),
+                width: 640,
+                height: 480,
+                primary: false,
+            });
+        }
+        Ok(list)
+    }
+    fn outputs(&mut self) -> Result<Vec<Output>> {
+        self.monitors()?
+            .into_iter()
+            .map(|m| {
+                let bounds = Rect {
+                    x: if m.primary { 0 } else { -640 },
+                    y: 0,
+                    width: m.width,
+                    height: m.height,
+                };
+                Ok(Output {
+                    identity: m.id.clone(),
+                    target: self.monitor_target(&m.id)?,
+                    primary: m.primary,
+                    backend: if m.primary {
+                        Backend::Extended
+                    } else {
+                        Backend::Virtual
+                    },
+                    bounds,
+                    work: bounds,
+                    dpi: 192,
+                })
+            })
+            .collect()
+    }
+    fn activate_extension(&mut self, output: &Output, mode: Mode) -> Result<Display> {
+        ensure!(!output.primary, "primary selected");
+        self.observed.lock().unwrap().modes.push(mode);
+        let observed = self.observed.clone();
+        Ok(Display::new(
+            output.clone(),
+            Some(Box::new(move || observed.lock().unwrap().restored += 1)),
+        ))
+    }
+    fn extension_pointer(&mut self, output: &Output, input: Input) -> Result<()> {
+        self.check_output(output)?;
+        self.observed.lock().unwrap().input.push(input);
+        Ok(())
     }
     fn monitor_target(&mut self, id: &str) -> Result<Target> {
-        ensure!(id == "monitor-fixture", "desktop_monitor_unavailable");
+        ensure!(
+            self.monitors()?.iter().any(|m| m.id == id),
+            "desktop_monitor_unavailable"
+        );
         let mut t = target();
         t.id = id.into();
         t.monitor = Some(id.into());
@@ -333,6 +392,7 @@ fn config(root: &std::path::Path, name: &str, publisher: std::path::PathBuf) -> 
 #[tokio::test]
 async fn publisher_negotiates_per_connection_and_preserves_h264_and_rwp_sequence() {
     let root = tempfile::tempdir().unwrap();
+    paneferry_platform::storage::private_directory(root.path()).unwrap();
     let path = root.path().join("publisher.sock");
     let listener = ipc::bind(&path).unwrap();
     let state = paneferry_windows::State::new("fixture".into(), true);
@@ -422,6 +482,7 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
             std::env::temp_dir()
         })
         .unwrap();
+    paneferry_platform::storage::private_directory(root.path()).unwrap();
     let publisher = root.path().join("p.sock");
     let listener = ipc::bind(&publisher).unwrap();
     let source = Service::new(config(root.path(), "source", publisher.clone())).unwrap();
@@ -457,14 +518,15 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
     send(&mut info_out, json!({"type":"node.info"})).await;
     let info = read_value(&mut info_in).await;
     assert_eq!(info["display_extension_receive"], true);
-    assert_ne!(info["display_extension_source"], true);
+    assert_eq!(info["display_extension_source"], true);
+    assert!(info.get("isolation_enabled").is_none());
     drop((info_in, info_out));
     let display = paneferry_transport::display_extension_peer(&paneferry_transport::Target {
         socket: route.clone(),
     })
     .await
     .unwrap();
-    assert!(display.receive && !display.source && display.offer.is_none());
+    assert!(display.receive && display.source && display.offer.is_none());
     let (mut rd, mut wr) = handshake(connect(&route).await).await;
     send(&mut wr, json!({"type":"sharing.set","enabled":false})).await;
     // QUIC rejects local management and closes this connection.
@@ -800,6 +862,7 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
 #[tokio::test]
 async fn adaptive_notifications_are_opt_in_per_pipe_and_restore_is_session_scoped() {
     let root = tempfile::tempdir().unwrap();
+    paneferry_platform::storage::private_directory(root.path()).unwrap();
     let path = root.path().join("adaptive.sock");
     let listener = ipc::bind(&path).unwrap();
     let state = paneferry_windows::State::new("fixture".into(), true);

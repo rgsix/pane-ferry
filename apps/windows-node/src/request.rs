@@ -7,6 +7,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum Request {
+    #[serde(skip)]
+    Display(crate::extension::Command),
     #[serde(rename = "local.binary_frame.enable")]
     LocalBinaryFrameEnable,
     #[serde(rename = "audio.subscribe")]
@@ -138,6 +140,16 @@ pub fn parse(mut value: Value) -> Result<Request> {
     ensure!(value["version"] == 1, "invalid_request");
     let fields = value.as_object_mut().context("invalid_request")?;
     fields.remove("version");
+    if fields
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.starts_with("display.extension."))
+    {
+        ensure!(!fields.values().any(Value::is_null), "invalid_request");
+        return serde_json::from_value(value)
+            .map(Request::Display)
+            .map_err(|_| anyhow::anyhow!("invalid_request"));
+    }
     // Serde's internally tagged unit variants otherwise ignore extra fields.
     if fields.get("type").and_then(Value::as_str)
         == Some(paneferry_protocol::LOCAL_BINARY_FRAME_ENABLE)
