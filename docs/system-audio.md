@@ -2,9 +2,15 @@
 
 在桌面控制端「设备」页，打开某台设备下的「接收这台设备的系统声音」。默认关闭，按配对设备保存；开关即时生效，无需重连画面。接收所有应用播放的声音，不采集麦克风。音频属于设备，而不是某个应用窗口：多个接收窗口只播放一份；关闭画面后仍可收听，关闭声音开关、撤销配对或退出启动器可停止。
 
-发布端支持 Windows 和 Linux，播放端支持 Mac、Windows、Linux 和 Android。Linux GTK 工作台中，先选择设备，再开启「接收所选设备系统声音」。关闭设备全部画面不会关闭声音；撤销配对和退出程序会停止声音。
+发布端支持 macOS 13 及以上版本、Windows 和 Linux，播放端支持 Mac、Windows、Linux 和 Android。Linux GTK 工作台中，先选择设备，再开启「接收所选设备系统声音」。关闭设备全部画面不会关闭声音；撤销配对和退出程序会停止声音。
 
-Mac 更新后需完整运行 `apps/launcher/scripts/build-macos.sh`，并退出旧启动器后启动新包。Opus 原生依赖在各平台源码构建时需要 CMake 和 C/C++ 编译器；Mac 可使用 `brew install cmake`。Linux 运行时需要 `gstreamer1.0-tools`、Pulse GStreamer 插件（Ubuntu 的 `gstreamer1.0-plugins-good`）及 `pulseaudio-utils`，并有 PulseAudio 或 PipeWire Pulse 服务；`.deb` 会声明这些依赖。无需独立显卡。
+从源码更新 Mac 整包时，完整运行 `apps/launcher/scripts/build-macos.sh`，并退出旧启动器后启动新包。各平台构建 Rust 播放端的 Opus 依赖需要 CMake 和 C/C++ 编译器，Mac 可使用 `brew install cmake`。Mac 发布组件单独构建时使用系统自带的编码器。Linux 运行时需要 `gstreamer1.0-tools`、Pulse GStreamer 插件（Ubuntu 的 `gstreamer1.0-plugins-good`）及 `pulseaudio-utils`，并有 PulseAudio 或 PipeWire Pulse 服务；`.deb` 会声明这些依赖。无需独立显卡。
+
+## Mac 发布
+
+在源 Mac 开启「本机共享」，在「系统设置 → 隐私与安全性」中为共享组件 **PaneFerryNode.app** 授予屏幕录制权限。单独收听系统声音无需辅助功能权限、麦克风权限或虚拟音频驱动。旧版共享组件未声明 `audio.system.opus.v1` 时需要更新。配对设备可以单独订阅，即使只共享一个窗口，收听范围仍是整台 Mac 的系统输出。
+
+首个订阅启动独立的 ScreenCaptureKit 流，只注册系统音频输出，排除共享组件自身进程的声音。AudioToolbox 将音频编码为 48 kHz 双声道 Opus，每包 10 ms，目标码率 128 kbit/s。所有订阅共用一次采集和编码，各自确认收包。最后一个订阅断开时释放采集和编码资源。关闭共享、锁屏或失去录屏权限会中止订阅。
 
 ## Android 接收
 
@@ -24,14 +30,14 @@ Mac 更新后需完整运行 `apps/launcher/scripts/build-macos.sh`，并退出�
 
 ## 设计和边界
 
-- CPAL 0.16 在默认 **输出** 设备上创建 WASAPI loopback 输入流。没有默认输入设备/麦克风回退。多个订阅共享一个采集器及编码器，最后一个订阅结束即停止；默认输出设备变化或失效后重新建立订阅。
-- 采样转换为 48 kHz、双声道，10 ms 一包，Opus 目标 128 kbit/s、复杂度 5。处理常见浮点/整数格式、单声道/立体声和常见多声道下混。重采样保留分数相位，不逐包舍入。
-- 实时回调只访问预分配的无锁 PCM 队列；不做编码、网络 I/O 或阻塞等待。编码/解码分别在专用线程完成。播放由启动器按设备统一管理，不在各个 WindowHost 中创建。
+- Windows 通过 CPAL 0.16 在默认 **输出** 设备上创建 WASAPI loopback 输入流。没有默认输入设备/麦克风回退。多个订阅共享一个采集器及编码器，最后一个订阅结束即停止；默认输出设备变化或失效后重新建立订阅。
+- 采样转换为 48 kHz、双声道，10 ms 一包，Opus 目标 128 kbit/s。Windows 和 Linux 使用的 Rust 编码器将复杂度设为 5。处理常见浮点/整数格式、单声道/立体声和常见多声道下混。重采样保留分数相位，不逐包舍入。
+- Windows 采集回调只访问预分配的无锁 PCM 队列，编码和解码分别在专用线程完成。Mac 在独立串行采样队列上编码。桌面播放由启动器按设备统一管理，不在各个 WindowHost 中创建。
 - 使用已有双向配对认证的 QUIC 连接，在独立双向流上传输 `audio.subscribe` / `audio.format` / `audio.frame` / `audio.ack`。音频帧不会进入视频的关键帧、几何版本或媒体队列。第一版是可靠 QUIC 流，**不是** UDP 音频 datagram；丢包仍可能引起本流的队头阻塞。
 - 每条订阅最多 16 个未确认包；500 ms 无确认终止订阅。采集、编码包和播放队列均有上限；接收端用源时间戳与本地到达时间的差值丢弃相对积压超过 80 ms 的包，不要求两端系统时钟同步。桌面端播放预缓冲初始 40 ms，欠载时逐步增加，最多 80 ms，稳定播放后回落；同时至少容纳一次设备回调。PCM 队列上限 120 ms。播放设备变化或断线会自动重试，不影响视频订阅。
 - 集中到达的包填满接收队列时，只丢弃最旧数据，不再触发三秒重连。少量缺包使用 Opus 丢包补偿，不清空已解码的有效 PCM；已经欠载时只推进解码器状态，不补播已经过去的时间。长缺口不无限补偿。
 - 桌面播放端每五秒回传不包含声音内容的计数：欠载次数、丢弃包、缺包补偿、排队长度、输出回调大小和采样率。Windows 日志中的 `PF_AUDIO_CAPTURE`、`PF_AUDIO_SEND`、`PF_AUDIO_RECEIVE` 分别用于区分采集/编码、发送信用不足和接收播放欠载。
-- Windows 共享关闭后停止音频；未配对设备不能请求。旧发布端未声明能力时显示升级提示。默认关闭的设备不会创建采集订阅。
+- 关闭共享后停止音频，未配对设备不能请求。旧发布端未声明能力时显示升级提示。默认关闭的设备不会创建采集订阅。
 - 不包含麦克风、语音通话、按应用隔离音频、静音远端扬声器或严格的音画同步时钟。可靠流在持续丢包下的体验、Mac 实机延迟及音画偏差仍需实测，不承诺不占带宽或 CPU。
 
 ## 调研依据
@@ -44,6 +50,7 @@ UU 为闭源软件，没有验证到足够的官方音频实现说明。[非官�
 
 ## 验证
 
+- Mac 运行 `python3 tests/e2e/mac_publisher_boundaries.py`。合成 PCM 经原生 Opus 编解码检查每包采样数和左右声道信号，使用替代采集源和真实本机套接字验证授权、共享采集、流控与停止。测试不录制桌面声音，尚需在已授权的 Mac 上验证实际系统输出和跨设备收听。
 - `cargo test -p paneferry-audio`：Opus 10 ms 立体声往返、44.1/48/96 kHz 转换和跨包采样相位。
 - `cargo test -p paneferry-audio real_loopback -- --ignored --nocapture`：真实播放约一秒低音量测试音，回环采集并解码，检查非静音 PCM、共享采集和最后订阅关闭的资源释放。需 Windows 实机默认输出设备。
 - Windows 发布端测试：未确认包上限、恢复确认后继续发送、关闭共享终止订阅。

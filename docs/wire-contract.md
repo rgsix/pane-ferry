@@ -99,6 +99,14 @@ GNOME 50 原生 Wayland 使用合成器窗口身份、同 UID/进程启动时间
 
 `resolution_limited` 带 window_id 时只拒绝该窗口的尺寸请求，连接和当前画面继续保留；未带窗口号时表示现有原窗口超出采集范围，需要先缩小。`wayland_bridge_unavailable` / `wayland_bridge_failed` / `wayland_capture_unavailable` / `desktop_locked` 中止本次控制连接并明确提示，保留原进程与会话，不自动创建替代浏览器配置。限制与实测记录见[像素、缩放与 Wayland](window-resolution.md)。
 
+## 系统声音
+
+发布端在 `hello` 声明 `audio.system.opus.v1`。配对设备在独立的可靠双向流上完成握手后发送 `{"version":1,"type":"audio.subscribe"}`。已启用视频或附着会话的连接不能订阅音频。音频按设备订阅，使用独立的 `sequence`，不依赖视频的 `session_id` 或 `seq`。
+
+- 首个响应为 `{"version":1,"type":"audio.format","codec":"opus","sample_rate":48000,"channels":2,"frame_samples":480}`。Mac 未开启共享或缺少录屏权限时分别返回 `sharing_disabled`、`screen_recording_required`，采集或编码失败返回 `audio_unavailable`。
+- `audio.frame` 带严格递增的正整数 `sequence`、相对订阅起点的非负毫秒数 `timestamp_ms` 和 `data`。Mac 每条订阅从序号 1 开始，丢帧可产生序号间隙。`data` 使用标准 Base64 表示单个 Opus 包。每包最多 1275 字节，解码后每声道 480 个采样。发布端每秒发送 `audio.heartbeat`，没有音频帧时也维持心跳。
+- 订阅成功后客户端只发送 `audio.ack`，例如 `{"version":1,"type":"audio.ack","sequence":1}`，可附带 `playback` 统计对象。累计确认序号不得倒退或超过已发送序号。未确认包达到 16 个时跳过新包，采集后超过 60 ms 的包也会被丢弃。最早未确认包等待超过 500 ms 时结束该订阅。关闭共享或停止节点会断开所有订阅。
+
 ## 本机二进制帧
 
 `local.binary_frame.v1` 只对当前本机连接有效。发布器与源端网络组件、接收端网络组件与接收器各自协商，重连后重新协商。源端网络组件从发布器的 `hello.capabilities` 中移除该能力，接收端网络组件在发给本机接收器的 `hello.capabilities` 中添加一次。能力和以下两条握手消息都不进入 QUIC，不占 RWN/2 控制水位或 RWP/1 的 `seq`。
