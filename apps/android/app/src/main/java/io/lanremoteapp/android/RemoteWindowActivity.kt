@@ -4,27 +4,25 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
 import android.view.KeyEvent
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -114,123 +112,139 @@ internal class RemoteWindowActivity : SessionActivity() {
             AndroidView(factory = { controls }, modifier = Modifier.fillMaxSize()) { view ->
                 view.bind(state, area, gesture, rate, toggle) { transform = it }
             }
-            if (id != null) key(state.current?.lifetime) { AdaptiveHint(state.adaptive.states[id], ready, change) }
-            AudioBanners(Modifier.align(Alignment.BottomStart).padding(8.dp).widthIn(max = 380.dp),
-                exceptPeer = session.windowPeer?.id?.takeIf { state.systemAudio })
-            FloatingControls(state, expanded, toggle, transform.zoom > 1.05f, { transform = ZoomState() },
-                mode = {
-                    GestureMenu(gesture) {
-                        controls.releaseInput()
-                        gesture = it
-                        session.gestureMode = it
-                    }
-                },
-                layout = { if (id != null && viewport != null) LayoutMenu(state.adaptive, id, ready, change) },
-                preferences = { if (gesture == GestureMode.TRACKPAD) Sensitivity(rate) { rate = it } })
-        }
-    }
-
-    @Composable
-    private fun BoxScope.FloatingControls(
-        state: RemoteState,
-        expanded: Boolean,
-        toggle: () -> Unit,
-        zoomed: Boolean,
-        resetZoom: () -> Unit,
-        mode: @Composable () -> Unit,
-        layout: @Composable () -> Unit,
-        preferences: @Composable () -> Unit,
-    ) {
-        var landscape by remember { mutableStateOf(requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) }
-        val top = if (state.message == null && state.notice == null) 8.dp else 64.dp
-        Surface(Modifier.align(Alignment.TopEnd).padding(top = top, end = 8.dp, start = 8.dp).widthIn(max = 760.dp),
-            shape = RoundedCornerShape(24.dp), color = if (expanded) Color(0xEB17292F) else Color(0xB517292F),
-            contentColor = Color.White) {
+            val audio by application.systemAudio.sources.collectAsStateWithLifecycle()
+            val peer = session.windowPeer
+            val source = audio.firstOrNull { it.id == peer?.id }
+            val zoomed = transform.zoom > 1.05f
+            val resetZoom = { transform = ZoomState() }
             if (!expanded) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(toggle, contentPadding = PaddingValues(horizontal = 14.dp)) {
-                        val status = if (state.canInput) Color(0xFF69E1BE) else Color(0xFFFFC470)
-                        Box(Modifier.size(7.dp).background(status, CircleShape))
-                        Spacer(Modifier.width(7.dp))
-                        state.isolationBadge?.let {
-                            IsolationBadge(it)
-                            Spacer(Modifier.width(7.dp))
-                        }
-                        Text("操控", color = Color.White)
-                    }
-                    session.windowPeer?.let { ComputerAudioButton(it, state.systemAudio) }
-                    if (zoomed) FilledTonalButton(resetZoom, Modifier.padding(end = 5.dp).width(48.dp),
-                        contentPadding = PaddingValues(0.dp)) { Text("1×") }
+                Column(Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(8.dp).widthIn(max = 480.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (id != null) key(state.current?.lifetime) { AdaptiveHint(state.adaptive.states[id], ready, change) }
+                    AudioBanners(exceptPeer = peer?.id?.takeIf { state.systemAudio })
                 }
+                FloatingHandle(state, source, zoomed, toggle, resetZoom)
             } else {
-                var more by rememberSaveable { mutableStateOf(false) }
-                Column(Modifier.padding(horizontal = 4.dp)) {
-                    state.isolationBadge?.let { label ->
-                        Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            IsolationBadge(label)
-                            if (state.showActivation) {
-                                Text("菜单、输入法或复制无响应时，可临时切到 Mac 前台。",
-                                    Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                                FilledTonalButton({ session.activate(state) }, enabled = state.canInput,
-                                    contentPadding = PaddingValues(horizontal = 12.dp)) {
-                                    Text("临时激活")
-                                }
-                            }
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(toggle) { Text("收起") }
-                        session.windowPeer?.let { ComputerAudioButton(it, state.systemAudio) }
-                        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            mode()
-                            layout()
-                            TextButton({
-                                landscape = !landscape
-                                requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                                    else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                            }) { Text(if (landscape) "竖屏" else "横屏") }
-                            TextButton(controls::keyboard, enabled = state.canInput) { Text("键盘") }
-                            if (zoomed) TextButton(resetZoom) { Text("复位缩放") }
-                            WindowPicker(state) { id ->
-                                controls.releaseInput()
-                                session.select(id)
-                            }
-                            FilterChip(more, { more = !more }, { Text("键鼠/剪贴板") })
-                        }
-                        TextButton(::leave) { Text("断开", color = MaterialTheme.colorScheme.error) }
-                    }
-                    if (more) {
-                        Row(Modifier.horizontalScroll(rememberScrollState()),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            modifiers.forEach { (name, code) ->
-                                FilterChip(code in controls.sticky, { controls.toggle(code) },
-                                    { Text(name) }, enabled = state.canInput)
-                            }
-                            shortcuts.forEach { (name, code) ->
-                                TextButton({ controls.tap(code) }, enabled = state.canInput,
-                                    contentPadding = PaddingValues(horizontal = 10.dp)) { Text(name) }
-                            }
-                            preferences()
-                            ClipboardButtons(state)
-                        }
-                    }
+                val dismiss = { expanded = false }
+                ControlSheet(state, zoomed, resetZoom, dismiss,
+                    activate = { session.activate(state); dismiss() }, disconnect = ::leave) {
+                    AudioBanners(exceptPeer = peer?.id?.takeIf { state.systemAudio })
+                    ControlActions(
+                        state, source, gesture, rate,
+                        selectGesture = {
+                            controls.releaseInput()
+                            gesture = it
+                            session.gestureMode = it
+                        },
+                        sensitivity = { rate = it },
+                        keyboardVisible = ime.getBottom(density) > 0,
+                        ready = ready && viewport != null,
+                        change = change, dismiss = dismiss,
+                    )
                 }
             }
         }
     }
 
     @Composable
-    private fun ClipboardButtons(state: RemoteState) {
+    private fun ControlActions(
+        state: RemoteState,
+        source: AudioSource?,
+        gesture: GestureMode,
+        rate: Float,
+        selectGesture: (GestureMode) -> Unit,
+        sensitivity: (Float) -> Unit,
+        keyboardVisible: Boolean,
+        ready: Boolean,
+        change: (AdaptiveAction) -> Unit,
+        dismiss: () -> Unit,
+    ) {
+        var group by remember { mutableStateOf<ControlGroup?>(null) }
+        fun toggle(target: ControlGroup) {
+            group = if (group == target) null else target
+        }
+        val id = state.adaptiveId
+        val peer = session.windowPeer
+        val canChooseWindow = state.windows.size > 1 || state.current?.visible == false
+        val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ControlTile(UiIcons.Keyboard, "键盘", active = keyboardVisible, enabled = state.canInput) {
+                dismiss()
+                if (keyboardVisible) WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
+                else controls.keyboard()
+            }
+            ControlTile(if (gesture == GestureMode.TRACKPAD) UiIcons.Mouse else UiIcons.Touch,
+                "手势模式", gesture.title, active = group == ControlGroup.Gestures) {
+                toggle(ControlGroup.Gestures)
+            }
+            ControlTile(UiIcons.Rotate, if (landscape) "竖屏" else "横屏") {
+                requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+        }
+        if ((state.systemAudio && peer != null) || id != null || canChooseWindow) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (state.systemAudio && peer != null) {
+                    ControlTile(if (source == null) UiIcons.VolumeOff else UiIcons.VolumeUp,
+                        "电脑声音", source?.statusLabel ?: "已关闭", active = source != null) {
+                        if (source != null) application.systemAudio.stop(peer.id)
+                        else application.systemAudio.enable(peer.id, peer.name, state.systemAudio)
+                    }
+                }
+                if (id != null) {
+                    ControlTile(UiIcons.Fit, "显示适配", state.adaptive.description(id),
+                        active = group == ControlGroup.Layout || state.adaptive.enabledFor(id), enabled = ready) {
+                        toggle(ControlGroup.Layout)
+                    }
+                }
+                if (canChooseWindow) {
+                    ControlTile(UiIcons.Windows, "切换窗口", "${state.windows.size} 个窗口", active = group == ControlGroup.Windows) {
+                        toggle(ControlGroup.Windows)
+                    }
+                }
+            }
+        }
+        when (group) {
+            ControlGroup.Gestures -> ExpandedGroup(ControlGroup.Gestures) {
+                GestureOptions(gesture, selectGesture, rate, sensitivity)
+            }
+            ControlGroup.Layout -> if (id != null) ExpandedGroup(ControlGroup.Layout) {
+                LayoutOptions(state.adaptive, id, ready, change)
+            }
+            ControlGroup.Windows -> if (canChooseWindow) ExpandedGroup(ControlGroup.Windows) {
+                WindowOptions(state) {
+                    controls.releaseInput()
+                    session.select(it)
+                    dismiss()
+                }
+            }
+            else -> Unit
+        }
+        val keys = group == ControlGroup.Keys
+        Surface({ toggle(ControlGroup.Keys) }, shape = RoundedCornerShape(14.dp), color = PaneDark.surfaceContainerHigh) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(UiIcons.Paste, null, Modifier.size(19.dp))
+                Text("快捷键与剪贴板", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                if (controls.sticky.isNotEmpty()) Text("已按下 ${controls.sticky.size} 键", color = PaneDark.primary,
+                    style = MaterialTheme.typography.labelSmall)
+                Icon(UiIcons.ExpandMore, if (keys) "收起" else "展开", Modifier.rotate(if (keys) 180f else 0f))
+            }
+        }
+        if (keys) ExpandedGroup(ControlGroup.Keys) {
+            KeyboardShortcuts(controls, state.canInput)
+            if (state.connected && state.remoteOnly) Muted("仅限远端剪贴板")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ClipboardButtons(state)
+            }
+        }
+    }
+
+    @Composable
+    private fun RowScope.ClipboardButtons(state: RemoteState) {
         var copying by remember { mutableStateOf(false) }
         val scope = rememberCoroutineScope()
-        if (state.connected && state.remoteOnly) {
-            Text("仅限远端剪贴板", style = MaterialTheme.typography.labelMedium)
-        }
-        TextButton({
+        FilledTonalButton({
             scope.launch {
                 copying = true
                 try {
@@ -252,8 +266,10 @@ internal class RemoteWindowActivity : SessionActivity() {
                     copying = false
                 }
             }
-        }, enabled = state.canCopy && !copying) { Text(if (copying) "复制中…" else "复制") }
-        TextButton({
+        }, Modifier.weight(1f), enabled = state.canCopy && !copying) {
+            ActionLabel(UiIcons.Copy, if (copying) "复制中…" else "复制")
+        }
+        FilledTonalButton({
             session.paste {
                 try {
                     val clip = getSystemService(ClipboardManager::class.java)?.primaryClip
@@ -262,7 +278,7 @@ internal class RemoteWindowActivity : SessionActivity() {
                     null
                 }
             }
-        }, enabled = state.canCopy) { Text("粘贴") }
+        }, Modifier.weight(1f), enabled = state.canCopy) { ActionLabel(UiIcons.Paste, "粘贴") }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent) =
@@ -283,96 +299,7 @@ internal class RemoteWindowActivity : SessionActivity() {
 }
 
 @Composable
-private fun GestureMenu(gesture: GestureMode, select: (GestureMode) -> Unit) {
-    var show by remember { mutableStateOf(false) }
-    Box {
-        FilterChip(show, { show = true }, { Text(gesture.label) })
-        DropdownMenu(show, { show = false }) {
-            GestureMode.entries.forEach { mode ->
-                DropdownMenuItem(text = { Text(if (mode == gesture) "✓ ${mode.label}" else mode.label) },
-                    onClick = {
-                        show = false
-                        if (mode != gesture) select(mode)
-                    })
-            }
-        }
-    }
-}
-
-@Composable
-private fun Sensitivity(rate: Float, set: (Float) -> Unit) {
-    var show by remember { mutableStateOf(false) }
-    Box {
-        TextButton({ show = true }) { Text("灵敏度 ${rate}×") }
-        DropdownMenu(show, { show = false }) {
-            listOf(0.5f, 0.75f, 1f, 1.5f, 2f, 2.5f).forEach { value ->
-                DropdownMenuItem(text = { Text("${value}×") }, onClick = { set(value); show = false })
-            }
-        }
-    }
-}
-
-@Composable
-private fun WindowPicker(state: RemoteState, select: (Long) -> Unit) {
-    if (state.windows.size < 2 && state.current?.visible != false) return
-    var show by remember { mutableStateOf(false) }
-    Box {
-        TextButton({ show = true }) { Text("窗口 · ${state.windows.size}") }
-        DropdownMenu(show, { show = false }) {
-            state.windows.forEach { window ->
-                DropdownMenuItem(onClick = { show = false; select(window.id) },
-                    text = {
-                        val prefix = if (!window.visible) "恢复 · " else if (state.selected == window.id) "✓ " else ""
-                        Text(prefix + window.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    })
-            }
-        }
-    }
-}
-
-@Composable
-private fun LayoutMenu(layout: AdaptiveWindows, id: Long, ready: Boolean, change: (AdaptiveAction) -> Unit) {
-    var show by remember(id) { mutableStateOf(false) }
-    val adaptive = layout.enabledFor(id)
-    val status = layout.states[id]
-    val label = when {
-        !adaptive -> "保持原尺寸"
-        status == AdaptiveStatus.PAUSED -> "自适应已暂停"
-        status == AdaptiveStatus.FULLSCREEN -> "原生全屏"
-        else -> "手机自适应 · ${layout.preset.percent}%"
-    }
-    fun choose(action: AdaptiveAction) {
-        show = false
-        change(action)
-    }
-    Box {
-        TextButton({ show = true }, enabled = ready) { Text(label) }
-        DropdownMenu(show, { show = false }) {
-            DropdownMenuItem(text = { Text(if (adaptive) "✓ 手机自适应" else "手机自适应") },
-                enabled = !adaptive, onClick = { choose(AdaptiveAction.Enable) })
-            DropdownMenuItem(text = { Text(if (adaptive) "保持原尺寸" else "✓ 保持原尺寸") },
-                enabled = adaptive, onClick = { choose(AdaptiveAction.Restore) })
-            if (adaptive) {
-                HorizontalDivider()
-                if (layout.canResize(id)) {
-                    Text("视野密度", Modifier.padding(16.dp, 8.dp), style = MaterialTheme.typography.labelMedium)
-                    FieldDensity.entries.forEach { preset ->
-                        val selected = preset == layout.preset
-                        DropdownMenuItem(text = {
-                            Text((if (selected) "✓ " else "") + "${preset.percent}% · ${preset.label}")
-                        }, enabled = !selected, onClick = { choose(AdaptiveAction.Density(preset)) })
-                    }
-                } else if (status == AdaptiveStatus.PAUSED) {
-                    DropdownMenuItem(text = { Text("重新适配") }, onClick = { choose(AdaptiveAction.Refit) })
-                }
-                DropdownMenuItem(text = { Text("还原电脑窗口") }, onClick = { choose(AdaptiveAction.Restore) })
-            }
-        }
-    }
-}
-
-@Composable
-private fun BoxScope.AdaptiveHint(status: AdaptiveStatus?, ready: Boolean, change: (AdaptiveAction) -> Unit) {
+private fun AdaptiveHint(status: AdaptiveStatus?, ready: Boolean, change: (AdaptiveAction) -> Unit) {
     val paused = status == AdaptiveStatus.PAUSED
     if (!paused && status != AdaptiveStatus.FULLSCREEN) return
     var shown by remember(status) { mutableStateOf(true) }
@@ -383,8 +310,8 @@ private fun BoxScope.AdaptiveHint(status: AdaptiveStatus?, ready: Boolean, chang
         }
     }
     if (!shown) return
-    Surface(Modifier.align(Alignment.BottomCenter).padding(12.dp).widthIn(max = 480.dp),
-        shape = RoundedCornerShape(20.dp), color = Color(0xE617292F), contentColor = Color.White) {
+    Surface(Modifier.widthIn(max = 480.dp), border = FloatingBorder,
+        shape = RoundedCornerShape(20.dp), color = FloatingNavy, contentColor = Color.White) {
         Row(Modifier.padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(if (paused) "电脑端已手动调整窗口，已暂停自适应" else "该窗口在电脑上处于原生全屏，保持原样显示",
                 Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium)

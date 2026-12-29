@@ -102,7 +102,7 @@ internal fun VideoStage(
         val text = state.notice ?: state.message
         if (text != null) {
             Surface(Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(12.dp),
-                shape = RoundedCornerShape(20.dp), color = Color(0xD5223035), contentColor = Color.White) {
+                shape = RoundedCornerShape(20.dp), color = FloatingNavy, border = FloatingBorder, contentColor = PaneDark.onSurface) {
                 Text(text, Modifier.padding(16.dp, 9.dp))
             }
         }
