@@ -1782,7 +1782,9 @@ mod tests {
         }
         for kind in [
             "display.extension.offer",
+            "display.extension.input",
             "display.extension.stop",
+            "display.extension.shutdown",
             "display.extension.local",
         ] {
             assert!(!allowed_request(&json!({"version":1,"type":kind})));

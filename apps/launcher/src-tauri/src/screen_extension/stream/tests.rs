@@ -469,11 +469,12 @@ async fn offline_exit_frees_window_but_retries_the_same_attachment_and_filters_o
         source: true,
         offer: Some(OFFER.into()),
         pending_ms: Some(8000),
+        allow_input: Some(true),
     };
     slot.filter_offer("b", &mut remote);
     assert_eq!(remote.offer.as_deref(), Some(OFFER));
     slot.filter_offer("a", &mut remote);
-    assert!(remote.offer.is_none() && remote.pending_ms.is_none());
+    assert!(remote.offer.is_none() && remote.pending_ms.is_none() && remote.allow_input.is_none());
     assert!(remote.source && remote.receive);
     assert!(slot.reserve("a", OFFER, route.clone()).is_err());
     let (other, _) = slot.reserve("b", OFFER, route.clone()).unwrap().unwrap();

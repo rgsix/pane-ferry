@@ -49,6 +49,7 @@ impl Slot {
         {
             remote.offer = None;
             remote.pending_ms = None;
+            remote.allow_input = None;
         }
     }
 

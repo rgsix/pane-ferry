@@ -351,6 +351,9 @@ pub struct DisplayExtensionPeer {
     /// Remaining lifetime from the source's monotonic clock, when supported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_ms: Option<u32>,
+    /// Only the source can change this grant. Legacy sources omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_input: Option<bool>,
 }
 
 pub async fn display_extension_peer(endpoint: &Target) -> Result<DisplayExtensionPeer, Error> {
@@ -709,7 +712,8 @@ mod unified_transport_tests {
                 caps.push("display.extension.receive.v1");
             }
             let hello = json!({"version":1, "type":"hello", "capabilities":caps});
-            let status = json!({"version":1, "type":"display.extension.status", "offer":offer, "pending_ms":82000});
+            let status = json!({"version":1, "type":"display.extension.status", "offer":offer,
+                                "pending_ms":82000, "allow_input":receive});
             let replies = format!("{hello}\n{status}\n");
             let mut sent = Vec::new();
             let result = exchange(
@@ -724,6 +728,7 @@ mod unified_transport_tests {
             assert_eq!((peer.source, peer.receive), (source, receive));
             assert_eq!(peer.offer.as_deref(), source.then_some(offer.as_str()));
             assert_eq!(peer.pending_ms, source.then_some(82000));
+            assert_eq!(peer.allow_input, source.then_some(receive));
             let requests: Vec<Value> = serde_json::Deserializer::from_slice(&sent)
                 .into_iter()
                 .collect::<Result<_, _>>()
@@ -740,8 +745,11 @@ mod unified_transport_tests {
         let status =
             json!({"source":true,"receive":false,"offer":uuid::Uuid::new_v4().to_string()});
         let peer: DisplayExtensionPeer = serde_json::from_value(status.clone()).unwrap();
-        assert!(peer.pending_ms.is_none());
+        assert!(peer.pending_ms.is_none() && peer.allow_input.is_none());
         assert_eq!(serde_json::to_value(peer).unwrap(), status);
+        let mut invalid = status;
+        invalid["allow_input"] = json!(1);
+        assert!(serde_json::from_value::<DisplayExtensionPeer>(invalid).is_err());
     }
     #[tokio::test]
     async fn window_catalog_preserves_source_scene_capability_and_defaults_legacy_to_false() {
