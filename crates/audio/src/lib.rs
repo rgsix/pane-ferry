@@ -6,6 +6,7 @@ pub const RATE: u32 = 48_000;
 pub const SAMPLES: usize = 480;
 pub const MAX_PACKET: usize = 1275;
 pub const CAPABILITY: &str = "audio.system.opus.v1";
+pub const TAKEOVER_CAPABILITY: &str = "audio.takeover.v1";
 mod playback;
 pub use playback::{Decoder, Prebuffer};
 

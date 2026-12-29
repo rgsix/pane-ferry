@@ -103,9 +103,19 @@ GNOME 50 原生 Wayland 使用合成器窗口身份、同 UID/进程启动时间
 
 发布端在 `hello` 声明 `audio.system.opus.v1`。配对设备在独立的可靠双向流上完成握手后发送 `{"version":1,"type":"audio.subscribe"}`。已启用视频或附着会话的连接不能订阅音频。音频按设备订阅，使用独立的 `sequence`，不依赖视频的 `session_id` 或 `seq`。
 
-- 首个响应为 `{"version":1,"type":"audio.format","codec":"opus","sample_rate":48000,"channels":2,"frame_samples":480}`。Mac 未开启共享或缺少录屏权限时分别返回 `sharing_disabled`、`screen_recording_required`，采集或编码失败返回 `audio_unavailable`。
+- 首个成功响应为 `{"version":1,"type":"audio.format","codec":"opus","sample_rate":48000,"channels":2,"frame_samples":480,"mode":"listen","takeover_supported":true}`。旧发布端可省略最后两个字段，按 `listen`、不支持接管处理。Mac 未开启共享或缺少录屏权限时分别返回 `sharing_disabled`、`screen_recording_required`，采集或编码失败返回 `audio_unavailable`。
 - `audio.frame` 带严格递增的正整数 `sequence`、相对订阅起点的非负毫秒数 `timestamp_ms` 和 `data`。Mac 每条订阅从序号 1 开始，丢帧可产生序号间隙。`data` 使用标准 Base64 表示单个 Opus 包。每包最多 1275 字节，解码后每声道 480 个采样。发布端每秒发送 `audio.heartbeat`，没有音频帧时也维持心跳。
-- 订阅成功后客户端只发送 `audio.ack`，例如 `{"version":1,"type":"audio.ack","sequence":1}`，可附带 `playback` 统计对象。累计确认序号不得倒退或超过已发送序号。未确认包达到 16 个时跳过新包，采集后超过 60 ms 的包也会被丢弃。最早未确认包等待超过 500 ms 时结束该订阅。关闭共享或停止节点会断开所有订阅。
+- 订阅成功后客户端发送 `audio.ack`，例如 `{"version":1,"type":"audio.ack","sequence":1}`，可附带 `playback` 统计对象。累计确认序号不得倒退或超过已发送序号。未确认包达到 16 个时跳过新包，采集后超过 60 ms 的包也会被丢弃。最早未确认包等待超过 500 ms 时结束该订阅。关闭共享或停止节点会断开所有订阅。
+
+### 系统声音接管
+
+Mac 和 Linux 在 `hello.capabilities` 额外声明 `audio.takeover.v1`。缺少此能力时客户端使用无参数的旧版订阅，禁止发送切换请求。共享开启时任一已配对设备可直接请求接管，无额外开关。同一主机只允许一条订阅接管，其余订阅可同时收听。
+
+- `{"version":1,"type":"audio.subscribe","mode":"takeover"}` 的 `mode` 可省略，默认 `"listen"`。仅接受 `"listen"` 或 `"takeover"`，其他值（含 null）返回 `invalid_request`。`audio.format.mode` 是实际授予的模式。`takeover_supported` 表示输出支持接管，不表示当前空闲。
+- 订阅后可在原流发送 `{"version":1,"type":"audio.mode","mode":"listen"}`，模式必填、取值同上。切换保留音频序号、确认窗口和解码器，不重新发送格式。
+- 切换结果或主机主动让出通过 `{"version":1,"type":"audio.state","mode":"listen","reason":"local_override"}` 推送。成功切换时 `reason` 为 JSON null。已有持有者为 `busy`，无法静音或路由为 `unsupported`，本机手动恢复声音或切换输出为 `local_override`，本机收回为 `reclaimed`。这四种情况下保持 `listen` 和原流，首次请求未获准时先发 `audio.format` 再发 `audio.state`。接收端以主机状态为准，不自动抢回。
+- 本机管理入口（Mac 的 `management.sock`、Linux 的私有 `agent.sock`）接受 `{"version":1,"type":"audio.reclaim"}`，恢复后返回更新的 `node.info` 或 `{"version":1,"type":"audio.reclaimed","active":false}`。QUIC 请求白名单排除此命令。`node.info` 包含布尔值 `audio_takeover_active` 和 `audio_takeover_supported`。
+- 退出接管、断开、确认超时、关闭共享或停止主机服务时恢复原输出。切换前原子写入私有 `audio_takeover_restore.json`（0600），异常退出后由下次启动恢复。保留原有静音和用户新选择的输出。
 
 ## 本机二进制帧
 

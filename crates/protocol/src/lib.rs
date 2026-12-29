@@ -18,6 +18,14 @@ pub const DEFAULT_VIDEO_FPS: u8 = 60;
 pub const MAX_VIDEO_FPS: u8 = 90;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum AudioMode {
+    #[default]
+    Listen,
+    Takeover,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VideoActivity {
     #[default]
     Foreground,

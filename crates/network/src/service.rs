@@ -1767,6 +1767,7 @@ fn allowed_request(value: &Value) -> bool {
                     | "display.extension.attach"
                     | "display.extension.release"
                     | "audio.subscribe"
+                    | "audio.mode"
                     | "audio.ack"
                     | "node.info"
                     | "app.list"
@@ -2260,6 +2261,37 @@ mod tests {
 
             // A peer bypassing receive_route still cannot negotiate with the publisher.
             Packet::new(local_handshake(LOCAL_BINARY_FRAME_ENABLE), 0)?.write(&mut requests).await?;
+            assert_eq!(publishing.await?.unwrap_err().to_string(), "request not allowed");
+            assert!(framing::line(&mut local).await.is_err());
+            Ok(())
+        }).await?
+    }
+
+    #[tokio::test]
+    async fn audio_mode_is_forwarded_but_reclaim_never_reaches_the_publisher() -> Result<()> {
+        let (_root, source) = test_service();
+        let (_remote_root, remote) = test_service();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let PublisherFixture {
+                client: _client,
+                mut requests,
+                mut responses,
+                fixture,
+                publishing,
+            } = publisher_fixture(&source, &remote).await;
+            let mut local = BufReader::new(fixture);
+            assert_eq!(framing::line(&mut local).await?["type"], "hello");
+            let hello = json!({"version":1,"type":"hello","capabilities":["audio.system.opus.v1","audio.takeover.v1"]});
+            framing::json(local.get_mut(), &hello).await?;
+            assert_eq!(Packet::read(&mut responses).await?.value(), &hello);
+            for kind in ["audio.subscribe", "audio.mode"] {
+                let message = json!({"version":1,"type":kind,"mode":"takeover"});
+                Packet::new(message.clone(), 0)?.write(&mut requests).await?;
+                assert_eq!(framing::line(&mut local).await?, message);
+            }
+            Packet::new(json!({"version":1,"type":"audio.reclaim"}), 0)?
+                .write(&mut requests)
+                .await?;
             assert_eq!(publishing.await?.unwrap_err().to_string(), "request not allowed");
             assert!(framing::line(&mut local).await.is_err());
             Ok(())
