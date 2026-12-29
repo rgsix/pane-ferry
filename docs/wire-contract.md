@@ -127,10 +127,30 @@ Windows 发布器继续使用 RWP/1 与 RWN/2，hello 声明 `platform.windows`�
 
 等待接受期间，`display.extension.status` 可随 `offer` 返回 `pending_ms`，表示源端单调时钟计算的剩余毫秒数，初始值为 120000。只有目标设备及源端对应的本地查询能读到该值。重复查询或重复发起同一有效邀请不会续期。旧版未返回该字段时，接收端仍可按原流程接受邀请。源端在查询、发起和接入时检查期限，过期后重发会生成新邀请。
 
-接入成功返回 `session.snapshot`，其 `mode` 为 `extension`，只包含该会话新建的一个显示输出。画面沿用可靠 QUIC 媒体流、几何版本及关键帧恢复。副屏会话只显示画面，由源端键鼠操作。显示端用 `display.extension.release {offer}` 结束，源端也可以从本机管理接口停止。过期邀请和恢复超时均释放资源。
+接入成功返回 `session.snapshot`，其 `mode` 为 `extension`，只包含该会话新建的一个显示输出。画面沿用可靠 QUIC 媒体流、几何版本及关键帧恢复。副屏默认只显示画面，由源端键鼠操作。显示端用 `display.extension.release {offer}` 结束，源端也可以从本机管理接口停止。过期邀请和恢复超时均释放资源。
+
+### 分辨率与 HiDPI
+
+源端在 RWP `hello` 声明 `display.extension.mode.v1` 后，显示端可在 `display.extension.attach` 中分别附加 `width`、`height`（期望的物理像素，正整数）及 `scale`（整数 1 或 2）。缺省值依次为 1920、1080、1。旧源端仍只发送原有字段。布尔值、浮点数、字符串、null、非正数、非法缩放值和未知字段均返回 `invalid_request`，重连时也要校验。
+
+源端按比例缩放，物理宽高向下对齐到偶数。宽度上限 3840，高度上限 2160，沿用 RWP 单帧 8,000,000 像素预算。1× 最小 640×360，2× 最小 1280×720（竖屏 720×1280）。极端比例无法同时满足上下限时，将短边限制在对应下限。2× 使用一半宽高的逻辑桌面。系统不支持 HiDPI 或应用设置失败时保留物理尺寸并回退到 1×。同一邀请重连复用已创建的显示器及模式，变更尺寸需要重新邀请。
+
+以每次快照的 `windows[0]` 为准。其 `window_id` 固定为 1，`width`、`height` 为实际编码像素，`scale` 为生效的 1 或 2，`logical_width`、`logical_height` 分别为物理尺寸除以 `scale`。`input_enabled` 为触控授权布尔值。旧源端缺少新字段时按 1×、逻辑尺寸等于编码尺寸、触控关闭处理。本机 `display.extension.local` 在显示器就绪后也返回这五个尺寸和缩放字段。
+
+### 可选触控
+
+源端在 RWP `hello` 声明 `display.extension.touch.v1`。仅源端本机管理接口接受 `display.extension.offer {peer_id,allow_input?}` 和 `display.extension.input {peer_id,offer,allow_input}`。`allow_input` 必须是布尔值，新邀请默认 false，重复发起同一邀请不改变授权。后者只修改匹配设备与有效邀请的授权，等待接受、运行及等待重连时均可使用。启用需要 Mac 已解锁并已授予辅助功能权限，失败不改变纯显会话。远端不能发送管理命令或在接入时指定权限。
+
+`display.extension.local` 和 `display.extension.query` 返回的 `display.extension.status` 包含 `allow_input`，无对应邀请或旧端缺少该字段时按 false 处理。快照后，授权变化时源端向当前连接推送 `{"version":1,"type":"display.extension.input","session_id":"…","seq":42,"allow_input":false}`，沿用该连接递增的序号。显示端以快照和后续事件更新触控状态。为兼容只接受视频帧的旧接收器，完全省略三个模式字段的旧格式接入不接收新增事件。支持通知的显示端在两项能力均可用时至少发送 `scale:1`（请求 2× 时发送 2），即使使用默认分辨率。
+
+例如，已协商重连的显示端可发送 `{"version":1,"type":"display.extension.attach","offer":"…","receiver_id":"…","attempt":1,"width":2560,"height":1600,"scale":2}`。若生效为 2×，逻辑桌面是 1280×800，画面中心仍发送 `{"version":1,"type":"input.pointer","window_id":1,"x":1280,"y":800,"button":1,"pressed":true}`，松开时发送对应的 `pressed:false`。
+
+只允许当前接收连接在已授权、未锁屏且仍有辅助功能权限时发送 `input.pointer`。`window_id` 必须是整数 1，`x,y` 是左上角为原点的整数编码像素坐标，`pressed` 为布尔值。整数按钮 0 表示移动或拖拽，1/2/3 对应左/中/右键，4/5/6/7 对应上/下/左/右滚动（仅按下生效）。源端映射到当前虚拟屏的 `CGDisplayBounds` 并钳位在 `[minX,maxX-1] × [minY,maxY-1]` 内。断连、替换连接、关闭触控或结束会话时释放按键。拒绝未授权输入、键盘、文字、剪贴板和窗口控制（`input_unsupported` 或 `invalid_request`）。辅助功能权限不足返回 `accessibility_required`，锁屏返回 `desktop_locked`。
+
+### 重连与反馈
 
 源端声明 `display.extension.resume.v1` 时，显示端在接受邀请时生成仅保存在内存中的随机 UUID `receiver_id`，每次 `attach` 都附带该标识和严格递增的正整数 `attempt`。首次接入后，即使旧 QUIC 连接尚未超时，源端也允许同一配对设备、同一邀请、同一接收器以更大的序号重新接入。源端先停止旧采集并关闭旧连接，保留原虚拟显示器，再从新关键帧开始传输。旧连接的延迟断开不会释放新连接。`release` 同样携带该接收器标识。设备身份仍由网络组件验证，接收器标识不授予额外权限。
 
 未协商此能力时沿用原有的接入和释放格式。尚未断开的旧版连接保持独占。新显示端在已收到画面后与旧版源端失联时，预留最长约 35 秒的重试窗口，以覆盖旧 QUIC 连接的 30 秒空闲超时。源端确认过期或会话结束时停止重试。
 
-源端同时声明 `video.qos` 与 `display.extension.feedback.v1` 时，显示端可在 `video.enable` 中请求 `feedback:true`。显示端完成绘制后，在本次接入的连接上发送 `video.feedback {frame_id}`。连续绘制时允许合并为最近一次已绘制的帧号。源端只确认该连接已发送且尚未确认的帧，在编码前合并积压的原始画面。只有 `video.qos` 的旧源端仍按原流程接收扩展请求，副屏不发送反馈。副屏接入不授予任何输入权限。
+源端同时声明 `video.qos` 与 `display.extension.feedback.v1` 时，显示端可在 `video.enable` 中请求 `feedback:true`。显示端完成绘制后，在本次接入的连接上发送 `video.feedback {frame_id}`。连续绘制时允许合并为最近一次已绘制的帧号。源端只确认该连接已发送且尚未确认的帧，在编码前合并积压的原始画面。只有 `video.qos` 的旧源端仍按原流程接收扩展请求，副屏不发送反馈。接入和反馈均不改变源端授权。
