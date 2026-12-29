@@ -264,6 +264,10 @@ struct Target {
     let window:SCWindow, application:NSRunningApplication, app:PublishedApp
     let identity:ProcessIdentity, rootEligible:Bool
     var id:String { "window-\(window.windowID)-\(identity.pid)-\(identity.started)" }
+    var windowIdentity: WindowIdentity {
+        WindowIdentity(pid:identity.pid, started:identity.started,
+                       bundle_id:application.bundleIdentifier ?? "", window_id:window.windowID)
+    }
 }
 // PID delivery needs both screen and window-local coordinates. AppKit's factory
 // supplies the receiving-window header; CGEventSetLocation alone overwrites the
@@ -586,7 +590,9 @@ final class PublishedApplication: PublishedSession {
     private(set) var sessions = [String: PublishedSession]()
     var applications: [PublishedApplication] { sessions.values.compactMap { $0 as? PublishedApplication } }
     private var requests = [String: (appID: String, mode: LaunchMode, sessionID: String)]()
-    var listedWindows = Set<String>()
+    // Only window.list grants this bounded set of targets. Capture scans can
+    // temporarily omit a live window while WindowServer removes a display.
+    var listedWindows = [String:Target]()
     private(set) var pendingLaunches = Set<String>()
     init(directory:URL) throws {
         self.directory=directory;try privateDirectory(directory)
@@ -736,9 +742,10 @@ final class PublishedApplication: PublishedSession {
         guard sessions.count + pendingLaunches.count < 16 else { throw NodeError.session_limit }
         pendingLaunches.insert(request)
         defer { pendingLaunches.remove(request) }
-        var target=targets[appID]
-        if windowOnly || target != nil {
-            guard listedWindows.contains(appID), target != nil else { throw NodeError.window_unavailable }
+        var target: Target?
+        if windowOnly || appID.hasPrefix("window-") {
+            guard let listed = listedWindows[appID] else { throw NodeError.window_unavailable }
+            target = targets[appID] ?? listed
         }
         if target == nil {
             if apps[appID]==nil { apps=installedApps() }
@@ -777,20 +784,24 @@ final class PublishedApplication: PublishedSession {
         }
         guard target.rootEligible else { throw NodeError.window_unavailable }
         let session=PublishedApplication(target,appID:appID,initial:Array(targets.values), launchMode:mode)
-        guard session.valid() else { throw NodeError.window_unavailable }
         if mode == .isolated {
-            let exact = try AXTarget(session.root, exact:true)
-            try await isolation.move(session.id, target:exact, title:target.window.title ?? "", appName:target.app.name,
-                                     ticket:ticket) {
-                self.sharing && session.valid() && existing?.controller == nil &&
+            guard !target.windowIdentity.bundle_id.isEmpty else { throw NodeError.window_unavailable }
+            // AX can finish before CGWindowList. Confirm the capture's actual
+            // owner and display inside the bounded retry, before measuring it.
+            try await isolation.move(session.id, identity:target.windowIdentity, title:target.window.title ?? "",
+                                     appName:target.app.name, ticket:ticket, confirmed:{ destination in
+                guard session.valid() else { return false }
+                let frame = session.root.lastFrame
+                return destination.bounds.contains(CGPoint(x:frame.midX, y:frame.midY))
+            }) {
+                self.sharing && (!appID.hasPrefix("window-") || self.listedWindows[appID] != nil) &&
+                    session.valid() && existing?.controller == nil &&
                     !self.applications.contains { $0 !== existing && $0.windows[window] != nil && $0.valid() }
             }
             if let existing { retire(existing.id) }
-            guard session.valid() else {
-                isolation.disconnect(session.id, grace:false)
-                throw NodeError.window_unavailable
-            }
             session.root.measure(budget:pixelLimit)
+        } else {
+            guard session.valid() else { throw NodeError.window_unavailable }
         }
         register(session, request: request, appID: appID)
         return session

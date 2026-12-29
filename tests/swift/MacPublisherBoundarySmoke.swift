@@ -11,9 +11,14 @@ private final class IsolationDisplay: ExtensionDisplay {
 
 @MainActor private final class DesktopFixture: DesktopSystem {
     var target: AdaptiveTarget?
-    override func resolveWindow(_ key: WindowIdentity) throws -> AdaptiveTarget? { target }
+    var omittedReads = 0
+    override func resolveWindow(_ key: WindowIdentity) throws -> AdaptiveTarget? {
+        if omittedReads > 0 { omittedReads -= 1; throw NodeError.window_unavailable }
+        return target
+    }
     weak var output: IsolationDisplay?
     var creations = 0, immediatelyReady = true
+    var plugged: (() -> Void)?
     let physical = WindowScreen(bounds:CGRect(x:-1280, y:0, width:1280, height:900),
                                 visible:CGRect(x:-1280, y:25, width:1280, height:875), scale:2, physical:true)
     let virtual = WindowScreen(bounds:CGRect(x:0, y:0, width:1920, height:1080),
@@ -23,6 +28,7 @@ private final class IsolationDisplay: ExtensionDisplay {
         let new = IsolationDisplay()
         new.ready = immediatelyReady
         output = new
+        plugged?()
         return new
     }
     override func isolationScreen(_ id: CGDirectDisplayID) -> WindowScreen? {
@@ -60,9 +66,9 @@ private final class IsolationDisplay: ExtensionDisplay {
 }
 
 @MainActor private final class AdaptiveSession: PublishedSession {
-    let id = "app", appID = "editor", monitorID: String? = nil
+    let id: String, appID = "editor", monitorID: String? = nil
     let launchMode: LaunchMode
-    init(_ mode: LaunchMode = .desktop) { launchMode = mode }
+    init(_ mode: LaunchMode = .desktop, id: String = "app") { launchMode = mode; self.id = id }
     var controller: UUID?
     func valid() -> Bool { true }
     func hasWindow(_ id: UInt32) -> Bool { id == 7 }
@@ -74,6 +80,7 @@ private final class IsolationDisplay: ExtensionDisplay {
     var frame = CGRect(x: -800, y: 300, width: 760, height: 480)
     var fullscreen = false, minWidth: CGFloat = 0, changes = 0, delayed = false
     var beforeApply: (() -> Void)?
+    var afterApply: ((WindowScreen?) -> Void)?
     func read() throws -> (frame: CGRect, fullscreen: Bool) { (frame, fullscreen) }
     func apply(_ request: CGRect, on screen: WindowScreen?) throws -> CGRect {
         precondition(!fullscreen)
@@ -84,6 +91,7 @@ private final class IsolationDisplay: ExtensionDisplay {
             frame.size.width = max(frame.width, minWidth)
             frame = screen?.bounded(frame) ?? frame
         }
+        afterApply?(screen)
         return frame
     }
 }
@@ -228,7 +236,7 @@ private final class IsolationDisplay: ExtensionDisplay {
     precondition(!owner.enabled && !owner.offered && !owner.busy)
     guard ScreenExtension.available else { return }
     func move(_ session: String = "one", _ window: AdaptiveFixture? = nil) async throws {
-        try await owner.move(session, target:window ?? target, title:"Title", appName:"Editor",
+        try await owner.move(session, identity:(window ?? target).identity, title:"Title", appName:"Editor",
                              ticket:owner.generation, allowed:{ true })
     }
     do { try await move(); fatalError("enabled without consent") } catch NodeError.launch_mode_unavailable {}
@@ -337,6 +345,124 @@ private final class IsolationDisplay: ExtensionDisplay {
     print("PASS: isolation opt-in, fullscreen, multi-lease grace, local drag, crash, lock, reclaim and delayed hot plug")
 }
 
+@MainActor private func repeatedIsolation() async throws {
+    guard ScreenExtension.available else { return }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at:directory) }
+    let system = DesktopFixture(), target = AdaptiveFixture()
+    system.target = target
+    let node = try Node(directory, desktopSystem:system)
+    defer { close(node.instanceLock) }
+    node.publisher.sharing = true
+    let owner = node.isolation, ledger = node.adaptive, original = target.frame
+    try owner.setEnabled(true)
+    var captureLag = 0
+    func move(_ session: String) async throws {
+        try await owner.move(session, identity:target.identity, title:"Terminal", appName:"Fixture",
+                             ticket:owner.generation, confirmed:{ _ in
+            if captureLag > 0 { captureLag -= 1; return false }
+            return true
+        }, allowed:{ true })
+    }
+    func emptyLedger() throws -> Bool {
+        let data = try Data(contentsOf:directory.appendingPathComponent("mobile_window_restore.json"))
+        return (try JSONSerialization.jsonObject(with:data) as! [Any]).isEmpty
+    }
+    for round in 1...4 {
+        let session = "round-\(round)"
+        // The first attach is exact. A later hot plug nudges the same window,
+        // AX reports the old position twice and the app rounds to a cell grid.
+        let offset: CGFloat = round == 1 ? 0 : 6
+        system.plugged = { target.frame.origin.x += offset }
+        var attempts = 0
+        target.beforeApply = {
+            attempts += 1
+            target.delayed = round > 1 && attempts < 3
+        }
+        target.afterApply = { screen in
+            if screen?.physical == true {
+                target.frame.origin.x -= offset
+                target.frame.size.height = original.height + (round % 2 == 0 ? 14 : 0)
+            } else if !target.delayed && round > 1 {
+                target.frame.origin.x = system.virtual.bounds.minX - 2
+            }
+        }
+        try await move(session)
+        precondition(attempts == (round == 1 ? 1 : 3))
+        let app = AdaptiveSession(.isolated, id:session)
+        var sockets = [Int32](repeating:-1, count:2)
+        precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        defer { close(sockets[1]) }
+        let client = Client(Wire(sockets[0]), local:false)
+        node.publisher.register(app, request:"attach-\(round)", appID:app.appID)
+        client.adaptive = ledger
+        client.isolation = owner
+        client.session = app
+        app.controller = client.id
+        try owner.resume(session)
+        try owner.ensureControl(session, frame:target.frame)
+        target.beforeApply = nil
+        try await node.handle(["type":"session.detach"], client)
+        let empty = try emptyLedger()
+        precondition(client.session == nil && node.publisher.sessions.isEmpty)
+        precondition(empty && !owner.busy && system.isolationID == nil && target.frame.minX == original.minX)
+    }
+    system.plugged = nil
+    target.afterApply = nil
+    target.frame = original
+    system.omittedReads = 1
+    captureLag = 2
+    let writesBefore = target.changes
+    try await move("lag")
+    precondition(captureLag == 0 && target.changes == writesBefore + 1)
+    owner.disconnect("lag", grace:false)
+    try await move("deferred")
+    target.delayed = true
+    owner.disconnect("deferred", grace:false)
+    let pending = try emptyLedger()
+    precondition(!pending)
+    target.delayed = false
+    try await move("immediate-retry") // before the periodic 5 s recovery deadline
+    try await Task.sleep(nanoseconds:100_000_000)
+    try owner.ensureControl("immediate-retry", frame:target.frame)
+    owner.disconnect("immediate-retry", grace:false)
+    let cleared = try emptyLedger()
+    precondition(cleared && target.frame == original)
+
+    try await move("async-restore")
+    target.delayed = true
+    owner.disconnect("async-restore", grace:false)
+    target.delayed = false
+    for _ in 0..<40 where target.frame != original { try await Task.sleep(nanoseconds:5_000_000) }
+    let settled = try emptyLedger()
+    precondition(settled && target.frame == original)
+
+    system.plugged = { target.frame.origin.x -= 25 }
+    do { try await move("drag"); fatalError("overrode a local drag") }
+    catch NodeError.window_unavailable {}
+    precondition(!owner.busy && target.frame.minX == original.minX - 25)
+    system.plugged = nil
+    target.frame = original
+    target.afterApply = { screen in
+        if screen?.physical == false { target.frame.origin.x = -80 }
+    }
+    do { try await move("outside"); fatalError("accepted physical display overlap") }
+    catch NodeError.window_unavailable {}
+    precondition(!owner.busy && target.frame == original)
+    target.afterApply = nil
+    target.delayed = true
+    let late = Task { @MainActor in try await move("revoked") }
+    let writes = target.changes
+    for _ in 0..<50 where target.changes == writes { try await Task.sleep(nanoseconds:1_000_000) }
+    owner.reclaim()
+    target.delayed = false
+    do { try await late.value; fatalError("reacquired after reclaim") } catch NodeError.session_expired {}
+    ledger.expire()
+    let ended = try emptyLedger()
+    precondition(ended && !owner.busy && target.frame == original && system.isolationID == nil)
+    print("PASS: repeated detach, hot-plug drift, delayed AX placement, aligned restores, overlap and reclaim")
+}
+
 @MainActor private func isolatedInputBoundaries() async throws {
     var foreground = 0, internalFocus = 0
     let window = AXUIElementCreateSystemWide()
@@ -412,7 +538,7 @@ private final class IsolationDisplay: ExtensionDisplay {
         node.clients[client.id] = client
         counter += 1
         let requestID = "request-\(counter)"
-        try await node.isolation.move(app.id, target:target, title:"Title", appName:"Editor",
+        try await node.isolation.move(app.id, identity:target.identity, title:"Title", appName:"Editor",
                                       ticket:node.isolation.generation, allowed:{ true })
         node.publisher.register(app, request:requestID, appID:app.appID)
         try node.isolation.resume(app.id)
@@ -965,6 +1091,7 @@ private final class IsolationDisplay: ExtensionDisplay {
     @MainActor static func main() async throws {
         try adaptiveBoundaries()
         try await isolationBoundaries()
+        try await repeatedIsolation()
         try await isolatedInputBoundaries()
         try await isolationManagement()
         catalogBoundaries()

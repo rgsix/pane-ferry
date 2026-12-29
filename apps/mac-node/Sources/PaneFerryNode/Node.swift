@@ -516,7 +516,9 @@ final class Client {
             }
             guard publisher.sharing else { throw NodeError.sharing_disabled }
             let listed = filterDisplayableWindows(entries).prefix(128)
-            publisher.listedWindows = Set(listed.map(\.id))
+            let listedIDs = Set(listed.map(\.id))
+            publisher.listedWindows = Dictionary(uniqueKeysWithValues:
+                targets.filter { listedIDs.contains($0.id) }.map { ($0.id, $0) })
             let windows = listed.map { $0.publicValue(icons:icons) }
             client.wire.send(["type":"window.list","windows":windows,"unavailable_reason":NSNull()])
         case "desktop.list":

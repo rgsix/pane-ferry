@@ -411,6 +411,37 @@ private func connection(local: Bool = false) -> (Client, Wire) {
     }
 }
 
+// Use the production routing and event constructors with a local sink. This
+// never posts to another process or needs an accessibility permission prompt.
+@MainActor private func checkPanelInput(_ target: PanelTarget) async throws {
+    let frame = target.read().frame, id = target.identity.window_id
+    var events = [CGEvent](), focused = 0
+    func route(_ kind: String, _ fields: [String:Any]) async throws {
+        try await focusApplicationInput(kind, fields, mode:.isolated, alreadyActive:false,
+            withinProcess:{ focused += 1 }, foreground:{ fatalError("activated during isolated input") })
+    }
+    for (type, button, down) in [(NSEvent.EventType.leftMouseDown, 1, true), (.leftMouseDragged, 0, false),
+                                 (.leftMouseUp, 1, false), (.scrollWheel, 4, true)] {
+        try await route("input.pointer", ["button":button, "pressed":down])
+        let point = CGPoint(x:frame.width/2, y:frame.height/2)
+        let event = type == .scrollWheel
+            ? windowScrollEvent(windowID:id, frame:frame, location:point, flags:[], vertical:3, horizontal:0)
+            : windowMouseEvent(type, windowID:id, frame:frame, location:point, flags:[],
+                               button:.left, number:1, pressure:down ? 1 : 0)
+        guard let event, NSEvent(cgEvent:event)?.windowNumber == Int(id) else { throw NodeError.input_unsupported }
+        events.append(event)
+    }
+    for down in [true,false] {
+        try await route("input.key.logical", ["key":"a", "pressed":down])
+        events.append(CGEvent(keyboardEventSource:nil, virtualKey:try logicalKeyCode("a"), keyDown:down)!)
+    }
+    try await route("input.text.commit", ["text":"测试"])
+    try sendTextEvents("测试") { events.append($0) }
+    precondition(focused == 4 && events.map(\.type) == [
+        .leftMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel, .keyDown, .keyUp, .keyDown, .keyUp
+    ])
+}
+
 @MainActor private func checkWindowServer() async throws {
     func active() -> Set<CGDirectDisplayID> {
         var list = [CGDirectDisplayID](repeating: 0, count: 64), count: UInt32 = 0
@@ -454,28 +485,40 @@ private func connection(local: Bool = false) -> (Client, Wire) {
     }
     let original = target.apply(CGRect(x:physical.visible.midX - 240, y:physical.visible.midY - 160,
                                        width:480, height:320), on:physical)
-    try await isolation.move("fixture", target:target, title:"Panel", appName:"Fixture",
-                             ticket:isolation.generation, allowed:{ true })
-    guard let isolatedID = system.isolationID else { throw NodeError.display_extension_unavailable }
-    panel.orderFront(nil)
-    precondition(CGDisplayBounds(isolatedID).contains(target.read().frame))
-    let resized = try windows.configure("fixture", target:target, width:360, height:520, force:false,
-                                        screen:{ isolation.resizeScreen("fixture", frame:$0) })
-    precondition(resized == .active && target.read().frame.size == CGSize(width:360, height:520))
-    let monitors = try system.monitors()
-    precondition(!monitors.contains(where:{ $0.displayID == isolatedID || $0.displayID == id }))
-    precondition(id != isolatedID && active() == before.union([id, isolatedID]))
-    for (output, model) in [(id, UInt32(1)), (isolatedID, UInt32(2))] {
-        precondition(CGDisplayVendorNumber(output) == 0x5046 && CGDisplayModelNumber(output) == model)
-        precondition(CGDisplaySerialNumber(output) == model && !desktopDisplayAvailable(output))
+    var lastOutput: CGDirectDisplayID = 0
+    for round in 1...3 {
+        let session = "fixture-\(round)"
+        try await isolation.move(session, identity:target.identity, title:"Panel", appName:"Fixture",
+                                 ticket:isolation.generation, allowed:{ true })
+        guard let isolatedID = system.isolationID else { throw NodeError.display_extension_unavailable }
+        try isolation.resume(session)
+        panel.orderFront(nil)
+        precondition(CGDisplayBounds(isolatedID).contains(target.read().frame))
+        let resized = try windows.configure(session, target:target, width:360, height:520, force:false,
+                                            screen:{ isolation.resizeScreen(session, frame:$0) })
+        precondition(resized == .active && target.read().frame.size == CGSize(width:360, height:520))
+        let monitors = try system.monitors()
+        precondition(!monitors.contains(where:{ $0.displayID == isolatedID || $0.displayID == id }))
+        precondition(id != isolatedID && active() == before.union([id, isolatedID]))
+        for (output, model) in [(id, UInt32(1)), (isolatedID, UInt32(2))] {
+            precondition(CGDisplayVendorNumber(output) == 0x5046 && CGDisplayModelNumber(output) == model)
+            precondition(CGDisplaySerialNumber(output) == model && !desktopDisplayAvailable(output))
+        }
+        try isolation.ensureControl(session, frame:target.read().frame)
+        try await checkPanelInput(target)
+        isolation.disconnect(session, grace:false)
+        precondition(!isolation.busy)
+        let ledger = try Data(contentsOf:dir.appendingPathComponent("mobile_window_restore.json"))
+        let remaining = try JSONSerialization.jsonObject(with:ledger) as! [Any]
+        precondition(remaining.isEmpty)
+        lastOutput = isolatedID
+        precondition(target.read().frame == original && system.isolationID == nil)
     }
     panel.orderOut(nil)
-    isolation.reclaim()
-    precondition(target.read().frame == original && system.isolationID == nil)
     panel.close()
-    for _ in 0..<50 where active().contains(isolatedID) { try await Task.sleep(nanoseconds: 50_000_000) }
+    for _ in 0..<50 where active().contains(lastOutput) { try await Task.sleep(nanoseconds: 50_000_000) }
     precondition(active() == before.union([id]))
-    print("PASS simultaneous output identities, desktop exclusion, panel move, adaptive resize, reclaim and independent unplug")
+    print("PASS simultaneous output identities, desktop exclusion, three panel isolation, input, resize and detach cycles")
     device = nil
     for _ in 0..<50 where active().contains(id) { try await Task.sleep(nanoseconds: 50_000_000) }
     precondition(active() == before)

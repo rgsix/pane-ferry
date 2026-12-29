@@ -1,5 +1,12 @@
 import AppKit
 
+extension CGRect {
+    func matchesWindowFrame(_ other: CGRect, tolerance: CGFloat) -> Bool {
+        abs(minX - other.minX) <= tolerance && abs(minY - other.minY) <= tolerance &&
+        abs(width - other.width) <= tolerance && abs(height - other.height) <= tolerance
+    }
+}
+
 // AX and CGWindow use global top-left points. AppKit's visibleFrame uses
 // bottom-left points, including on screens above or left of the main display.
 struct WindowScreen {
@@ -45,6 +52,11 @@ struct WindowScreen {
 
     var density: CGFloat { scale.isFinite && scale > 0 ? scale : 1 }
 
+    func containsWindow(_ frame: CGRect) -> Bool {
+        !frame.isEmpty && bounds.contains(CGPoint(x:frame.midX, y:frame.midY)) &&
+            bounds.insetBy(dx:-4, dy:-4).contains(frame)
+    }
+
     func fit(_ frame: CGRect, width: Int, height: Int) -> CGRect {
         let size = CGSize(width: min(visible.width, max(320, (CGFloat(width) / density).rounded())),
                           height: min(visible.height, max(240, (CGFloat(height) / density).rounded())))
@@ -73,11 +85,8 @@ struct WindowIdentity: Equatable, Codable {
     let window: AXUIElement
 
     init(_ member: PublishedWindow, exact: Bool) throws {
-        let owner = member.target.identity
-        let bundle = member.target.application.bundleIdentifier ?? ""
-        guard !exact || !bundle.isEmpty else { throw NodeError.window_unavailable }
-        identity = WindowIdentity(pid: owner.pid, started: owner.started, bundle_id: bundle,
-                                  window_id: member.target.window.windowID)
+        identity = member.target.windowIdentity
+        guard !exact || !identity.bundle_id.isEmpty else { throw NodeError.window_unavailable }
         window = try member.axWindow()
         guard !exact || axWindowID(window) == identity.window_id else { throw NodeError.window_unavailable }
     }
@@ -133,8 +142,8 @@ struct WindowIdentity: Equatable, Codable {
         }
         let before = try read()
         guard !before.fullscreen else { throw NodeError.input_unsupported }
-        // Make room before growing. A window near a display edge must not
-        // migrate to another display during the resize.
+        // Switch Spaces before resizing, then position again using the size
+        // actually accepted by the application (e.g. its terminal cell grid).
         if before.frame.origin != frame.origin && screen != nil { try move(frame.origin) }
         var size = frame.size
         if before.frame.size != size {
@@ -146,7 +155,9 @@ struct WindowIdentity: Equatable, Codable {
         guard !actual.fullscreen else { throw NodeError.input_unsupported }
         let position = screen?.bounded(CGRect(origin: frame.origin, size: actual.frame.size)).origin ?? frame.origin
         if actual.frame.origin != position { try move(position) }
-        return try read().frame
+        let placed = try read()
+        guard !placed.fullscreen else { throw NodeError.input_unsupported }
+        return placed.frame
     }
 }
 
@@ -224,6 +235,30 @@ enum AdaptiveState: String {
         entries[id]?.relinquished = local
         entries[id]?.deadline = 0
         expire()
+        // A Space change can complete just after the synchronous detach.
+        // Keep the durable fallback, but reconcile promptly without blocking
+        // the main actor or touching a subsequent lease of the same window.
+        guard entries[id] != nil else { return }
+        Task { @MainActor [weak self] in
+            for _ in 0..<2 {
+                do { try await Task.sleep(nanoseconds:40_000_000) }
+                catch { return }
+                guard let self, let pending = self.entries[id], pending.session == session,
+                      pending.saved.timestamp == entry.saved.timestamp, pending.deadline != nil else { return }
+                _ = try? self.restore(session, id:id, ending:true)
+            }
+        }
+    }
+
+    /// Detach may have raced an asynchronous AX readback. Reconcile only an
+    /// ended lease for this exact window before taking a new physical baseline.
+    func finishPendingIsolation(_ key: WindowIdentity) throws {
+        let id = key.window_id
+        guard let entry = entries[id], entry.saved.isolated == true,
+              entry.deadline != nil, entry.saved.identity == key else { return }
+        if try restore(entry.session, id:id, ending:true) == .fullscreen {
+            throw NodeError.unsupported_fullscreen
+        }
     }
 
     func currentTarget(_ identity: WindowIdentity) throws -> AdaptiveTarget? {
@@ -308,16 +343,26 @@ enum AdaptiveState: String {
                 screen = within
                 original = within?.fittingVisibleArea(baseline) ?? baseline
             } else if entry.saved.isolated == true {
-                guard let destination = recoveryScreen(original) else { throw NodeError.window_unavailable }
+                guard let destination = recoveryScreen(original), destination.physical else {
+                    throw NodeError.window_unavailable
+                }
                 screen = destination
                 original = destination.fittingVisibleArea(original)
             }
-            let actual = try target.apply(original, on: screen)
-            // A successful AX setter can still be clamped by the application.
-            // Retain the durable original until the readback confirms the move.
-            guard abs(actual.minX - original.minX) <= 1, abs(actual.minY - original.minY) <= 1,
-                  abs(actual.width - original.width) <= 1, abs(actual.height - original.height) <= 1
-            else { throw NodeError.window_unavailable }
+            // A grid-aligned window can be one cell off after changing DPI.
+            // Only allow that tolerance on the intended display. Never discard
+            // an original on an unconfirmed move, or reapply one already home.
+            func confirmed(_ frame: CGRect) -> Bool {
+                guard entry.saved.isolated == true, let screen else {
+                    return frame.matchesWindowFrame(original, tolerance:1)
+                }
+                return screen.bounds.contains(CGPoint(x:frame.midX, y:frame.midY)) &&
+                    frame.matchesWindowFrame(original, tolerance:16)
+            }
+            if !ending || !confirmed(before.frame) {
+                let actual = try target.apply(original, on:screen)
+                guard confirmed(actual) else { throw NodeError.window_unavailable }
+            }
             result = .restored
         }
         if inIsolation {

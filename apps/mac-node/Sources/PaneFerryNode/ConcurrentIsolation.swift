@@ -71,7 +71,7 @@ enum LaunchMode: String {
         return system.isolationScreen(display.displayID)
     }
 
-    private func prepareDisplay(_ ticket: UInt64) async throws -> WindowScreen {
+    private func prepareDisplay(_ ticket: UInt64) async throws {
         if display == nil {
             display = system.makeIsolation()
             system.isolationID = display?.displayID
@@ -81,40 +81,76 @@ enum LaunchMode: String {
         // NSScreen can lag CGDisplayIsActive after a hot plug.
         for _ in 0..<20 {
             try authorize(ticket)
-            if let screen { return screen }
+            if screen != nil { return }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         throw NodeError.display_extension_unavailable
     }
 
-    func move(_ session: String, target: AdaptiveTarget, title: String, appName: String,
-              ticket: UInt64, allowed: () -> Bool) async throws {
+    // AX and WindowServer can expose different Spaces for a few frames. Never
+    // reuse an AX element across a suspension, or retry a revoked permission.
+    private func withWindow<T>(_ key: WindowIdentity, ticket: UInt64, allowed: () -> Bool,
+                               _ action: (AdaptiveTarget) throws -> T) async throws -> T {
+        for attempt in 0..<3 {
+            if attempt > 0 { try await Task.sleep(nanoseconds:40_000_000) }
+            try authorize(ticket)
+            do {
+                guard allowed(), let current = try windows.currentTarget(key) else { throw NodeError.window_unavailable }
+                return try action(current)
+            } catch NodeError.window_unavailable where attempt < 2 { continue }
+        }
+        throw NodeError.window_unavailable
+    }
+
+    func move(_ session: String, identity key: WindowIdentity, title: String, appName: String,
+              ticket: UInt64, confirmed: (WindowScreen) -> Bool = { _ in true },
+              allowed: () -> Bool) async throws {
         try authorize(ticket)
-        let key = target.identity, id = key.window_id
+        let id = key.window_id
         guard leases[session] == nil, !leases.values.contains(where: { $0.identity.window_id == id }),
               moving.insert(id).inserted else { throw NodeError.session_controlled }
         defer { moving.remove(id); unplugIfIdle() }
-        let before = try target.read()
-        guard !before.fullscreen else { throw NodeError.unsupported_fullscreen }
-        guard system.physicalScreen(before.frame) != nil else { throw NodeError.window_unavailable }
-        let destination = try await prepareDisplay(ticket)
-        // Recheck the exact window, ownership and local policy after suspension.
-        try authorize(ticket)
-        guard allowed(), let current = try windows.currentTarget(key) else { throw NodeError.window_unavailable }
-        let actual = try current.read()
-        guard !actual.fullscreen else { throw NodeError.unsupported_fullscreen }
-        guard actual.frame == before.frame, system.physicalScreen(actual.frame) != nil else {
-            throw NodeError.window_unavailable
+        let before = try await withWindow(key, ticket:ticket, allowed:allowed) { current in
+            try windows.finishPendingIsolation(key)
+            let actual = try current.read()
+            guard !actual.fullscreen else { throw NodeError.unsupported_fullscreen }
+            guard system.physicalScreen(actual.frame) != nil else { throw NodeError.window_unavailable }
+            return actual.frame
         }
-        try windows.beginIsolation(session, identity:key, frame:actual.frame)
+        try await prepareDisplay(ticket)
+        var original: CGRect?
+        var returnedLocally = false
         do {
-            var desired = destination.fittingVisibleArea(actual.frame)
-            desired.origin = CGPoint(x: (destination.visible.midX - desired.width / 2).rounded(),
-                                     y: (destination.visible.midY - desired.height / 2).rounded())
-            let placed = try current.apply(desired, on:destination)
-            guard destination.bounds.contains(placed) else { throw NodeError.window_unavailable }
+            try await withWindow(key, ticket:ticket, allowed:allowed) { current in
+                guard !returnedLocally, let destination = screen else { throw NodeError.window_unavailable }
+                let actual = try current.read()
+                guard !actual.fullscreen else { throw NodeError.unsupported_fullscreen }
+                if original != nil && destination.containsWindow(actual.frame) {
+                    guard confirmed(destination) else { throw NodeError.window_unavailable }
+                    return
+                }
+                if system.physicalScreen(actual.frame) != nil {
+                    guard actual.frame.matchesWindowFrame(original ?? before, tolerance:12) else {
+                        returnedLocally = original != nil && !destination.bounds.intersects(actual.frame)
+                        throw NodeError.window_unavailable
+                    }
+                } else {
+                    // Only correct a partial move onto our own screen.
+                    guard original != nil, destination.bounds.contains(CGPoint(x:actual.frame.midX, y:actual.frame.midY))
+                    else { throw NodeError.window_unavailable }
+                }
+                if original == nil {
+                    try windows.beginIsolation(session, identity:key, frame:actual.frame)
+                    original = actual.frame
+                }
+                var desired = destination.fittingVisibleArea(original ?? actual.frame)
+                desired.origin = CGPoint(x: (destination.visible.midX - desired.width / 2).rounded(),
+                                         y: (destination.visible.midY - desired.height / 2).rounded())
+                let placed = try current.apply(desired, on:destination)
+                guard destination.containsWindow(placed), confirmed(destination) else { throw NodeError.window_unavailable }
+            }
         } catch {
-            windows.endIsolation(session, id:id, local:false)
+            windows.endIsolation(session, id:id, local:returnedLocally)
             throw error
         }
         // attach:false is a bounded handoff, never an indefinite reservation.
