@@ -75,6 +75,7 @@ impl Source {
 
 fn setup() -> (tempfile::TempDir, LocalListener, Arc<Receiver>, Driver) {
     let dir = tempfile::tempdir().unwrap();
+    paneferry_platform::storage::private_directory(dir.path()).unwrap();
     let path = dir.path().join("s");
     let listener = ipc::bind(&path).unwrap();
     let (display, driver) = Receiver::new("peer".into(), OFFER.into(), path);
@@ -453,6 +454,7 @@ async fn exit_while_retrying_releases_even_when_no_snapshot_arrived() {
 #[tokio::test]
 async fn offline_exit_frees_window_but_retries_the_same_attachment_and_filters_old_offers() {
     let dir = tempfile::tempdir().unwrap();
+    paneferry_platform::storage::private_directory(dir.path()).unwrap();
     let route = dir.path().join("s");
     let listener = ipc::bind(&route).unwrap();
     let mut slot = Slot::default();
@@ -525,6 +527,7 @@ async fn offline_exit_frees_window_but_retries_the_same_attachment_and_filters_o
 async fn forgetting_or_replacing_a_peer_cancels_outstanding_release() {
     for forget in [false, true] {
         let dir = tempfile::tempdir().unwrap();
+        paneferry_platform::storage::private_directory(dir.path()).unwrap();
         let route = dir.path().join("s");
         let listener = ipc::bind(&route).unwrap();
         let mut slot = Slot::default();

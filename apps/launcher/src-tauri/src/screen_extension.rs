@@ -198,7 +198,7 @@ impl Service {
 }
 
 pub fn forget(app: &AppHandle, peer: &str) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Ok(status) = source_status(app, peer) {
         if let Some(id) = status["offer"].as_str() {
             if source_change(peer, Action::Stop, Some(id), None)
@@ -221,7 +221,7 @@ pub fn forget(app: &AppHandle, peer: &str) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 fn source_status(app: &AppHandle, peer: &str) -> Result<Value, String> {
     crate::local_node::screen_extension(
         app,
@@ -229,7 +229,7 @@ fn source_status(app: &AppHandle, peer: &str) -> Result<Value, String> {
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 fn source_change(
     peer: &str,
     action: Action,
@@ -275,14 +275,14 @@ async fn peer_status(
 #[tauri::command]
 pub async fn display_extension_status(app: AppHandle, endpoint: Device) -> Result<Value, String> {
     endpoint.validate().map_err(|e| e.to_string())?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     let local = {
         let (app, peer) = (app.clone(), endpoint.peer_id.clone());
         blocking(move || source_status(&app, &peer))
             .await
             .unwrap_or(Value::Null)
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let local = Value::Null;
     #[cfg(any(target_os = "linux", windows))]
     let receiving = {
@@ -328,7 +328,7 @@ pub async fn display_extension_action(
         return Err("此操作不能更改副屏触控权限。".into());
     }
     match action {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         Action::Offer | Action::Stop | Action::SetInput => {
             if matches!(action, Action::Offer) && !peer_status(&app, &endpoint).await?.receive {
                 return Err("所选设备暂不支持接收扩展画面。".into());
@@ -377,6 +377,7 @@ pub async fn display_extension_action(
             let id = offer_id(offer.as_deref())?.to_owned();
             blocking(move || app.state::<Service>().detach(&endpoint.peer_id, &id)).await
         }
+        #[cfg(not(windows))]
         _ => Err("本机暂不支持此屏幕扩展操作。".into()),
     }
 }
@@ -416,6 +417,7 @@ mod tests {
     #[test]
     fn receiver_slot_is_unlocked_while_detach_waits_for_exit() {
         let dir = tempfile::tempdir().unwrap();
+        paneferry_platform::storage::private_directory(dir.path()).unwrap();
         let script = dir.path().join("delayed_exit.py");
         std::fs::write(
             &script,
@@ -450,6 +452,7 @@ mod tests {
     #[test]
     fn unresponsive_receiver_is_reaped_on_detach_forget_shutdown_and_drop() {
         let dir = tempfile::tempdir().unwrap();
+        paneferry_platform::storage::private_directory(dir.path()).unwrap();
         let script = dir.path().join("slow.py");
         std::fs::write(&script, "import time\ntime.sleep(30)\n").unwrap();
         for cleanup in ["detach", "forget", "shutdown", "drop"] {
@@ -490,6 +493,7 @@ mod tests {
         use std::io::Write;
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
+        paneferry_platform::storage::private_directory(dir.path()).unwrap();
         let script = dir.path().join("fixture.py");
         std::fs::write(&script, "import os\nassert os.environ['PANEFERRY_DISPLAY_STATUS']=='1'\nwhile data := os.read(0, 1):\n    os.write(1, data)\nopen(__file__+'.exited', 'w').close()\n").unwrap();
         let service = Service::default();
@@ -528,6 +532,7 @@ mod tests {
     #[test]
     fn another_peer_cannot_consume_a_receiver_failure() {
         let dir = tempfile::tempdir().unwrap();
+        paneferry_platform::storage::private_directory(dir.path()).unwrap();
         let script = dir.path().join("fixture.py");
         std::fs::write(&script, "raise SystemExit(1)\n").unwrap();
         let service = Service::default();
@@ -545,6 +550,7 @@ mod tests {
     #[test]
     fn receiver_is_owned_by_one_peer_and_offer_until_it_exits() {
         let dir = tempfile::tempdir().unwrap();
+        paneferry_platform::storage::private_directory(dir.path()).unwrap();
         let script = dir.path().join("fixture.py");
         std::fs::write(&script, "import sys\nsys.stdin.buffer.read()\n").unwrap();
         let service = Service::default();

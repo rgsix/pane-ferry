@@ -112,7 +112,8 @@ type StartingApp = { endpoint: string; appId: string; name: string; requestKey: 
 const startingApps = ref<StartingApp[]>([]), launchingAppId = ref<string | null>(null);
 type LocalNode = {
   device_id: string; name: string; platform?: string; sharing_enabled: boolean;
-  display_extension_source?: boolean; display_extension_receive?: boolean;
+  display_extension_source?: boolean; display_extension_receive?: boolean; display_extension_hint?: string;
+  concurrent_isolation_supported?: boolean;
   isolation_available?: boolean; isolation_enabled?: boolean; isolated_window_count?: number;
   isolated_windows?: { window_id: number; title: string; app_name: string }[];
   permissions?: { screen_recording: boolean; accessibility: boolean };
@@ -120,6 +121,11 @@ type LocalNode = {
 };
 let platformDefaultsApplied = false;
 const localNode = ref<LocalNode|null>(null), localWarning=ref(""), localBusy=ref(false);
+const isolationAvailable = computed(() => localNode.value?.isolation_available ?? localNode.value?.concurrent_isolation_supported);
+const isolationHost = computed(() => {
+  const node = localNode.value;
+  return (node?.platform === "macos" || node?.platform === "windows") && isolationAvailable.value !== undefined;
+});
 type NativePeer = {device_id:string; name:string; address:string; fingerprint:string; connected:boolean};
 type DiscoveredPeer = Omit<NativePeer, "connected"> & { paired: boolean };
 const nativePeers = ref<NativePeer[]>([]), nativeWarning=ref(""), pairAddress=ref(""), pairCode=ref(""), ownInvite=ref(""), pairing=ref(false);
@@ -486,8 +492,8 @@ async function toggleSharing() {
 }
 async function changeIsolation(action: "toggle" | "reclaim") {
   const info = localNode.value;
-  if (localBusy.value || info?.platform !== "macos") return;
-  if (action === "toggle" && !info.isolation_available && !info.isolation_enabled) return;
+  if (localBusy.value || !info || !isolationHost.value) return;
+  if (action === "toggle" && !isolationAvailable.value && !info.isolation_enabled) return;
   if (action === "reclaim" && !(info.isolated_window_count ?? 0)) return;
   ++localRevision;
   localBusy.value = true;
@@ -1074,7 +1080,7 @@ onUnmounted(() => {
         <div v-if="activePage === 'apps'" class="workspace-search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 5 5" /></svg><input v-model="search" type="search" placeholder="搜索应用或窗口…" aria-label="搜索应用或窗口" /></div>
       </header>
 
-      <div v-if="localNode?.platform === 'macos' && (localNode.isolated_window_count ?? 0) > 0" class="isolation-banner alert notice">
+      <div v-if="localNode && isolationHost && (localNode.isolated_window_count ?? 0) > 0" class="isolation-banner alert notice">
         <strong role="status">当前有 {{ localNode.isolated_window_count }} 个窗口正在并发隔离屏运行</strong>
         <button type="button" :disabled="localBusy" @click="changeIsolation('reclaim')">收回全部窗口</button>
         <span v-if="localWarning && activePage !== 'sharing'" class="alert error" role="alert">{{ localWarning }}</span>
@@ -1117,14 +1123,14 @@ onUnmounted(() => {
       </div>
       <ScreenExtension v-if="localNode?.display_extension_source || localNode?.display_extension_receive"
         :endpoint="endpoint" :peers="displayPeers" :show-card="activePage === 'apps' && valid"
-        :can-provide="!!localNode.display_extension_source" :can-receive="!!localNode.display_extension_receive"
+        :source-hint="localNode.display_extension_hint" :can-provide="!!localNode.display_extension_source" :can-receive="!!localNode.display_extension_receive"
         @receiver-capability="displayReceiver = $event" @attention="requestDisplayAttention" />
       <section v-if="activePage === 'apps' && sharingDisabled" class="panel">
         <div class="section-title">
           <h2>此设备未开启应用共享</h2>
           <button class="text-action" :disabled="busy" @click="load()">刷新应用 ↻</button>
         </div>
-        <p class="hint" role="status" v-if="localNode?.display_extension_source && displayReceiver === endpoint.peerId">
+        <p class="hint" role="status" v-if="localNode?.display_extension_source && !localNode.display_extension_hint && displayReceiver === endpoint.peerId">
           此设备当前仅作为接收端。可通过上方的「屏幕扩展」将本机桌面扩展到此设备。
         </p>
         <p class="hint" role="status" v-else>对方开启应用共享后，可在这里刷新应用列表。</p>
@@ -1163,7 +1169,7 @@ onUnmounted(() => {
             <div class="window-label"><strong>{{ row.name }}</strong><p :title="row.title">{{ row.title }}</p></div>
             <span v-if="row.launchMode === 'isolated'" class="isolation-badge">{{ concurrentWindow ? "并发隔离" : "独立运行" }}</span>
             <button v-else-if="concurrentWindow && row.catalogWindowId" class="isolate-window" type="button"
-              :aria-label="`并发隔离 ${row.name}`" title="将这个窗口移至 Mac 隔离屏，断开后归还"
+              :aria-label="`并发隔离 ${row.name}`" title="将这个窗口移至隔离屏，断开后归还"
               :disabled="busy || row.controlled" @click="isolate(row)">并发隔离</button>
             <span class="window-state">{{ row.minimized ? "已最小化" : row.controlled ? "已连接" : "可连接" }}</span>
             <button :disabled="busy || row.controlled" @click="connect(row)">{{ row.controlled ? "已连接" : "连接窗口" }}</button>
@@ -1210,7 +1216,7 @@ onUnmounted(() => {
               <AppIcon :icon="app.icon_png" :name="app.name" />
               <span class="app-card-label"><strong>{{ app.name }}</strong><span class="app-description">{{ app.unavailable_reason || (isStarting(app.id) || launchingAppId === app.id ? "启动中…" : app.launch_modes?.length ? catalogLaunchLabel(app) : app.description || "打开应用") }}</span></span>
             </button>
-            <button v-if="app.launch_modes?.includes('isolated')" type="button" class="isolated-action" :aria-label="`${concurrentWindow ? '并发隔离' : '独立运行'} ${app.name}`" :title="concurrentWindow ? '使用 Mac 隔离屏，断开后归还窗口' : '在独立虚拟桌面运行，本机可同时操作'" :disabled="busy || !catalogCurrent || Boolean(app.unavailable_reason) || isStarting(app.id)" @click="launch(app, 'isolated')">{{ concurrentWindow ? "并发隔离" : "独立运行" }}</button>
+            <button v-if="app.launch_modes?.includes('isolated')" type="button" class="isolated-action" :aria-label="`${concurrentWindow ? '并发隔离' : '独立运行'} ${app.name}`" :title="concurrentWindow ? '在隔离屏上运行，断开后归还窗口' : '在独立虚拟桌面运行，本机可同时操作'" :disabled="busy || !catalogCurrent || Boolean(app.unavailable_reason) || isStarting(app.id)" @click="launch(app, 'isolated')">{{ concurrentWindow ? "并发隔离" : "独立运行" }}</button>
             <button class="favorite-action" :class="{ favorited: favoriteIds.has(app.id) }" :aria-pressed="favoriteIds.has(app.id)" :aria-label="`${favoriteIds.has(app.id) ? '取消收藏' : '收藏'} ${app.name}`" :title="favoriteIds.has(app.id) ? '取消收藏' : '收藏应用'" @click="toggleFavorite(app)">{{ favoriteIds.has(app.id) ? "★" : "☆" }}</button>
             </article>
           </div>
@@ -1375,16 +1381,18 @@ onUnmounted(() => {
             <div><h3>{{ localNode?.name || "这台设备" }}</h3><p class="hint">{{ localNode?.sharing_enabled ? "已配对设备可以读取并打开本机应用。" : "开启后，已配对设备可以读取并打开本机应用。" }}</p></div>
             <button :class="{ 'primary-action': !localNode?.sharing_enabled }" :disabled="localBusy || !localNode" @click="toggleSharing">{{ localNode?.sharing_enabled ? "停止共享" : "开启共享" }}</button>
           </div>
-          <div v-if="localNode?.platform === 'macos' && localNode.isolation_available !== undefined" class="setting-row separated">
+          <div v-if="localNode && isolationHost" class="setting-row separated">
             <div>
               <h3 id="isolation-label">双人并发隔离屏</h3>
               <p id="isolation-hint" class="hint">
-                <template v-if="!localNode.isolation_available">这台 Mac 暂不支持虚拟隔离屏。</template>
+                <template v-if="localNode.platform === 'windows' && !isolationAvailable">{{ localNode.display_extension_hint || "暂无空闲扩展屏。请先结束占用副屏的共享或屏幕扩展。" }}</template>
+                <template v-else-if="localNode.platform === 'windows'">远端选择「并发隔离」后，窗口会移到虚拟显示器或空闲的扩展屏。常规输入不抢前台，部分应用需要临时激活。关闭此选项会收回全部窗口。</template>
+                <template v-else-if="!isolationAvailable">这台 Mac 暂不支持虚拟隔离屏。</template>
                 <template v-else>远端选择「独立运行」时，应用窗口会移至独立虚拟屏，不遮挡主屏，常规输入不抢前台焦点。部分菜单和快捷键可能需要临时激活应用。</template>
               </p>
             </div>
             <button type="button" role="switch" class="isolation-switch" aria-labelledby="isolation-label" aria-describedby="isolation-hint"
-              :aria-checked="!!localNode.isolation_enabled" :disabled="localBusy || (!localNode.isolation_available && !localNode.isolation_enabled)"
+              :aria-checked="!!localNode.isolation_enabled" :disabled="localBusy || (!isolationAvailable && !localNode.isolation_enabled)"
               @click="changeIsolation('toggle')"><span aria-hidden="true" /></button>
           </div>
           <p class="hint separated">{{ localNode?.platform === 'macos' ? "应用默认在本机原桌面运行。" : "应用仍在本机运行并显示。" }}收到的远程应用不会再次共享给其他设备。</p>
@@ -1392,7 +1400,7 @@ onUnmounted(() => {
         </section>
         <section v-if="localNode?.platform === 'windows'" class="panel">
           <div class="section-title"><h2>Windows 当前桌面</h2></div>
-          <p class="hint">共享当前用户的应用窗口或所选显示器。请保持桌面登录并解锁；管理员程序和 UAC 安全桌面的操作暂不支持。本机和远端共用鼠标、键盘与焦点。</p>
+          <p class="hint">共享当前用户的应用窗口或所选显示器。请保持桌面登录并解锁。暂不支持管理员程序和 UAC 安全桌面。普通窗口和整桌面共享会使用本机鼠标、键盘与焦点。</p>
         </section>
         <section v-else-if="localNode?.platform === 'linux'" class="panel"><div class="section-title"><h2>Linux 当前桌面</h2></div><p class="hint">应用继续在本机运行。GNOME／Wayland 的窗口共享需要启用窗渡扩展；系统声音需要可用的 PipeWire 或 PulseAudio。共享状态与原有 Agent 保持一致。</p></section>
         <section v-else-if="localNode?.permissions" class="panel">

@@ -72,3 +72,41 @@ pub fn reveal_component(app: &tauri::AppHandle) -> Result<(), String> {
         .map_err(|_| "无法显示共享组件。")?;
     Ok(())
 }
+
+// Serialize pending source operations with exit so a late offer cannot
+// outlive the workbench. Do not restart the service just to stop an offer.
+static EXITING: Mutex<bool> = Mutex::new(false);
+fn management(app: &tauri::AppHandle, mut body: Value) -> Result<Value, String> {
+    body["version"] = json!(1);
+    let result = crate::local_rpc::exchange(&ensure(app)?, body.clone(), true)?;
+    crate::local_rpc::confirmed_management(&body, result)
+}
+
+pub fn screen_extension(app: &tauri::AppHandle, body: Value) -> Result<Value, String> {
+    let exiting = EXITING.lock().map_err(|_| "本机屏幕扩展状态不可用。")?;
+    if *exiting {
+        return Err("启动器正在退出。".into());
+    }
+    management(app, body)
+}
+
+pub fn set_concurrent_isolation(app: &tauri::AppHandle, enabled: bool) -> Result<Value, String> {
+    management(app, json!({"type":"isolation.set","enabled":enabled}))
+}
+
+pub fn reclaim_isolated_windows(app: &tauri::AppHandle) -> Result<Value, String> {
+    management(app, json!({"type":"isolation.reclaim"}))
+}
+
+pub fn on_launcher_exit(_: &tauri::AppHandle) {
+    if let Ok(mut exiting) = EXITING.lock() {
+        *exiting = true;
+        if let Ok(directory) = root() {
+            let _ = crate::local_rpc::exchange(
+                &directory.join("node/management.sock"),
+                json!({"version":1,"type":"display.extension.shutdown"}),
+                true,
+            );
+        }
+    }
+}

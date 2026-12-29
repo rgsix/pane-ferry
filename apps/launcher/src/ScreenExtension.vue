@@ -5,13 +5,14 @@ import type { Endpoint } from "./launcher-types";
 
 type Peer = { id: string; name: string; address: string; connected: boolean };
 const props = withDefaults(defineProps<{
-  endpoint: Endpoint; canProvide: boolean; canReceive: boolean; peers?: Peer[]; showCard?: boolean;
+  endpoint: Endpoint; canProvide: boolean; canReceive: boolean; sourceHint?: string; peers?: Peer[]; showCard?: boolean;
 }>(), { peers: () => [], showCard: true });
 const emit = defineEmits<{ attention: []; receiverCapability: [peerId: string] }>();
 type Offer = { offer: string | null; pending_ms?: number; allow_input?: boolean };
 type Mode = { width?: number; height?: number; scale?: 1 | 2; logical_width?: number; logical_height?: number };
 type Status = {
-  local: (Offer & Mode & { state: "idle" | "busy" | "pending" | "connecting" | "active" | "reconnecting" }) | null;
+  local: (Offer & Mode & { display_backend?: "virtual" | "extended"; display_name?: string; display_extension_hint?: string;
+    state: "idle" | "busy" | "pending" | "connecting" | "active" | "reconnecting" }) | null;
   remote: (Offer & { source: boolean; receive: boolean }) | null;
   receiving: string | null;
   receiver_state?: "connecting" | "active" | "reconnecting";
@@ -77,7 +78,9 @@ const destination = computed(() => props.canProvide && status.value?.remote?.rec
 watch(destination, id => emit("receiverCapability", id), { immediate: true });
 const localOffer = computed(() => status.value?.local?.offer);
 const pending = computed(() => status.value?.local?.state === "pending");
-const canOffer = computed(() => !!destination.value && status.value?.local?.state === "idle" && !selected.value?.sending);
+const sourceUnavailable = computed(() => status.value?.local?.display_extension_hint ??
+  (status.value?.local?.display_backend ? undefined : props.sourceHint));
+const canOffer = computed(() => !!destination.value && !sourceUnavailable.value && status.value?.local?.state === "idle" && !selected.value?.sending);
 const showTouch = computed(() => {
   const local = status.value?.local;
   return props.canProvide && typeof local?.allow_input === "boolean" &&
@@ -115,13 +118,17 @@ const hint = computed(() => {
       const destination = peer.value ? `「${peer.value.name}」` : "对方设备";
       return `等待对方接受。请在${destination}上打开窗渡，点击「接受并用本机显示」。`;
     }
-    case "connecting": return "正在创建扩展显示器。";
+    case "connecting": return value.local.display_backend ? "正在连接扩展屏。" : "正在创建扩展显示器。";
     case "active": return "已扩展，可在系统显示设置中排列屏幕。";
     case "reconnecting": return "正在等待副屏重连。";
   }
+  if (props.canProvide && sourceUnavailable.value) return sourceUnavailable.value;
   if (!value.remote) return "暂时无法读取对方的屏幕扩展能力。";
   if (invitations.value.some(item => item.entry === selected.value)) return "请在屏幕扩展邀请中确认是否用本机显示。";
   if (props.canProvide && value.remote.receive) {
+    const screen = value.local?.display_name ? `「${value.local.display_name}」` : "";
+    if (value.local?.display_backend === "extended") return `对方将看到现有扩展屏${screen}上的全部内容。发送邀请前，请移走不想共享的窗口。`;
+    if (value.local?.display_backend === "virtual") return `使用 Windows 已启用的虚拟显示器${screen}。对方将看到该屏幕上的全部内容。`;
     if (selected.value?.expired) return "上次邀请已过期，可以重新发送。";
     return value.local ? "用所选设备的屏幕显示本机的另一个桌面区域。" : "暂时无法读取本机扩展显示器的状态。";
   }
@@ -144,7 +151,7 @@ function bindReceiver(entry: Entry, offer: string) {
   // Discard both cached and in-flight invitations, but remember which
   // ones the user collapsed or already received a notification for.
   for (const other of entries.values()) {
-    if (other === entry) continue;
+    if (other === entry || other.sending) continue;
     cancelPoll(other);
     other.status = undefined;
     other.localUntil = other.remoteUntil = undefined;
@@ -156,7 +163,7 @@ function releaseReceiver(entry: Entry) {
 }
 function canPoll(entry: Entry) {
   if (acting.value === entry || entries.get(entry.id) !== entry) return false;
-  if (receiver.value) return receiver.value.entry === entry;
+  if (receiver.value) return receiver.value.entry === entry || !!entry.sending;
   return !hidden.value || entry.sending;
 }
 function enqueue(entry: Entry) {
@@ -310,7 +317,7 @@ async function act(entry: Entry, action: Action, offer?: string | null, allowInp
       <div><h2 id="extension-title">屏幕扩展</h2><p class="hint" role="status">{{ hint }}</p></div>
     </div>
     <button v-if="receiver" :disabled="working" @click="act(receiver.entry, 'detach', receiver.offer)">退出副屏</button>
-    <template v-else-if="selected">
+    <template v-if="selected && (!receiver || localOffer)">
       <span v-if="pending && selected.localUntil != null" class="extension-time" role="timer">剩余 {{ remaining(selected.localUntil) }}</span>
       <button v-if="localOffer" :disabled="working" @click="act(selected, 'stop', localOffer)">{{ pending ? "取消邀请" : "结束屏幕扩展" }}</button>
       <button v-else-if="canProvide" :disabled="working || !canOffer" @click="act(selected, 'offer')">{{ selected.expired ? "重新发送邀请" : "将本机桌面扩展到此设备" }}</button>
