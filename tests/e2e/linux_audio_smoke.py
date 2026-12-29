@@ -88,8 +88,47 @@ with tempfile.TemporaryDirectory(prefix='paneferry-audio-') as directory, tempfi
             identity=clipboard_transfer.upload(peer,bundle)
             assert clipboard_transfer.download(peer,identity)==bundle
         print('PASS: production GTK binary clipboard image/directory/unicode-file upload and download through paired QUIC')
-        wire=Wire(peer); assert audio.CAPABILITY in wire.capabilities
-        wire.send(type='audio.subscribe');wire.until('audio.format'); frames=0
+        wire=Wire(peer); assert audio.CAPABILITY in wire.capabilities and 'audio.takeover.v1' in wire.capabilities
+        journal=STATE/'audio_takeover_restore.json'
+        def audio_event(kind):
+            deadline=time.monotonic()+5
+            while True:
+                event=wire.read(timeout=max(0,deadline-time.monotonic()))
+                if event['type']=='audio.frame':
+                    wire.send(type='audio.ack',sequence=event['sequence'])
+                if event['type']==kind:return event
+                assert event['type'] in ('audio.frame','audio.heartbeat'),event
+        def monitor_active(name):
+            sources=json.loads(pulse('-f','json','list','sources'))
+            indices=[s['index'] for s in sources if s['name']==name+'.monitor']
+            captures=json.loads(pulse('-f','json','list','source-outputs'))
+            return len(captures)==1 and captures[0]['source'] in indices
+        wire.send(type='audio.subscribe',mode='takeover')
+        fmt=wire.until('audio.format')
+        assert fmt['mode']=='takeover' and fmt['takeover_supported'],fmt
+        assert journal.stat().st_mode & 0o777 == 0o600
+        assert pulse('get-default-sink')=='paneferry_takeover'
+        first=audio_event('audio.frame')['sequence']
+        assert monitor_active('paneferry_takeover')
+        wire.send(type='audio.mode',mode='listen')
+        assert audio_event('audio.state')['mode']=='listen'
+        assert pulse('get-default-sink')=='pf_output' and not journal.exists()
+        wire.send(type='audio.mode',mode='takeover')
+        assert audio_event('audio.state')['mode']=='takeover'
+        pulse('set-default-sink','pf_unrelated')
+        assert audio_event('audio.state')['reason']=='local_override'
+        assert pulse('get-default-sink')=='pf_unrelated' and not journal.exists()
+        assert audio_event('audio.frame')['sequence']>first
+        wire.send(type='audio.mode',mode='takeover')
+        assert audio_event('audio.state')['mode']=='takeover'
+        assert not request(None,'audio.reclaim','audio.reclaimed',local=True)['active']
+        assert audio_event('audio.state')['reason']=='reclaimed'
+        assert pulse('get-default-sink')=='pf_unrelated' and not journal.exists()
+        wire.close()
+        wait(lambda:json.loads(pulse('-f','json','list','source-outputs'))==[])
+        pulse('set-default-sink','pf_output')
+        wire=Wire(peer)
+        wire.send(type='audio.subscribe',mode='takeover');wire.until('audio.format'); frames=0
         try:
             while True:
                 event=wire.read(timeout=3)
@@ -97,6 +136,8 @@ with tempfile.TemporaryDirectory(prefix='paneferry-audio-') as directory, tempfi
         except (EOFError,OSError):pass
         finally:wire.close()
         assert frames==16,frames
+        wait(lambda:not journal.exists() and pulse('get-default-sink')=='pf_output')
+        print('PASS: private sink takeover, monitor switch, local override, reclaim, stall restore and continuous sequence')
         wait(lambda:json.loads(pulse('-f','json','list','source-outputs'))==[])
         statuses={}; changes=[]
         def changed(peer,state,text): statuses[peer]=state;changes.append(state)
@@ -109,10 +150,8 @@ with tempfile.TemporaryDirectory(prefix='paneferry-audio-') as directory, tempfi
         wait(lambda:len(json.loads(pulse('-f','json','list','sink-inputs')))==1)
         assert request(peer,'session.list')['sessions']==[], 'audio must work without a video session'
         pulse('set-default-sink','pf_unrelated')
-        wait(lambda:'unavailable' in changes)
-        wait(lambda:statuses.get(peer)=='playing')
-        source_index=next(s['index'] for s in json.loads(pulse('-f','json','list','sources')) if s['name']=='pf_unrelated.monitor')
-        assert all(s['source']==source_index for s in json.loads(pulse('-f','json','list','source-outputs')))
+        wait(lambda:monitor_active('pf_unrelated'))
+        assert 'unavailable' not in changes and statuses[peer]=='playing'
         time.sleep(.3)
         request(None,'sharing.set','sharing.changed',local=True,enabled=False)
         wait(lambda:statuses.get(peer)=='unavailable')
@@ -129,7 +168,7 @@ with tempfile.TemporaryDirectory(prefix='paneferry-audio-') as directory, tempfi
         wait(lambda:json.loads(pulse('-f','json','list','source-outputs'))==[])
         wait(lambda:json.loads(pulse('-f','json','list','sink-inputs'))==[])
         print('PASS: paired QUIC audio, GTK per-device player, default off, duplicate suppression, 16 unacked bound, sharing-off and complete cleanup')
-        print('PASS: default-output change reconnects to the new monitor; pairing revocation stops capture and playback')
+        print('PASS: default-output change keeps the stream on the new monitor; pairing revocation stops capture and playback')
     except BaseException:
         for log in logs: log.flush()
         for path in scratch.glob('*.log'): print(path.name,path.read_text(errors='replace')[-5000:],file=sys.stderr)

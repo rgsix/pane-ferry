@@ -383,10 +383,16 @@ fn write_loop(
                 continue;
             }
         };
-        sequence += 1;
         value["version"] = json!(1);
-        value["seq"] = json!(sequence);
-        value["session_id"] = json!(session);
+        // Dedicated audio streams carry their own cumulative frame sequence.
+        if !value["type"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("audio."))
+        {
+            sequence += 1;
+            value["seq"] = json!(sequence);
+            value["session_id"] = json!(session);
+        }
         if let Some(payload) = payload {
             if binary_frames {
                 local_frame::write_local_binary_frame(socket, &value, &payload)?;

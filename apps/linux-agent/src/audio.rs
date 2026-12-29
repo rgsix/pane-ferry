@@ -1,49 +1,73 @@
 //! Audio owns a separate authenticated route. Video never enters this queue.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
-#[cfg(target_os = "linux")]
-use std::collections::VecDeque;
+use paneferry_protocol::AudioMode;
 
 pub fn available() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        paneferry_audio::available()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
+    cfg!(target_os = "linux") && paneferry_audio::linux::available()
+}
+
+fn state_event(output: &mut output::Output, mode: AudioMode, reason: Option<&str>) -> Result<()> {
+    send(
+        output,
+        json!({"type":"audio.state","mode":mode,"reason":reason}),
+        "",
+    )
 }
 
 pub fn serve(
     state: &Arc<Mutex<State>>,
     requests: &mpsc::Receiver<Request>,
     output: &mut output::Output,
+    mode: AudioMode,
 ) -> Result<()> {
-    let result = run(state, requests, output);
+    let result = run(state, requests, output, mode);
     if let Err(error) = &result {
         eprintln!("PaneFerry system audio: {error:#}");
-        let _ = send(
-            output,
-            json!({"type":"error","code":"audio_unavailable"}),
-            "",
-        );
+        let code = if error.to_string() == "sharing disabled" {
+            "sharing_disabled"
+        } else {
+            "audio_unavailable"
+        };
+        let _ = send(output, json!({"type":"error","code":code}), "");
     }
     result
 }
-#[cfg(target_os = "linux")]
 fn run(
     state: &Arc<Mutex<State>>,
     requests: &mpsc::Receiver<Request>,
     output: &mut output::Output,
+    mode: AudioMode,
 ) -> Result<()> {
     anyhow::ensure!(state.lock().unwrap().sharing, "sharing disabled");
-    let mut audio = paneferry_audio::subscribe()?;
+    anyhow::ensure!(available(), "audio unavailable");
+    let mut lease = state.lock().unwrap().takeover.lease();
+    let mut reason = lease.change(mode == AudioMode::Takeover);
+    // Route first so a new capture starts directly on the correct monitor.
+    // If the monitor cannot start, roll back and try ordinary listening.
+    let mut audio = match paneferry_audio::linux::subscribe() {
+        Err(_) if reason.is_none() && mode == AudioMode::Takeover => {
+            lease.change(false);
+            reason = Some("unsupported");
+            paneferry_audio::linux::subscribe()?
+        }
+        result => result?,
+    };
+    anyhow::ensure!(state.lock().unwrap().sharing, "sharing disabled");
+    let granted = if reason.is_some() {
+        AudioMode::Listen
+    } else {
+        mode
+    };
     send(
         output,
-        json!({"type":"audio.format","codec":"opus","sample_rate":48000,"channels":2,"frame_samples":480}),
+        json!({"type":"audio.format","codec":"opus","sample_rate":48000,"channels":2,"frame_samples":480,
+               "mode":granted,"takeover_supported":reason != Some("unsupported")}),
         "",
     )?;
+    if reason.is_some() {
+        state_event(output, granted, reason)?;
+    }
     let start = Instant::now();
     let mut heartbeat = start;
     let mut measured = start;
@@ -59,7 +83,25 @@ fn run(
                 .is_some_and(|(_, when)| when.elapsed() > Duration::from_millis(500)),
             "audio receiver stalled"
         );
+        if let Some(reason) = lease.poll() {
+            state_event(output, AudioMode::Listen, Some(reason))?;
+        }
         match requests.recv_timeout(Duration::from_millis(2)) {
+            Ok(Request::AudioMode { mode }) => {
+                let reason = lease.change(mode == AudioMode::Takeover);
+                state_event(
+                    output,
+                    if reason.is_some() {
+                        AudioMode::Listen
+                    } else {
+                        mode
+                    },
+                    reason,
+                )?;
+            }
+            Ok(Request::InvalidAudio) => {
+                send(output, json!({"type":"error","code":"invalid_request"}), "")?;
+            }
             Ok(Request::AudioAck {
                 sequence,
                 playback: _,
@@ -118,15 +160,6 @@ fn run(
         }
     }
     Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn run(
-    _state: &Arc<Mutex<State>>,
-    _requests: &mpsc::Receiver<Request>,
-    _output: &mut output::Output,
-) -> Result<()> {
-    bail!("system audio capture requires Linux")
 }
 
 /// GTK delegates Opus/PLC/jitter to the same player as the native launchers.

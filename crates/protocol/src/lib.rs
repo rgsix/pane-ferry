@@ -78,7 +78,17 @@ pub enum Request {
     #[serde(rename = "node.info")]
     NodeInfo {},
     #[serde(rename = "audio.subscribe")]
-    AudioSubscribe {},
+    AudioSubscribe {
+        #[serde(default)]
+        mode: AudioMode,
+    },
+    #[serde(rename = "audio.mode")]
+    AudioMode { mode: AudioMode },
+    #[serde(rename = "audio.reclaim")]
+    AudioReclaim {},
+    // Local reader sentinel, never accepted as a wire type.
+    #[serde(skip)]
+    InvalidAudio,
     #[serde(rename = "audio.ack")]
     AudioAck {
         sequence: u64,
@@ -388,6 +398,31 @@ pub fn read_line_limit<R: BufRead>(reader: &mut R, max: usize) -> Result<Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_modes_are_strict_and_only_subscribe_defaults_to_listen() {
+        assert!(matches!(
+            parse_request(br#"{"type":"audio.subscribe","version":1}"#).unwrap(),
+            Request::AudioSubscribe {
+                mode: AudioMode::Listen
+            }
+        ));
+        assert!(matches!(
+            parse_request(br#"{"type":"audio.mode","mode":"takeover","version":1}"#).unwrap(),
+            Request::AudioMode {
+                mode: AudioMode::Takeover
+            }
+        ));
+        for invalid in [
+            r#"{"type":"audio.subscribe","mode":null,"version":1}"#,
+            r#"{"type":"audio.subscribe","mode":"bad","version":1}"#,
+            r#"{"type":"audio.mode","version":1}"#,
+            r#"{"type":"audio.mode","mode":true,"version":1}"#,
+            r#"{"type":"audio.reclaim","local":true,"version":1}"#,
+        ] {
+            assert!(parse_request(invalid.as_bytes()).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn local_binary_enable_requires_exact_version_and_fields() {

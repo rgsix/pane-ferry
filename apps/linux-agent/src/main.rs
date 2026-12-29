@@ -386,6 +386,7 @@ struct State {
     operations: Arc<Mutex<()>>,
     device_id: String,
     sharing: bool,
+    takeover: paneferry_audio::linux::Takeover,
     sessions: HashMap<String, Arc<Mutex<Session>>>,
     requests: HashMap<String, LaunchRequest>,
     desktop_requests: HashMap<String, (String, String)>,
@@ -608,10 +609,13 @@ fn serve() -> Result<()> {
     signal_hook::low_level::pipe::register(signal_hook::consts::SIGINT, wake.try_clone()?)?;
     signal_hook::low_level::pipe::register(signal_hook::consts::SIGTERM, wake)?;
     listener.set_nonblocking(true)?;
+    let sharing = fs::read(dir.join("sharing-enabled")).map_or(true, |bytes| bytes == b"1");
+    let takeover = paneferry_audio::linux::Takeover::new(&dir, sharing);
     let state = Arc::new(Mutex::new(State {
         operations: Arc::new(Mutex::new(())),
         device_id: paneferry_core::node::device_id(&dir)?,
-        sharing: fs::read(dir.join("sharing-enabled")).map_or(true, |bytes| bytes == b"1"),
+        sharing,
+        takeover: takeover.clone(),
         sessions: HashMap::new(),
         requests: HashMap::new(),
         desktop_requests: HashMap::new(),
@@ -659,6 +663,7 @@ fn serve() -> Result<()> {
         }
     }
     STOP.store(true, Ordering::SeqCst);
+    takeover.set_sharing(false);
     {
         let mut st = state.lock().unwrap();
         for session in st.sessions.values() {
@@ -1510,7 +1515,21 @@ fn read_requests(
         input.get_mut().deadline = Some(Instant::now() + Duration::from_secs(15));
         match read_line_limit(&mut input, 65536) {
             Ok(Some(line)) if line.len() <= 65536 => {
-                match paneferry_protocol::parse_request(&line) {
+                let request = paneferry_protocol::parse_request(&line).or_else(|error| {
+                    // Reply in writer order without mapping malformed input to a valid mode.
+                    let value: Value = serde_json::from_slice(&line)?;
+                    if value["version"] == 1
+                        && matches!(
+                            value["type"].as_str(),
+                            Some("audio.mode" | "audio.subscribe")
+                        )
+                    {
+                        Ok(Request::InvalidAudio)
+                    } else {
+                        Err(error)
+                    }
+                });
+                match request {
                     Ok(req) => {
                         // The first message still reaches the hello validator.
                         if !first {
@@ -1593,7 +1612,10 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
         capabilities.push("video.color.444-atlas-v3");
     }
     if audio::available() {
-        capabilities.push(paneferry_audio::CAPABILITY);
+        capabilities.extend([
+            paneferry_audio::CAPABILITY,
+            paneferry_audio::TAKEOVER_CAPABILITY,
+        ]);
     }
     send(
         &mut out,
@@ -1775,8 +1797,10 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
             }
         };
         if let Some(req) = req {
-            if matches!(req, Request::AudioSubscribe {}) && lease.is_none() && !video_enabled {
-                return audio::serve(&state, &rx, &mut out);
+            if let Request::AudioSubscribe { mode } = req {
+                if lease.is_none() && !video_enabled {
+                    return audio::serve(&state, &rx, &mut out, mode);
+                }
             }
             let req = input_queue::coalesce(req, &rx, &mut pending_request);
             if triggers_fast_scan(&req) {
@@ -1804,10 +1828,28 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
             let result: Result<()> = (|| {
                 match req {
                     Request::LocalBinaryFrameEnable => out.enable_binary_frames()?,
-                    Request::AudioSubscribe {} => {
+                    Request::AudioSubscribe { .. } => {
                         bail!("audio requires a dedicated stream");
                     }
                     Request::AudioAck { .. } => bail!("no audio subscription"),
+                    Request::InvalidAudio | Request::AudioMode { .. } => {
+                        send(
+                            &mut out,
+                            json!({"type":"error","code":"invalid_request"}),
+                            "",
+                        )?;
+                    }
+                    Request::AudioReclaim {} => {
+                        // Like sharing.set, only private agent.sock accepts this. The
+                        // paired QUIC bridge rejects it before publisher dispatch.
+                        let takeover = state.lock().unwrap().takeover.clone();
+                        takeover.reclaim();
+                        send(
+                            &mut out,
+                            json!({"type":"audio.reclaimed","active":false}),
+                            "",
+                        )?;
+                    }
                     Request::NodeInfo {} => {
                         let st = state.lock().unwrap();
                         send(
@@ -1815,6 +1857,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                             json!({"type":"node.info","device_id":st.device_id,"platform":"linux",
                             "name":std::env::var("HOSTNAME").unwrap_or_else(|_|"Ubuntu".into()),
                             "publishing_supported":true,"receiving_supported":true,"sharing_enabled":st.sharing,
+                            "audio_takeover_supported":audio::available(),"audio_takeover_active":st.takeover.active(),
                             "display_extension_receive":cfg!(target_os = "linux")}),
                             "",
                         )?;
@@ -1826,6 +1869,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                             if enabled { b"1" } else { b"0" },
                         )?;
                         st.sharing = enabled;
+                        st.takeover.set_sharing(enabled);
                         send(
                             &mut out,
                             json!({"type":"sharing.changed","enabled":enabled}),
@@ -2663,6 +2707,7 @@ mod tests {
             operations: Arc::new(Mutex::new(())),
             device_id: "test-device".into(),
             sharing: true,
+            takeover: paneferry_audio::linux::Takeover::new(std::path::Path::new("/unused"), true),
             sessions: HashMap::new(),
             requests: HashMap::new(),
             desktop_requests: HashMap::new(),
@@ -2744,6 +2789,41 @@ mod tests {
         assert_eq!(request("session.list")?["seq"], 2);
         controller.get_mut().write_all(&[0])?;
         assert!(read_line_limit(&mut controller, 65536)?.is_none());
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn audio_management_stays_local_and_rejects_unknown_modes() -> Result<()> {
+        let (server, controller) = UnixStream::pair()?;
+        controller.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut controller = BufReader::new(controller);
+        let state = Arc::new(Mutex::new(test_catalog()));
+        let worker = thread::spawn(move || client(server, state));
+        let mut request = |mut message: Value| -> Result<Value> {
+            message["version"] = json!(1);
+            writeln!(controller.get_mut(), "{message}")?;
+            let line = read_line_limit(&mut controller, 65536)?.context("missing reply")?;
+            Ok(serde_json::from_slice(&line)?)
+        };
+        request(json!({"type":"hello"}))?;
+        let info = request(json!({"type":"node.info"}))?;
+        assert_eq!(info["audio_takeover_active"], false);
+        assert!(info["audio_takeover_supported"].is_boolean());
+        for mode in [json!(null), json!("unknown"), json!(false)] {
+            assert_eq!(
+                request(json!({"type":"audio.subscribe","mode":mode}))?["code"],
+                "invalid_request"
+            );
+        }
+        assert_eq!(
+            request(json!({"type":"audio.mode","mode":"listen"}))?["code"],
+            "invalid_request"
+        );
+        assert_eq!(
+            request(json!({"type":"audio.reclaim"}))?,
+            json!({"version":1,"type":"audio.reclaimed","active":false})
+        );
+        drop(controller);
         worker.join().unwrap()
     }
 

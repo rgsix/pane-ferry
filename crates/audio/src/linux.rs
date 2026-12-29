@@ -1,6 +1,7 @@
 //! Pulse/PipeWire output-monitor audio. Helpers are private children, bounded
 //! pipes carry PCM; Opus and loss/jitter handling use the shared Rust code.
 use crate::{Packet, MAX_PACKET, RATE, SAMPLES};
+mod takeover;
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::VecDeque,
@@ -13,6 +14,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+pub use takeover::{Lease, Takeover};
 
 pub fn available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
@@ -68,9 +70,23 @@ fn pulse(args: &[&str]) -> Result<Vec<u8>> {
             .map(|_| bytes);
         let _ = send.send(result);
     });
-    let result = receive.recv_timeout(Duration::from_secs(2));
-    let _ = child.kill();
-    let status = child.wait()?;
+    let timeout = Duration::from_secs(2);
+    let deadline = Instant::now() + timeout;
+    let result = receive.recv_timeout(timeout);
+    // EOF may precede process exit. Killing a successful load/move in that
+    // window would report failure after the server had applied the change.
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline
+            || !matches!(&result, Ok(Ok(bytes)) if bytes.len() <= 512 * 1024)
+        {
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
     let bytes = result.context("audio server unavailable")??;
     ensure!(
         status.success() && bytes.len() <= 512 * 1024,
@@ -112,40 +128,14 @@ fn monitor() -> Result<(String, String)> {
     );
     Ok((name, source.into()))
 }
-fn small_pipe(fd: i32) {
+fn small_pipe(_fd: i32) {
+    #[cfg(target_os = "linux")]
     unsafe {
-        libc::fcntl(fd, libc::F_SETPIPE_SZ, 4096);
+        libc::fcntl(_fd, libc::F_SETPIPE_SZ, 4096);
     }
 }
 
-struct Capture {
-    sender: tokio::sync::broadcast::Sender<Result<Packet, String>>,
-    stop: Arc<AtomicBool>,
-    process: Arc<Process>,
-}
-impl Drop for Capture {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.process.stop();
-    }
-}
-pub struct Subscription {
-    pub receiver: tokio::sync::broadcast::Receiver<Result<Packet, String>>,
-    _capture: Arc<Capture>,
-}
-pub fn subscribe() -> Result<Subscription> {
-    static CAPTURE: OnceLock<Mutex<Weak<Capture>>> = OnceLock::new();
-    let mut shared = CAPTURE
-        .get_or_init(|| Mutex::new(Weak::new()))
-        .lock()
-        .unwrap();
-    if let Some(capture) = shared.upgrade().filter(|c| !c.stop.load(Ordering::Acquire)) {
-        return Ok(Subscription {
-            receiver: capture.sender.subscribe(),
-            _capture: capture,
-        });
-    }
-    let (sink, source) = monitor()?;
+fn start_monitor(source: &str) -> Result<(Child, std::process::ChildStdout)> {
     let mut child = Command::new("gst-launch-1.0")
         .args(["-q", "pulsesrc"])
         .arg(format!("device={source}"))
@@ -174,12 +164,60 @@ pub fn subscribe() -> Result<Subscription> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let mut stdout = child.stdout.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
     small_pipe(stdout.as_raw_fd());
+    Ok((child, stdout))
+}
+
+static CAPTURE: OnceLock<Mutex<Weak<Capture>>> = OnceLock::new();
+
+// Wake a blocked pulsesrc when changing the default. Never replace a
+// subscriber, its broadcast receiver or its packet sequence.
+fn retune() {
+    if let Some(capture) = CAPTURE.get().and_then(|c| c.lock().unwrap().upgrade()) {
+        let mut slot = capture.process.0.lock().unwrap();
+        capture.retune.store(true, Ordering::Release);
+        if let Some(child) = slot.as_mut() {
+            let _ = child.kill();
+        }
+    }
+}
+
+struct Capture {
+    retune: Arc<AtomicBool>,
+    sender: tokio::sync::broadcast::Sender<Result<Packet, String>>,
+    stop: Arc<AtomicBool>,
+    process: Arc<Process>,
+}
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.process.stop();
+    }
+}
+pub struct Subscription {
+    pub receiver: tokio::sync::broadcast::Receiver<Result<Packet, String>>,
+    _capture: Arc<Capture>,
+}
+pub fn subscribe() -> Result<Subscription> {
+    let mut shared = CAPTURE
+        .get_or_init(|| Mutex::new(Weak::new()))
+        .lock()
+        .unwrap();
+    if let Some(capture) = shared.upgrade().filter(|c| !c.stop.load(Ordering::Acquire)) {
+        return Ok(Subscription {
+            receiver: capture.sender.subscribe(),
+            _capture: capture,
+        });
+    }
+    let (mut sink, source) = monitor()?;
+    let (child, mut stdout) = start_monitor(&source)?;
     let process = Arc::new(Process(Mutex::new(Some(child))));
     let stop = Arc::new(AtomicBool::new(false));
     let (sender, receiver) = tokio::sync::broadcast::channel(16);
+    let retune = Arc::new(AtomicBool::new(false));
     let capture = Arc::new(Capture {
+        retune: retune.clone(),
         sender: sender.clone(),
         stop: stop.clone(),
         process: process.clone(),
@@ -198,12 +236,24 @@ pub fn subscribe() -> Result<Subscription> {
                 let mut measured = Instant::now();
                 let (mut packets, mut max_us) = (0u64, 0u64);
                 while !stop.load(Ordering::Acquire) {
-                    stdout
-                        .read_exact(&mut raw)
-                        .context("output monitor ended")?;
+                    let read = stdout.read_exact(&mut raw);
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
+                    let requested = retune.swap(false, Ordering::AcqRel);
+                    if requested || read.is_err() || checked.elapsed() >= Duration::from_secs(1) {
+                        checked = Instant::now();
+                        if requested || default_sink()? != sink {
+                            let (next, source) = monitor()?;
+                            let (child, pipe) = start_monitor(&source)?;
+                            process.stop();
+                            *process.0.lock().unwrap() = Some(child);
+                            stdout = pipe;
+                            sink = next;
+                            continue;
+                        }
+                    }
+                    read.context("output monitor ended")?;
                     let created = Instant::now();
                     for (out, bytes) in pcm.iter_mut().zip(raw.as_chunks::<4>().0) {
                         let v = f32::from_le_bytes(*bytes);
@@ -224,10 +274,6 @@ pub fn subscribe() -> Result<Subscription> {
                     }));
                     if sequence == 1 {
                         let _ = ready.send(Ok(()));
-                    }
-                    if checked.elapsed() >= Duration::from_secs(2) {
-                        ensure!(default_sink()? == sink, "default audio output changed");
-                        checked = Instant::now();
                     }
                     if measured.elapsed() >= Duration::from_secs(5) {
                         eprintln!("PF_AUDIO_CAPTURE packets={packets} encode_max_us={max_us}");

@@ -69,8 +69,10 @@ pub use native::Player;
 #[cfg(windows)]
 pub use native::{subscribe, Subscription};
 
-#[cfg(target_os = "linux")]
-mod linux;
+// Compile the Pulse backend on Darwin as well so the Linux agent and its
+// injectable routing tests are checked on both Unix development hosts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{available, subscribe, Player, Subscription};
 

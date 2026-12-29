@@ -2286,6 +2286,7 @@ dependencies = [
  "crossbeam-queue",
  "libc",
  "opus",
+ "serde",
  "serde_json",
  "tokio",
 ]
