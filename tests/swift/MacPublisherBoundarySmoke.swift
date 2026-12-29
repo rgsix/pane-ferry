@@ -339,9 +339,27 @@ private final class IsolationDisplay: ExtensionDisplay {
 
 @MainActor private func isolatedInputBoundaries() async throws {
     var foreground = 0, internalFocus = 0
+    let window = AXUIElementCreateSystemWide()
+    func readOnlyFocus() {
+        var writes = 0
+        requestInProcessFocus(window, pid:getpid()) { element, attribute, value in
+            writes += 1
+            if writes == 1 {
+                precondition(CFEqual(element,window) && attribute as String == kAXMainAttribute)
+                precondition(CFEqual(value,kCFBooleanTrue))
+                return .attributeUnsupported
+            }
+            var pid: pid_t = 0
+            precondition(AXUIElementGetPid(element, &pid) == .success && pid == getpid())
+            precondition(attribute as String == kAXFocusedWindowAttribute && CFEqual(value,window))
+            return .cannotComplete
+        }
+        precondition(writes == 2)
+        internalFocus += 1
+    }
     func input(_ type: String, _ fields: [String:Any] = [:], mode: LaunchMode = .isolated) async throws {
         try await focusApplicationInput(type, fields, mode:mode, alreadyActive:false,
-                                        withinProcess:{ internalFocus += 1 }, foreground:{ foreground += 1 })
+                                        withinProcess:readOnlyFocus, foreground:{ foreground += 1 })
     }
     for button in [1, 0, 2, 3, 4, 5, 6, 7] {
         for pressed in [true, false] { try await input("input.pointer", ["pressed":pressed, "button":button]) }

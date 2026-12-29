@@ -366,6 +366,17 @@ func sendCommandShortcut(_ code: CGKeyCode, post: (CGEvent) -> Void) throws {
     func shortcut(_ code: CGKeyCode) throws
 }
 
+// A verified window can receive PID-targeted events even when its app
+// implements AXMain or AXFocusedWindow as a read-only attribute. Never
+// raise the window or activate the application as a fallback here.
+@MainActor func requestInProcessFocus(
+    _ window: AXUIElement, pid: pid_t,
+    set: (AXUIElement, CFString, CFTypeRef) -> AXError = AXUIElementSetAttributeValue
+) {
+    _ = set(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+    _ = set(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute as CFString, window)
+}
+
 final class PublishedWindow: PublishedInput {
     var target:Target
     let parentID:UInt32?, rootApplication:NSRunningApplication
@@ -436,12 +447,7 @@ final class PublishedWindow: PublishedInput {
     }
     func focusInProcess() throws {
         let target = try AXTarget(self, exact:true)
-        let owner = AXUIElementCreateApplication(target.identity.pid)
-        var focused: CFTypeRef?
-        if AXUIElementCopyAttributeValue(owner, kAXFocusedWindowAttribute as CFString, &focused) == .success,
-           let focused, CFEqual(focused, target.window) { return }
-        guard AXUIElementSetAttributeValue(owner, kAXFocusedWindowAttribute as CFString, target.window) == .success
-        else { throw NodeError.input_unsupported }
+        requestInProcessFocus(target.window, pid:target.identity.pid)
     }
     func focus(allowRootFallback: Bool) throws -> NSRunningApplication {
         let window=try axWindow()
