@@ -85,25 +85,35 @@ object NativeBridge {
 ```jsonl
 {"peer_id":"<device_id>","mode":"listen"}
 {"peer_id":"<device_id>","mode":"takeover"}
+{"peer_id":"<device_id>","mode":"listen","output":"aaudio"}
+{"peer_id":"<device_id>","mode":"listen","output":"callback"}
 ```
 
-3. 用 `nativeCommand(audioHandle, requestJson)` 在同一条流切换。只接受以下两种请求，模式必填。成功返回 `{}` 表示已提交意图。快速连续切换可合并为最新选择，实际模式以回调为准。保留现有 AudioTrack 和 PCM 队列。
+可选的 `output` 只控制本机播放。Android 默认用 `aaudio`，打开或重建失败时自动切到 `callback`。非 Android 宿主始终使用 `callback`，便于 JVM 回环测试。两种模式都要提供相同的回调接口。
+
+3. 用 `nativeCommand(audioHandle, requestJson)` 切换模式或暂停本机播放。成功返回 `{}` 表示已提交意图。快速连续切换模式可合并为最新选择，实际模式以主机回调为准。切换模式保留解码器和播放队列。
 
 ```jsonl
 {"op":"set_audio_mode","mode":"takeover"}
 {"op":"set_audio_mode","mode":"listen"}
+{"op":"set_audio_paused","paused":true}
+{"op":"set_audio_paused","paused":false}
 ```
+
+`paused` 必须是布尔值。暂时失去音频焦点时传 `true`，清空旧 PCM 并静音。此时继续接收和确认，不改变电脑的接管状态。恢复焦点后传 `false`，从新收到的音频开始播放。
 
 4. `onEvent(eventJson)` 交付以下形状的 `mobile.audio` 事件。只在 `connected`、`reconnected`、`mode_changed` 中读取实际 `mode`、`takeover_supported`、`reason`。格式确认后才进入连接状态。
 
 ```jsonl
-{"type":"mobile.audio","state":"connected","mode":"listen","takeover_supported":true,"reason":null}
+{"type":"mobile.audio","state":"connected","mode":"listen","takeover_supported":true,"reason":null,"frame_samples":240,"backend":"aaudio","buffer_frames":384,"burst_frames":192,"performance_mode":12}
 {"type":"mobile.audio","state":"mode_changed","mode":"takeover","takeover_supported":true,"reason":null}
 {"type":"mobile.audio","state":"mode_changed","mode":"listen","takeover_supported":true,"reason":"local_override"}
 {"type":"mobile.audio","state":"reconnecting"}
-{"type":"mobile.audio","state":"reconnected","mode":"listen","takeover_supported":true,"reason":null}
+{"type":"mobile.audio","state":"reconnected","mode":"listen","takeover_supported":true,"reason":null,"frame_samples":480,"backend":"callback"}
 {"type":"mobile.audio","state":"stopped","code":null}
 ```
+
+`connected` 和 `reconnected` 可附带每声道采样数 `frame_samples` 和实际输出 `backend`。AAudio 还报告设备返回的 `burst_frames`、`buffer_frames` 和 `performance_mode`。示例值仅说明字段含义。界面应容忍字段缺失及增加。
 
 | reason | 界面行为 |
 | --- | --- |
@@ -113,11 +123,19 @@ object NativeBridge {
 | `reclaimed` | 电脑已收回接管，继续收听 |
 | `unsupported` | 当前输出或旧主机不支持接管，继续收听，不显示可用的接管开关 |
 
-首次未获准时可先收到 `connected`（实际模式 `listen`），再收到带原因的 `mode_changed`。旧主机只收到无参数订阅，向旧主机请求接管时由核心报告 `listen`、`takeover_supported:false` 和 `unsupported`。正常只收听旧主机时 `reason` 为 null。未知模式、额外字段返回 `invalid_request`。声音句柄不接受窗口命令，也没有远程收回命令。
+首次未获准时可先收到 `connected`（实际模式 `listen`），再收到带原因的 `mode_changed`。未声明接管和低延迟能力的主机只收到无参数订阅。向不支持接管的主机请求接管时由核心报告 `listen`、`takeover_supported:false` 和 `unsupported`。正常只收听旧主机时 `reason` 为 null。未知模式、额外字段返回 `invalid_request`。声音句柄不接受窗口命令，也没有远程收回命令。
 
 - 前台短暂断网或五秒无帧和心跳时，重试间隔从 300 毫秒递增到三秒。核心会在重连时重新协商，仍请求接管时尝试恢复。主机拒绝、让出或收回后，重连时只收听，界面不得自动重发接管。终止事件的 `code` 可为空，也可能是 `invalid_audio`、`unsupported_capability` 或 `unpaired_device` 等。
-- `onAudioFrame` 交付 1920 字节 PCM（48 kHz、左右交错、16 位有符号小端、每声道 480 个样本）。立即移交给有界播放队列，禁止记录声音。核心负责确认音频帧。
+- 仅 `callback` 输出通过 `onAudioFrame` 交付 PCM（48 kHz、左右交错、16 位有符号小端）。每包 240 或 480 个立体声帧，对应 960 或 1920 字节。立即移交给有界播放队列，禁止记录声音。核心负责确认音频帧。
 - 停止、应用转入后台、撤销配对、退出或收到终止事件后，在 IO 线程调用 `nativeClose(audioHandle)`。关闭会中断握手、重试和接收，断开音频流并等待音频线程释放回调。不要在回调中等待关闭。切到 `listen` 仍在播放，只有关闭才停止。
+
+### 低延迟传输与播放
+
+- 发布端声明 `audio.low_latency.v1` 时，订阅请求带 `"frame_samples":240`（5 毫秒）。否则省略该字段，兼容默认 480 个采样（10 毫秒）的旧端。解码器采用 `audio.format` 实际返回的帧长。`mode` 仍单独按接管能力协商。
+- [QUIC DATAGRAM](../../docs/wire-contract.md#quic-音频数据报) 与帧长独立协商。`BinaryAudio` 中的 Opus 字节直接解码，只有可靠流的 JSON `audio.frame` 需要 Base64 解码。两条路径共用递增序号，忽略重复和乱序包。仍有待播音频时，用 Opus 丢包补偿填补 1–3 个缺包。累计 `audio.ack` 走可靠控制流，遇到背压时合并到最新序号。
+- AAudio 共享低延迟输出直接读取单层无锁环形缓冲。预填充从 10 毫秒开始，欠载时余下部分补零，目标增加 5 毫秒，最高 30 毫秒。每连续平稳播放 5 秒降低 5 毫秒，最低 10 毫秒。积压超过目标加 15 毫秒时，播放回调仅保留最新的目标加 5 毫秒。硬件缓冲另按两个 burst 请求，最低 192 帧且不超过设备容量。
+- AAudio 报告设备断开时，由音频工作线程停止并关闭旧流，使用全新缓冲打开默认输出，保留 QUIC 订阅，并通过 `reconnected` 报告实际后端。API 28 起按需解析游戏用途和音乐内容属性，API 26–27 使用系统默认属性，详见 [Android NDK AAudio 接口](https://developer.android.com/ndk/reference/group/audio)。
+- 回调输出使用 10 毫秒预填充和最多 4 包的队列。原生 AAudio 输出跳过该队列和 Java PCM 回调。
 
 ## 会话和回调
 
@@ -216,4 +234,4 @@ PATH="$HOME/.cargo/bin:$PATH" \
 cargo ndk -t arm64-v8a -P 26 build --release -p paneferry-mobile-core
 ```
 
-Android 产物位于 `target/aarch64-linux-android/release/libpaneferry_mobile.so`。JVM 测试覆盖无地址配对、附近设备查询、视频与 PCM 数据交付和音频重连。不同 Wi-Fi 环境下的发现、MediaCodec 解码、实际绘制与 Android 生命周期仍需实机验收。
+Android 产物位于 `target/aarch64-linux-android/release/libpaneferry_mobile.so`。JVM 测试覆盖无地址配对、附近设备查询、视频、5/10 毫秒 PCM、重复和乱序包、暂停与恢复以及音频重连。不同 Wi-Fi 环境下的发现、MediaCodec 解码、实际绘制与 Android 生命周期仍需实机验收。
