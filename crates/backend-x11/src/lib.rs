@@ -24,6 +24,8 @@ mod damage;
 mod inventory;
 mod linear_capture;
 mod metadata_events;
+mod placement;
+pub use placement::Placement;
 mod readback;
 mod related_windows;
 mod render_scale;
@@ -239,6 +241,7 @@ impl Backend {
             "WM_DELETE_WINDOW",
             "_NET_ACTIVE_WINDOW",
             "_NET_WM_STATE",
+            "_NET_WM_STATE_FULLSCREEN",
             "_NET_WM_STATE_MAXIMIZED_HORZ",
             "_NET_WM_STATE_MAXIMIZED_VERT",
             "_NET_MOVERESIZE_WINDOW",
@@ -943,35 +946,7 @@ impl Backend {
         if !popup {
             // Managed/maximized windows must be resized through their WM.
             // Direct ConfigureWindow is commonly ignored for restored maximized Firefox.
-            for event in [
-                ClientMessageEvent::new(
-                    32,
-                    id,
-                    self.atom("_NET_WM_STATE"),
-                    [
-                        0,
-                        self.atom("_NET_WM_STATE_MAXIMIZED_HORZ"),
-                        self.atom("_NET_WM_STATE_MAXIMIZED_VERT"),
-                        2,
-                        0,
-                    ],
-                ),
-                ClientMessageEvent::new(
-                    32,
-                    id,
-                    self.atom("_NET_MOVERESIZE_WINDOW"),
-                    [(1 << 10) | (1 << 11) | (2 << 12), 0, 0, w, h],
-                ),
-            ] {
-                self.conn
-                    .send_event(
-                        false,
-                        self.root,
-                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                        event,
-                    )?
-                    .check()?;
-            }
+            return self.configure_managed(id, w, h, None);
         } else {
             self.conn
                 .configure_window(id, &ConfigureWindowAux::new().width(w).height(h))?
