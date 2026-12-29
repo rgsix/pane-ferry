@@ -17,7 +17,21 @@
 客户端 app.launch {app_id,request_id,backend:"native",attach?:bool,scale_factor?:1|2,scene?:{width,height}}；服务端 session.started {session_id,backend,display,scale_factor}。scale_factor 缺省为 1，是新实例的界面缩放偏好，不是固定分辨率，也不保证工具包实际采用。独立会话在启动前设置工具包参数，已有窗口沿用源应用的界面缩放。attach 默认 true，保留直接 WindowHost 启动并推流的兼容行为；启动器使用 attach:false，仅幂等创建会话，不占控制权，再以 session.resume 附着 WindowHost，避免连接交接竞争。相同 request_id 在已有控制端在线时仍返回同一会话；已退出会话的请求 ID 返回错误，不重新启动。
 可选 `scene` 请求源端合成的固定像素画布，必须先协商 `application.scene` 能力；缺省继续分窗口模式。画布宽 640..4096、高 480..4096、总像素不超过 8M，宽高须整除 scale_factor。首版只接受已打开的 GNOME/Wayland 目标和桥接版本 4；其他来源返回 `application_scene_unavailable`，绝不自动改为整桌面采集。scene 与缩放纳入 request_id 幂等校验。已断开的外部 Wayland 会话可重新 app.launch 切换显示方式，只替换窗口租约，保留原应用进程。独立子进程会话不通过该操作销毁。
 
-支持 `app.launch_mode` 的发布端在应用目录项返回 `launch_modes`，首项为默认动作。客户端可在 `app.launch` 中指定 `launch_mode:"desktop"|"isolated"`。`desktop` 接入匹配的真实窗口或让已登录的 GNOME 按桌面入口启动。 `isolated` 创建独立 Xvfb 会话，并沿用分窗口显示。两种模式各自复用同类会话，模式纳入 `request_id` 幂等校验。省略字段沿用旧版行为。Linux 的应用会话清单用 `launch_mode` 标明实际来源。
+支持 `app.launch_mode` 的发布端在应用目录项返回 `launch_modes`，首项为默认动作。客户端可在 `app.launch` 中指定 `launch_mode:"desktop"|"isolated"`。Linux 的 `desktop` 接入匹配的真实窗口或让已登录的 GNOME 按桌面入口启动，`isolated` 创建独立 Xvfb 会话，并沿用分窗口显示。两种模式各自复用同类会话，模式纳入 `request_id` 幂等校验。省略字段沿用旧版行为。Linux 的应用会话清单用 `launch_mode` 标明实际来源。
+
+### Mac 双人并发隔离屏
+
+Mac 仅在本机明确开启并且支持虚拟屏时同时声明 `app.launch_mode` 和 `window.concurrent.v1`，此时每个 `app.list` 应用有 `launch_modes:["desktop","isolated"]`。控制端每次连接重新协商。仅有 `app.launch_mode` 不能推断支持下列 Mac 扩展。
+
+- `app.launch` 保留原字段。省略 `launch_mode` 等同 `"desktop"`。`"isolated"` 把获准的应用主窗口移到本机按需建立的隔离屏。发布端关闭该功能时返回 `launch_mode_unavailable`，原生全屏返回 `unsupported_fullscreen`，均不自动切换到前台操作。
+- `{"version":1,"type":"window.attach","id":"<window.list 中的 id>","request_id":"…","isolated":true,"attach":false}` 只接入已列出的现有窗口。使用完整的字符串目录 ID，不能用数值窗口号或 PID 代替。可选 `isolated` 默认 false。它等价于用该目录 ID 做 `app.launch`，`attach` 默认 true，false 时先取得会话再 `session.resume`。两条路径共享请求历史，同一请求 ID 改变目标或模式返回 `request_id_conflict`。
+- 应用的 `session.started`、`session.snapshot` 和 `session.list.sessions[]` 均带实际 `launch_mode:"desktop"|"isolated"`，与整桌面和副屏的 `mode` 分开。旧端缺失时按普通窗口处理。隔离期间 `window.restore` 仅撤销手机自适应缩放，保留隔离位置。
+- 隔离会话的指针、逻辑键、文本及普通 `window.focus` 使用进程内聚焦和定向输入。只有显式操作才发送 `{"version":1,"type":"window.focus","window_id":7,"activate":true}`，请求一次前台激活，不改变后续输入模式。`activate` 是可选布尔值，默认 false。复制或剪切无法确认前台来源时失败，用户可临时激活后重试。
+- 主动断开立即归还窗口。预创建未接入和意外断线保留 20 秒，超时归还。本机拖回物理屏时保留本机位置。收回、关闭开关、停止共享、锁屏和退出发布端都会结束隔离会话，在线控制端收到 `session.exited`，应用进程保留。重试已结束会话不得重新移走窗口。
+
+仅本机 `management.sock` 接受 `isolation.set {enabled:bool}` 和无参数的 `isolation.reclaim`，后者保留开关。均返回本机 `node.info`，含 `isolation_available`、`isolation_enabled`（缺省 false）、`isolated_window_count` 和 `isolated_windows:[{window_id,title,app_name}]`。网络接口不转发 `isolation.*`，远端 `node.info` 不包含这些管理字段。
+
+### 会话与画布
 
 应用会话画面只发布一个 `role:"session",surface_type:"session",parent_id:null` 的窗口，`session.list`/snapshot 的 mode 为 `scene`。原生菜单和对话框已在源端画布中合成，不另发子窗口视频。Mac 调整窗口时等比显示，不回发 window.configure；重设画布需断开后重新 app.launch。它与 mode=desktop 的授权范围不同。
 

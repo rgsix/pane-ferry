@@ -1682,6 +1682,10 @@ fn bind_display_peer(request: &mut Value, peer: &str) -> Result<()> {
 
 fn allowed_request(value: &Value) -> bool {
     value["version"] == 1
+        // Isolation policy and reclaim belong exclusively to management.sock.
+        && !value["type"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("isolation."))
         && !value["capabilities"]
             .as_array()
             .is_some_and(|caps| caps.iter().any(|cap| cap == LOCAL_BINARY_FRAME_CAPABILITY))
@@ -1705,6 +1709,7 @@ fn allowed_request(value: &Value) -> bool {
                     | "video.feedback"
                     | "video.keyframe"
                     | "app.launch"
+                    | "window.attach"
                     | "desktop.start"
                     | "session.resume"
                     | "session.detach"
@@ -1799,6 +1804,23 @@ mod tests {
         assert!(deliver(json!({"type":"display.extension.input"})).is_err());
         assert_eq!(deliver(input(json!(21)))?, 4);
         Ok(())
+    }
+
+    #[test]
+    fn concurrent_window_control_never_grants_host_management() {
+        for kind in ["app.launch", "window.attach", "window.focus"] {
+            assert!(allowed_request(&json!({"version":1,"type":kind})));
+        }
+        for kind in [
+            "isolation.set",
+            "isolation.reclaim",
+            "isolation.status",
+            "sharing.set",
+        ] {
+            assert!(!allowed_request(
+                &json!({"version":1,"type":kind,"enabled":true})
+            ));
+        }
     }
 
     #[test]
