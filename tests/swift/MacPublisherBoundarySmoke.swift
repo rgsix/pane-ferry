@@ -1,7 +1,33 @@
 import AppKit
 import Darwin
 
+private final class IsolationDisplay: ExtensionDisplay {
+    let displayID: UInt32 = 34
+    let mode = ExtensionMode.standard
+    let configuredRefreshRate = 60.0
+    var ready = true
+    func activateMode() -> Bool { ready }
+}
+
 @MainActor private final class DesktopFixture: DesktopSystem {
+    weak var output: IsolationDisplay?
+    var creations = 0, immediatelyReady = true
+    let physical = WindowScreen(bounds:CGRect(x:-1280, y:0, width:1280, height:900),
+                                visible:CGRect(x:-1280, y:25, width:1280, height:875), scale:2, physical:true)
+    let virtual = WindowScreen(bounds:CGRect(x:0, y:0, width:1920, height:1080),
+                               visible:CGRect(x:0, y:25, width:1920, height:1055), scale:1, physical:false)
+    override func makeIsolation() -> ExtensionDisplay? {
+        creations += 1
+        let new = IsolationDisplay()
+        new.ready = immediatelyReady
+        output = new
+        return new
+    }
+    override func isolationScreen(_ id: CGDirectDisplayID) -> WindowScreen? {
+        id == output?.displayID && id == isolationID ? virtual : nil
+    }
+    override func recoveryScreen(_ frame: CGRect) -> WindowScreen? { physical }
+    override func physicalScreen(_ frame: CGRect) -> WindowScreen? { WindowScreen.containing(frame, in:[physical, virtual]) }
     var canRecord = true, isLocked = false, canControl = true
     var inactive: Set<UInt32> = [6]
     var inventory = [
@@ -43,9 +69,11 @@ import Darwin
     var identity = WindowIdentity(pid: 123, started: 456, bundle_id: "org.fixture", window_id: 7)
     var frame = CGRect(x: -800, y: 300, width: 760, height: 480)
     var fullscreen = false, minWidth: CGFloat = 0, changes = 0, delayed = false
+    var beforeApply: (() -> Void)?
     func read() throws -> (frame: CGRect, fullscreen: Bool) { (frame, fullscreen) }
     func apply(_ request: CGRect, on screen: WindowScreen?) throws -> CGRect {
         precondition(!fullscreen)
+        beforeApply?()
         changes += 1
         if !delayed {
             frame = request
@@ -173,6 +201,136 @@ import Darwin
     let cleaned = try JSONSerialization.jsonObject(with: Data(contentsOf: path)) as! [Any]
     precondition(cleaned.isEmpty)
     print("PASS: physical display scale, App constraints, fullscreen, takeover, grace and exact crash recovery")
+}
+
+@MainActor private func isolationBoundaries() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at:directory) }
+    try privateDirectory(directory)
+    let path = directory.appendingPathComponent("mobile_window_restore.json")
+    let system = DesktopFixture(), target = AdaptiveFixture(), second = AdaptiveFixture()
+    let original = target.frame, identity = target.identity
+    second.identity = WindowIdentity(pid:321, started:654, bundle_id:"org.second", window_id:8)
+    var clock: TimeInterval = 0
+    func load() throws -> AdaptiveWindows {
+        try AdaptiveWindows(directory:directory, now:{ clock }, recoveryScreen:system.recoveryScreen,
+                            resolve:{ $0.window_id == 7 ? target : second })
+    }
+    var ledger = try load()
+    func service() -> ConcurrentIsolation {
+        ConcurrentIsolation(directory:directory, system:system, windows:ledger, now:{ clock })
+    }
+    var owner = service()
+    precondition(!owner.enabled && !owner.offered && !owner.busy)
+    guard ScreenExtension.available else { return }
+    func move(_ session: String = "one", _ window: AdaptiveFixture? = nil) async throws {
+        try await owner.move(session, target:window ?? target, title:"Title", appName:"Editor",
+                             ticket:owner.generation, allowed:{ true })
+    }
+    do { try await move(); fatalError("enabled without consent") } catch NodeError.launch_mode_unavailable {}
+    try owner.setEnabled(true)
+    owner = service()
+    precondition(owner.offered && system.creations == 0)
+    target.fullscreen = true
+    do { try await move(); fatalError("moved native fullscreen") } catch NodeError.unsupported_fullscreen {}
+    precondition(system.creations == 0 && target.changes == 0)
+    target.fullscreen = false
+    target.beforeApply = {
+        let saved = try! Data(contentsOf:path)
+        let first = (try! JSONSerialization.jsonObject(with:saved) as! [[String:Any]])[0]
+        precondition(first["x"] as? CGFloat == original.minX && first["y"] as? CGFloat == original.minY)
+        precondition(first["width"] as? CGFloat == original.width && first["height"] as? CGFloat == original.height)
+        target.beforeApply = nil
+    }
+    try await move()
+    try owner.resume("one")
+    let baseline = target.frame
+    precondition(system.virtual.visible.contains(baseline) && ledger.ids("one").isEmpty)
+    func adapt() throws {
+        let saved = try Data(contentsOf:path)
+        let result = try ledger.configure("one", target:target, width:420, height:600, force:false,
+                                          screen:{ owner.resizeScreen("one", frame:$0) })
+        precondition(result == .active && system.virtual.visible.contains(target.frame))
+        let data = try Data(contentsOf:path)
+        precondition(!saved.isEmpty && data == saved)
+    }
+    try adapt()
+    let restored = try ledger.restore("one", id:7)
+    precondition(restored == .restored && target.frame == baseline && ledger.ids("one").isEmpty)
+    try adapt()
+    try await move("two", second)
+    var info = [String:Any]()
+    owner.addInfo(to:&info)
+    precondition(info["isolated_window_count"] as? Int == 2 && system.creations == 1)
+    let array = info["isolated_windows"] as! [[String:Any]]
+    precondition(array[0]["window_id"] as? UInt32 == 7 && array[0]["app_name"] as? String == "Editor")
+    owner.disconnect("two", grace:false)
+    precondition(second.frame == original && system.output != nil)
+    owner.disconnect("one", grace:true)
+    clock += 19
+    try owner.resume("one")
+    clock += 21
+    owner.maintain()
+    precondition(owner.busy && system.output != nil)
+    owner.disconnect("one", grace:true)
+    clock += 20
+    owner.maintain()
+    precondition(!owner.busy && system.output == nil && target.frame == original)
+    try await move()
+    try adapt()
+    let dragged = CGRect(x:-1120, y:70, width:470, height:580)
+    target.frame = dragged
+    var ended = [String]()
+    owner.onEnd = { ended.append($0) }
+    owner.maintain()
+    ledger.releaseAll()
+    precondition(ended == ["one"] && target.frame == dragged && system.output == nil)
+    let cleared = try JSONSerialization.jsonObject(with:Data(contentsOf:path)) as! [Any]
+    precondition(cleared.isEmpty)
+    target.frame = original
+    try await move()
+    clock += 20 // prepared without a controller
+    do { try owner.resume("one"); fatalError("resumed expired handoff") } catch NodeError.session_exited {}
+    precondition(system.output == nil && target.frame == original)
+    try await move()
+    try adapt()
+    target.delayed = true
+    owner.reclaim()
+    precondition(system.output == nil && target.frame != original && owner.enabled)
+    target.delayed = false
+    clock += 5
+    ledger.expire()
+    precondition(target.frame == original)
+    try await move()
+    try adapt()
+    ledger = try load() // crash while both layers are active
+    owner = service()
+    precondition(target.frame == original && system.output == nil)
+    try await move()
+    target.identity = WindowIdentity(pid:identity.pid, started:777, bundle_id:identity.bundle_id, window_id:7)
+    let previous = target.changes
+    ledger = try load()
+    owner = service()
+    precondition(target.changes == previous)
+    target.identity = identity
+    target.frame = original
+    try await move()
+    system.isLocked = true
+    owner.maintain()
+    precondition(system.output == nil && target.frame == original)
+    system.isLocked = false
+    try await move()
+    try owner.setEnabled(false)
+    precondition(!service().offered && system.output == nil && target.frame == original)
+    try owner.setEnabled(true)
+    system.immediatelyReady = false
+    let pending = Task { @MainActor in try await move() }
+    for _ in 0..<50 where !owner.busy { try await Task.sleep(nanoseconds:1_000_000) }
+    precondition(owner.busy)
+    owner.reclaim()
+    do { try await pending.value; fatalError("late display after reclaim") } catch NodeError.session_expired {}
+    precondition(system.output == nil && !owner.busy && target.frame == original)
+    print("PASS: isolation opt-in, fullscreen, multi-lease grace, local drag, crash, lock, reclaim and delayed hot plug")
 }
 
 @main struct MacPublisherBoundarySmoke {
@@ -648,6 +806,7 @@ import Darwin
     }
     @MainActor static func main() async throws {
         try adaptiveBoundaries()
+        try await isolationBoundaries()
         catalogBoundaries()
         desktopGeometry()
         try await desktopBoundaries()

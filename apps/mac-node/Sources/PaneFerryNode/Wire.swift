@@ -9,6 +9,7 @@ enum NodeError: String, Error {
     case request_id_conflict, session_limit, window_unavailable, input_unsupported
     case clipboard_copy_failed, clipboard_invalid, desktop_locked, capture_failed
     case display_extension_unavailable, desktop_monitor_unavailable
+    case launch_mode_unavailable, unsupported_fullscreen
 }
 func identifier(_ value: String) -> Bool {
     !value.isEmpty && value.utf8.count <= 100 && value.utf8.allSatisfy {

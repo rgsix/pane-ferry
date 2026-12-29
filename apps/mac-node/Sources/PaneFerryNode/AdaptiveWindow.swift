@@ -6,9 +6,10 @@ struct WindowScreen {
     let bounds: CGRect, visible: CGRect, scale: CGFloat
     let physical: Bool
 
-    @MainActor static func current(_ frame: CGRect) -> WindowScreen? {
-        let screens = NSScreen.screens.compactMap { screen -> WindowScreen? in
+    @MainActor static func screens(only displayID: CGDirectDisplayID? = nil) -> [WindowScreen] {
+        NSScreen.screens.compactMap { screen -> WindowScreen? in
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+            guard displayID == nil || displayID == number.uint32Value else { return nil }
             let id = number.uint32Value, bounds = CGDisplayBounds(id), usable = screen.visibleFrame
             let visible = CGRect(x: bounds.minX + usable.minX - screen.frame.minX,
                                  y: bounds.minY + screen.frame.maxY - usable.maxY,
@@ -16,7 +17,20 @@ struct WindowScreen {
             return WindowScreen(bounds: bounds, visible: visible, scale: screen.backingScaleFactor,
                                 physical: desktopDisplayAvailable(id))
         }
-        return containing(frame, in: screens)
+    }
+
+    @MainActor static func current(_ frame: CGRect) -> WindowScreen? {
+        containing(frame, in: screens())
+    }
+
+    @MainActor static func recovery(_ original: CGRect) -> WindowScreen? {
+        let physical = screens().filter { $0.physical && !$0.visible.isEmpty }
+        return containing(original, in: physical) ?? physical.first
+    }
+
+    func fittingVisibleArea(_ frame: CGRect) -> CGRect {
+        bounded(CGRect(origin: frame.origin,
+                       size: CGSize(width: min(frame.width, visible.width), height: min(frame.height, visible.height))))
     }
 
     static func containing(_ frame: CGRect, in screens: [WindowScreen]) -> WindowScreen? {
@@ -78,12 +92,21 @@ struct WindowIdentity: Equatable, Codable {
         guard ProcessIdentity.read(key.pid)?.identity.started == key.started,
               let app = NSRunningApplication(processIdentifier: key.pid),
               app.bundleIdentifier == key.bundle_id, !app.isTerminated else { return nil }
-        guard AXIsProcessTrusted(), !desktopLocked() else { throw NodeError.accessibility_required }
+        // Recovery also runs on lock. This resolver only reads or restores
+        // previously leased geometry. Input has its own unlocked-session gate.
+        guard AXIsProcessTrusted() else { throw NodeError.accessibility_required }
         let owner = AXUIElementCreateApplication(key.pid)
         var values: CFTypeRef?
         guard AXUIElementCopyAttributeValue(owner, kAXWindowsAttribute as CFString, &values) == .success,
               let windows = values as? [AXUIElement] else { throw NodeError.window_unavailable }
-        guard let element = windows.first(where: { axWindowID($0) == key.window_id }) else { return nil }
+        guard let element = windows.first(where: { axWindowID($0) == key.window_id }) else {
+            // AX can temporarily omit a live window, especially on lock.
+            guard !desktopLocked(),
+                  let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, key.window_id) as? [[String:Any]],
+                  !list.contains(where: { $0[kCGWindowOwnerPID as String] as? Int32 == key.pid })
+            else { throw NodeError.window_unavailable }
+            return nil
+        }
         return AXTarget(key, element)
     }
 
@@ -136,10 +159,12 @@ enum AdaptiveState: String {
         let pid: pid_t, started: UInt64, bundle_id: String, window_id: UInt32
         let x, y, width, height: CGFloat
         let timestamp: TimeInterval
+        let isolated: Bool? // Absent in pre-isolation ledgers.
         var identity: WindowIdentity { WindowIdentity(pid: pid, started: started, bundle_id: bundle_id, window_id: window_id) }
         var frame: CGRect { CGRect(x: x, y: y, width: width, height: height) }
 
-        init(_ key: WindowIdentity, _ frame: CGRect) {
+        init(_ key: WindowIdentity, _ frame: CGRect, isolated: Bool? = nil) {
+            self.isolated = isolated
             pid = key.pid; started = key.started; bundle_id = key.bundle_id; window_id = key.window_id
             x = frame.minX; y = frame.minY; width = frame.width; height = frame.height
             timestamp = Date().timeIntervalSince1970
@@ -148,6 +173,9 @@ enum AdaptiveState: String {
     private struct Entry {
         let saved: Original, session: String
         var expected: CGRect
+        // The optional, in-display resize baseline is never written to disk.
+        var adaptiveOriginal: CGRect?
+        var relinquished = false
         var paused = false, fullscreen = false
         var deadline: TimeInterval?
         var settling: (until: TimeInterval, size: CGSize)?
@@ -155,13 +183,16 @@ enum AdaptiveState: String {
     private let path: URL
     private let resolve: @MainActor (WindowIdentity) throws -> AdaptiveTarget?
     private let now: () -> TimeInterval
+    private let recoveryScreen: @MainActor (CGRect) -> WindowScreen?
     private var entries = [UInt32: Entry]()
 
     init(directory: URL, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         recoveryScreen: @escaping @MainActor (CGRect) -> WindowScreen? = { WindowScreen.recovery($0) },
          resolve: @escaping @MainActor (WindowIdentity) throws -> AdaptiveTarget? = { try AXTarget.resolve($0) }) throws {
         self.path = directory.appendingPathComponent("mobile_window_restore.json")
         self.resolve = resolve
         self.now = now
+        self.recoveryScreen = recoveryScreen
         if FileManager.default.fileExists(atPath: path.path) {
             let originals = try JSONDecoder().decode([Original].self, from: Data(contentsOf: path))
             for saved in originals where saved.width > 0 && saved.height > 0 && saved.pid > 0 && !saved.bundle_id.isEmpty {
@@ -177,7 +208,27 @@ enum AdaptiveState: String {
     }
 
     func ids(_ session: String) -> [UInt32] {
-        entries.compactMap { $0.value.session == session ? $0.key : nil }
+        entries.compactMap { $0.value.session == session && $0.value.adaptiveOriginal != nil ? $0.key : nil }
+    }
+
+    /// Persist one physical original before AX changes position or size.
+    func beginIsolation(_ session: String, identity: WindowIdentity, frame: CGRect) throws {
+        let id = identity.window_id
+        guard entries[id] == nil else { throw NodeError.session_controlled }
+        entries[id] = Entry(saved: Original(identity, frame, isolated: true), session: session, expected: frame)
+        do { try persist() } catch { entries.removeValue(forKey: id); throw error }
+    }
+
+    func endIsolation(_ session: String, id: UInt32, local: Bool) {
+        guard let entry = entries[id], entry.session == session, entry.saved.isolated == true else { return }
+        entries[id]?.relinquished = local
+        entries[id]?.deadline = 0
+        expire()
+    }
+
+    func currentTarget(_ identity: WindowIdentity) throws -> AdaptiveTarget? {
+        guard let target = try resolve(identity), target.identity == identity else { return nil }
+        return target
     }
 
     private func observe(_ entry: inout Entry, frame: CGRect, fullscreen: Bool) -> AdaptiveState? {
@@ -206,8 +257,8 @@ enum AdaptiveState: String {
     }
 
     func maintain(_ session: String, id: UInt32) throws -> AdaptiveState? {
-        guard var entry = entries[id], entry.session == session,
-              let target = try resolve(entry.saved.identity), target.identity == entry.saved.identity else { return nil }
+        guard var entry = entries[id], entry.session == session, entry.adaptiveOriginal != nil,
+              let target = try currentTarget(entry.saved.identity) else { return nil }
         let actual = try target.read()
         let state = observe(&entry, frame: actual.frame, fullscreen: actual.fullscreen)
         entries[id] = entry
@@ -220,16 +271,20 @@ enum AdaptiveState: String {
         let actual = try target.read()
         if var entry = entries[id] {
             guard entry.saved.identity == key, entry.session == session else { throw NodeError.session_controlled }
-            _ = observe(&entry, frame: actual.frame, fullscreen: actual.fullscreen)
+            if entry.adaptiveOriginal != nil {
+                _ = observe(&entry, frame: actual.frame, fullscreen: actual.fullscreen)
+            }
             entries[id] = entry
             if entry.paused && !force && !actual.fullscreen { return .pausedLocal }
         }
         if actual.fullscreen { return .fullscreen }
         guard let screen = screen(actual.frame) else { throw NodeError.window_unavailable }
         if entries[id] == nil {
+            guard screen.physical else { throw NodeError.window_unavailable }
             entries[id] = Entry(saved: Original(key, actual.frame), session: session, expected: actual.frame)
             do { try persist() } catch { entries.removeValue(forKey: id); throw error }
         }
+        if entries[id]?.adaptiveOriginal == nil { entries[id]?.adaptiveOriginal = actual.frame }
         let desired = screen.fit(actual.frame, width: width, height: height)
         let accepted = try target.apply(desired, on: screen)
         entries[id]?.expected = accepted
@@ -238,13 +293,23 @@ enum AdaptiveState: String {
         return .active
     }
 
-    func restore(_ session: String, id: UInt32) throws -> AdaptiveState? {
+    func restore(_ session: String, id: UInt32, ending: Bool = false) throws -> AdaptiveState? {
         guard let entry = entries[id], entry.session == session else { return nil }
+        let inIsolation = !ending && entry.saved.isolated == true
+        if inIsolation && entry.adaptiveOriginal == nil { return nil }
         var result: AdaptiveState?
-        if let target = try resolve(entry.saved.identity), target.identity == entry.saved.identity {
+        if !entry.relinquished, let target = try currentTarget(entry.saved.identity) {
             guard try !target.read().fullscreen else { return .fullscreen }
-            let original = entry.saved.frame
-            let actual = try target.apply(original, on: nil)
+            var original = entry.saved.frame
+            var screen: WindowScreen?
+            if inIsolation, let baseline = entry.adaptiveOriginal {
+                original = baseline
+            } else if entry.saved.isolated == true {
+                guard let destination = recoveryScreen(original) else { throw NodeError.window_unavailable }
+                screen = destination
+                original = destination.fittingVisibleArea(original)
+            }
+            let actual = try target.apply(original, on: screen)
             // A successful AX setter can still be clamped by the application.
             // Retain the durable original until the readback confirms the move.
             guard abs(actual.minX - original.minX) <= 1, abs(actual.minY - original.minY) <= 1,
@@ -252,13 +317,21 @@ enum AdaptiveState: String {
             else { throw NodeError.window_unavailable }
             result = .restored
         }
+        if inIsolation {
+            entries[id]?.adaptiveOriginal = nil
+            entries[id]?.paused = false
+            entries[id]?.settling = nil
+            return result
+        }
         entries.removeValue(forKey: id)
         do { try persist() } catch { entries[id] = entry; throw error }
         return result
     }
 
     func disconnect(_ session: String, grace: Bool) {
-        for id in ids(session) { entries[id]?.deadline = now() + (grace ? 20 : 0) }
+        for id in ids(session) where entries[id]?.saved.isolated != true {
+            entries[id]?.deadline = now() + (grace ? 20 : 0)
+        }
         if !grace { expire() }
     }
 
@@ -272,7 +345,7 @@ enum AdaptiveState: String {
             // Temporarily unavailable AX permissions or native fullscreen:
             // keep the original on disk until we can restore it safely.
             entries[id]?.deadline = now() + 5
-            _ = try? restore(entry.session, id: id)
+            _ = try? restore(entry.session, id: id, ending: true)
         }
     }
 

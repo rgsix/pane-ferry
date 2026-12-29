@@ -51,6 +51,17 @@ func desktopDisplayAvailable(_ id: CGDirectDisplayID) -> Bool {
         PFExtensionDisplay(width: 1920, height: 1080, refreshRate: 60, hiDPI: false,
                            name: "窗渡并发隔离屏", productID: 2, serialNum: 2)
     }
+    func isolationScreen(_ id: CGDirectDisplayID) -> WindowScreen? {
+        guard id == isolationID, id != extensionID, id != mainDisplayID,
+              CGDisplayIsActive(id) != 0, CGDisplayIsOnline(id) != 0, CGDisplayIsInMirrorSet(id) == 0,
+              CGDisplayVendorNumber(id) == 0x5046, CGDisplayModelNumber(id) == 2,
+              let screen = WindowScreen.screens(only: id).first, !screen.visible.isEmpty,
+              !WindowScreen.screens().contains(where: { $0.physical && $0.bounds.intersects(screen.bounds) })
+        else { return nil }
+        return screen
+    }
+    func physicalScreen(_ frame: CGRect) -> WindowScreen? { WindowScreen.current(frame) }
+    func recoveryScreen(_ frame: CGRect) -> WindowScreen? { WindowScreen.recovery(frame) }
     var recording: Bool { CGPreflightScreenCaptureAccess() }
     var locked: Bool { desktopLocked() }
     var trusted: Bool { AXIsProcessTrusted() }
