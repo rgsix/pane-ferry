@@ -83,8 +83,11 @@ impl Capture {
             );
             Ok(())
         } else {
-            paneferry_protocol::dimensions(width, height)
+            super::composition::window_capture_size(width, height)
         }
+    }
+    pub fn pool_size(&self) -> (u32, u32) {
+        (self.size.Width as u32, self.size.Height as u32)
     }
     fn create(
         handle: usize,

@@ -839,7 +839,7 @@ mod tests {
                 bottom: height as i32,
             };
             gpu.begin(width, height, rect)?;
-            gpu.paint(&layer, rect)?;
+            gpu.paint(&layer, rect, [0, 0])?;
             for mode in [
                 crate::color::ColorMode::Compatible,
                 crate::color::ColorMode::Full,

@@ -2,6 +2,7 @@ mod adaptive;
 mod applications;
 mod blend;
 mod capture;
+mod composition;
 mod gpu;
 mod monitor;
 mod scene;
@@ -228,6 +229,16 @@ fn validate(target: &Target) -> Result<()> {
             );
         }
         Ok(())
+    }
+}
+impl From<RECT> for crate::Rect {
+    fn from(r: RECT) -> Self {
+        Self {
+            x: r.left,
+            y: r.top,
+            width: r.right.abs_diff(r.left),
+            height: r.bottom.abs_diff(r.top),
+        }
     }
 }
 fn bounds(target: &Target) -> Result<RECT> {

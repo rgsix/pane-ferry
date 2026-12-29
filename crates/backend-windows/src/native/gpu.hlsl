@@ -3,7 +3,7 @@ cbuffer Params : register(b0) {
     int canvasLeft, canvasTop, canvasWidth, canvasHeight;
     int surfaceLeft, surfaceTop, surfaceWidth, surfaceHeight;
     uint left, top, right, bottom;
-    uint fullChroma, pad0, pad1, pad2;
+    uint fullChroma, sourceX, sourceY, pad;
 };
 Texture2D<float4> source : register(t0);
 Texture2D<uint> composed : register(t1);
@@ -16,6 +16,7 @@ void compose(uint3 id : SV_DispatchThreadID) {
     if(p.x>=right || p.y>=bottom) return;
     int2 s=int2(canvasLeft,canvasTop)+int2(p)*int2(canvasWidth,canvasHeight)/int2(width,height)-int2(surfaceLeft,surfaceTop);
     s=clamp(s,int2(0,0),int2(surfaceWidth-1,surfaceHeight-1));
+    s+=int2(sourceX,sourceY);
     uint4 rgba=(uint4)round(saturate(source.Load(int3(s,0)))*255.0);
     if(rgba.a==0) return;
     uint old=canvas[p];

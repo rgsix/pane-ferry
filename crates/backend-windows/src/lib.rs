@@ -9,6 +9,11 @@ mod placement;
 pub use placement::{Placement, Rect};
 #[cfg(windows)]
 mod native;
+#[cfg(all(test, not(windows)))]
+mod native {
+    mod blend;
+    mod composition;
+}
 #[cfg(any(windows, test))]
 mod pixels;
 #[cfg(windows)]

@@ -32,16 +32,16 @@ fn benchmark_native_scene_composition() {
         let mut times = Vec::new();
         for iteration in 0..140 {
             let start = Instant::now();
-            paint_base(
-                &layout,
-                rect,
-                2560,
-                1440,
+            layout.canvas().paint_base(
+                rect.into(),
+                Crop::full(2560),
                 std::hint::black_box(&pixels),
                 &mut output,
             );
             if layers == 2 {
-                paint(&layout, overlay, 800, 600, &popup, &mut output);
+                layout
+                    .canvas()
+                    .paint(overlay.into(), Crop::full(800), &popup, &mut output);
             }
             std::hint::black_box(&output);
             if iteration >= 20 {
@@ -75,10 +75,7 @@ fn existing_application_and_dialog_share_one_encoded_scene() -> Result<()> {
             .surfaces
             .iter()
             .any(|s| s.target.id == child_id)
-            && scene
-                .layers
-                .get(&child_id)
-                .is_some_and(|l| l.pixels.is_some())
+            && scene.layers.get(&child_id).is_some_and(|l| l.size.0 > 0)
     })?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -117,11 +114,9 @@ fn composition_handles_negative_offsets_alpha_and_downscaling() {
         surfaces: vec![],
     };
     let mut canvas = vec![0; 100 * 50 * 4];
-    paint(
-        &layout,
-        rect,
-        200,
-        100,
+    layout.canvas().paint(
+        rect.into(),
+        Crop::full(200),
         &[0, 0, 255, 255].repeat(200 * 100),
         &mut canvas,
     );
@@ -131,11 +126,9 @@ fn composition_handles_negative_offsets_alpha_and_downscaling() {
         right: 50,
         bottom: 25,
     };
-    paint(
-        &layout,
-        overlay,
-        100,
-        50,
+    layout.canvas().paint(
+        overlay.into(),
+        Crop::full(100),
         &[0, 128, 0, 128].repeat(100 * 50),
         &mut canvas,
     );
@@ -183,8 +176,12 @@ fn first_layer_matches_cleared_canvas_including_gaps_scaling_and_transparency() 
             }
             let mut expected = [24, 24, 24, 255].repeat((width * height) as usize);
             let mut actual = vec![213; expected.len()];
-            paint(&layout, surface, w, h, &pixels, &mut expected);
-            paint_base(&layout, surface, w, h, &pixels, &mut actual);
+            layout
+                .canvas()
+                .paint(surface.into(), Crop::full(w), &pixels, &mut expected);
+            layout
+                .canvas()
+                .paint_base(surface.into(), Crop::full(w), &pixels, &mut actual);
             assert_eq!(actual, expected);
         }
     }
@@ -501,11 +498,9 @@ fn native_size_composition_preserves_pixels_and_premultiplied_alpha() {
         right: -7,
         bottom: -18,
     };
-    paint(
-        &layout,
-        rect,
-        2,
-        2,
+    layout.canvas().paint(
+        rect.into(),
+        Crop::full(2),
         &[1, 2, 3, 255, 0, 64, 0, 128, 0, 0, 0, 0, 4, 5, 6, 255],
         &mut pixels,
     );

@@ -89,7 +89,8 @@ struct Params {
     surface: [i32; 4],
     region: [u32; 4],
     full: u32,
-    padding: [u32; 3],
+    source_offset: [u32; 2],
+    padding: u32,
 }
 pub struct Layer {
     pub texture: ID3D11Texture2D,
@@ -405,12 +406,24 @@ impl Compositor {
         }
         Ok(())
     }
-    pub fn paint(&mut self, layer: &Layer, rect: windows::Win32::Foundation::RECT) -> Result<()> {
+    pub fn paint(
+        &mut self,
+        layer: &Layer,
+        rect: windows::Win32::Foundation::RECT,
+        offset: [u32; 2],
+    ) -> Result<()> {
         let p = &mut self.current;
         let [cx, cy, cw, ch] = p.canvas;
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         ensure!(
-            rect.right - rect.left == layer.width as i32
-                && rect.bottom - rect.top == layer.height as i32,
+            width > 0
+                && height > 0
+                && offset[0]
+                    .checked_add(width as u32)
+                    .is_some_and(|end| end <= layer.width)
+                && offset[1]
+                    .checked_add(height as u32)
+                    .is_some_and(|end| end <= layer.height),
             "GPU layer size mismatch"
         );
         let left = ((rect.left - cx) as i64 * p.width as i64 / cw as i64).max(0) as u32;
@@ -422,7 +435,8 @@ impl Compositor {
         if right <= left || bottom <= top {
             return Ok(());
         }
-        p.surface = [rect.left, rect.top, layer.width as i32, layer.height as i32];
+        p.surface = [rect.left, rect.top, width, height];
+        p.source_offset = offset;
         p.region = [left, top, right, bottom];
         self.update();
         unsafe {
@@ -682,11 +696,28 @@ mod tests {
                 )?;
             }
             let layer = Layer::new(&gpu.device, texture.unwrap(), w, h)?;
+            // Reuse the full texture with borders on all four sides. Verify
+            // that the shader addresses the cropped texels before conversion.
+            let inner = RECT {
+                right: rect.right - 2,
+                bottom: rect.bottom - 2,
+                ..rect
+            };
+            gpu.begin(w - 2, h - 2, inner)?;
+            gpu.paint(&layer, inner, [1, 1])?;
+            let cropped: Vec<_> = expected
+                .chunks_exact(w as usize * 4)
+                .skip(1)
+                .take(h as usize - 2)
+                .flat_map(|row| &row[4..row.len() - 4])
+                .copied()
+                .collect();
+            assert_eq!(gpu.read_bgra()?, cropped);
             gpu.begin(w, h, rect)?;
-            gpu.paint(&layer, rect)?;
+            gpu.paint(&layer, rect, [0, 0])?;
             // Overlay the same semi-transparent surface again; verifies UAV
             // ordering and blending against the already composed background.
-            gpu.paint(&layer, rect)?;
+            gpu.paint(&layer, rect, [0, 0])?;
             super::super::blend::over(&pixels, &mut expected, false);
             for mode in [
                 ColorMode::Compatible,

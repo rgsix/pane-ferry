@@ -6,12 +6,7 @@ use windows::Win32::Graphics::Gdi::{
 
 fn rect(r: RECT) -> Result<Rect> {
     ensure!(r.right > r.left && r.bottom > r.top, "window_unavailable");
-    Ok(Rect {
-        x: r.left,
-        y: r.top,
-        width: r.right.abs_diff(r.left),
-        height: r.bottom.abs_diff(r.top),
-    })
+    Ok(r.into())
 }
 
 pub(super) fn placement(target: &Target) -> Result<Placement> {

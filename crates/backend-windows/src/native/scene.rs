@@ -1,5 +1,8 @@
 //! Compose validated application surfaces or an explicitly authorized monitor.
-use super::*;
+use super::{
+    composition::{Canvas, Crop},
+    *,
+};
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
@@ -22,6 +25,7 @@ pub fn claimed_as_secondary(window: HWND) -> bool {
 struct Surface {
     target: Target,
     rect: RECT,
+    outer: Option<crate::Rect>,
 }
 #[derive(Clone, PartialEq)]
 struct Layout {
@@ -30,9 +34,20 @@ struct Layout {
     height: u32,
     surfaces: Vec<Surface>,
 }
+impl Layout {
+    fn canvas(&self) -> Canvas {
+        Canvas {
+            rect: self.rect.into(),
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
 struct Layer {
     capture: capture::Capture,
-    pixels: Option<(u32, u32, Vec<u8>)>,
+    size: (u32, u32),
+    crop: Crop,
+    pixels: Vec<u8>,
     texture: Option<gpu::Layer>,
 }
 pub struct Scene {
@@ -192,6 +207,7 @@ impl Scene {
                 surfaces: vec![Surface {
                     target: self.anchor.clone(),
                     rect,
+                    outer: None,
                 }],
             };
             return Ok(());
@@ -234,6 +250,11 @@ impl Scene {
             {
                 continue;
             }
+            let mut outer = RECT::default();
+            let outer = (unsafe { GetWindowRect(window, &mut outer) }.is_ok()
+                && outer.right > outer.left
+                && outer.bottom > outer.top)
+                .then(|| outer.into());
             let mut held = leases().lock().unwrap();
             if held
                 .get(&target.id)
@@ -245,7 +266,11 @@ impl Scene {
                 target.id.clone(),
                 (target.handle as u64, self.lease.clone()),
             );
-            surfaces.push(Surface { target, rect });
+            surfaces.push(Surface {
+                target,
+                rect,
+                outer,
+            });
         }
         // EnumWindows gives front-to-back order; paint the anchor/back layers first.
         surfaces.reverse();
@@ -388,7 +413,6 @@ impl Scene {
         if self.layout.surfaces.is_empty() {
             return Ok(None);
         }
-        let mut changed = self.pixels_changed || self.composed_revision != Some(self.revision);
         for surface in &self.layout.surfaces {
             if let Err(error) = validate(&surface.target) {
                 if surface.target.id == self.anchor.id {
@@ -410,13 +434,14 @@ impl Scene {
                     surface.target.id.clone(),
                     Layer {
                         capture,
-                        pixels: None,
+                        size: (0, 0),
+                        crop: Crop::default(),
+                        pixels: Vec::new(),
                         texture: None,
                     },
                 );
             }
             let layer = self.layers.get_mut(&surface.target.id).unwrap();
-            let pixels = layer.pixels.get_or_insert_with(|| (0, 0, Vec::new()));
             let captured = if let Some(gpu) = &self.gpu {
                 match layer.capture.frame_texture()? {
                     Some((w, h, texture)) => {
@@ -430,29 +455,32 @@ impl Scene {
                     None => None,
                 }
             } else {
-                match layer.capture.frame_into(&mut pixels.2) {
+                match layer.capture.frame_into(&mut layer.pixels) {
                     Ok(frame) => frame,
                     Err(error) if surface.target.id == self.anchor.id => return Err(error),
                     Err(_) => return Ok(None),
                 }
             };
-            if let Some((width, height)) = captured {
-                pixels.0 = width;
-                pixels.1 = height;
-                changed = true;
+            if let Some(size) = captured {
+                layer.size = size;
                 // Keep dirtiness if a later popup is still resizing/not ready
                 // and this attempt returns before composition.
                 self.pixels_changed = true;
             }
-            let Some((w, h, _)) = &layer.pixels else {
-                return Ok(None);
-            };
-            if *w != (surface.rect.right - surface.rect.left) as u32
-                || *h != (surface.rect.bottom - surface.rect.top) as u32
-            {
+            // Recreating the pool drops its first frame. Do not reinterpret a
+            // cached old texture as a different crop while waiting for the next.
+            if layer.size != layer.capture.pool_size() {
                 return Ok(None);
             }
+            let Some(crop) = Crop::for_frame(surface.rect.into(), surface.outer, layer.size) else {
+                return Ok(None);
+            };
+            if crop != layer.crop {
+                layer.crop = crop;
+                self.pixels_changed = true;
+            }
         }
+        let changed = self.pixels_changed || self.composed_revision != Some(self.revision);
         if changed {
             self.refresh_remaining = 12;
         }
@@ -483,12 +511,11 @@ impl Scene {
                 let _timing = crate::metrics::span("gpu.compose_submit");
                 gpu.begin(self.layout.width, self.layout.height, self.layout.rect)?;
                 for surface in &self.layout.surfaces {
+                    let layer = &self.layers[&surface.target.id];
                     gpu.paint(
-                        self.layers[&surface.target.id]
-                            .texture
-                            .as_ref()
-                            .context("GPU layer unavailable")?,
+                        layer.texture.as_ref().context("GPU layer unavailable")?,
                         surface.rect,
+                        layer.crop.offset,
                     )?;
                 }
             }
@@ -498,12 +525,18 @@ impl Scene {
                 24,
             );
             if !cached {
+                let canvas = self.layout.canvas();
                 for (index, surface) in self.layout.surfaces.iter().enumerate() {
-                    let (w, h, pixels) = self.layers[&surface.target.id].pixels.as_ref().unwrap();
+                    let layer = &self.layers[&surface.target.id];
                     if index == 0 {
-                        paint_base(&self.layout, surface.rect, *w, *h, pixels, &mut output);
+                        canvas.paint_base(
+                            surface.rect.into(),
+                            layer.crop,
+                            &layer.pixels,
+                            &mut output,
+                        );
                     } else {
-                        paint(&self.layout, surface.rect, *w, *h, pixels, &mut output);
+                        canvas.paint(surface.rect.into(), layer.crop, &layer.pixels, &mut output);
                     }
                 }
             }
@@ -634,68 +667,6 @@ impl Drop for Scene {
             .lock()
             .unwrap()
             .retain(|_, (_, lease)| lease != &self.lease);
-    }
-}
-
-fn paint_base(layout: &Layout, rect: RECT, w: u32, h: u32, source: &[u8], output: &mut [u8]) {
-    if rect == layout.rect && w == layout.width && h == layout.height {
-        // Fuse canvas initialization with the first layer. Opaque pixels are
-        // copied once; translucent borders still blend over the same backdrop.
-        blend::over(source, output, true);
-    } else {
-        output.fill(24);
-        for pixel in output.as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
-        }
-        paint(layout, rect, w, h, source, output);
-    }
-}
-
-fn paint(layout: &Layout, rect: RECT, w: u32, h: u32, source: &[u8], output: &mut [u8]) {
-    let canvas_w = (layout.rect.right - layout.rect.left) as i64;
-    let canvas_h = (layout.rect.bottom - layout.rect.top) as i64;
-    let left =
-        ((rect.left - layout.rect.left) as i64 * layout.width as i64 / canvas_w).max(0) as usize;
-    let top =
-        ((rect.top - layout.rect.top) as i64 * layout.height as i64 / canvas_h).max(0) as usize;
-    let right = (((rect.right - layout.rect.left) as i64 * layout.width as i64 + canvas_w - 1)
-        / canvas_w)
-        .min(layout.width as i64) as usize;
-    let bottom = (((rect.bottom - layout.rect.top) as i64 * layout.height as i64 + canvas_h - 1)
-        / canvas_h)
-        .min(layout.height as i64) as usize;
-    if right <= left || bottom <= top {
-        return;
-    }
-    if canvas_w == layout.width as i64 && canvas_h == layout.height as i64 {
-        // Native-size scenes need no resampling or per-pixel divisions. Most
-        // application pixels are opaque; retain blending at translucent borders.
-        for y in top..bottom {
-            let sy = (layout.rect.top + y as i32 - rect.top) as usize;
-            let sx = (layout.rect.left + left as i32 - rect.left) as usize;
-            let src = &source[(sy * w as usize + sx) * 4..][..(right - left) * 4];
-            let dst = &mut output[(y * layout.width as usize + left) * 4..][..src.len()];
-            blend::over(src, dst, false);
-        }
-        return;
-    }
-    for y in top..bottom {
-        for x in left..right {
-            let sx = (layout.rect.left as i64 + x as i64 * canvas_w / layout.width as i64
-                - rect.left as i64)
-                .clamp(0, w as i64 - 1) as usize;
-            let sy = (layout.rect.top as i64 + y as i64 * canvas_h / layout.height as i64
-                - rect.top as i64)
-                .clamp(0, h as i64 - 1) as usize;
-            let src = &source[(sy * w as usize + sx) * 4..][..4];
-            let dst = &mut output[(y * layout.width as usize + x) * 4..][..4];
-            let alpha = src[3] as u16;
-            for c in 0..3 {
-                dst[c] =
-                    (src[c] as u16 + (dst[c] as u16 * (255 - alpha) + 127) / 255).min(255) as u8;
-            }
-            dst[3] = 255;
-        }
     }
 }
 
