@@ -109,7 +109,7 @@ Windows 电脑准备好后的验收清单：
 6. 窗口缩放、125%/150%/200% DPI、跨屏、最小化恢复，检查画面、点击坐标、关键帧与尺寸版本一致。
 7. 关闭源窗口、销毁后快速重建窗口、锁屏、关闭共享、撤销配对，检查旧会话和输入立即失效。
 8. 分别在单屏、复制、双物理扩展屏和虚拟显示器环境发送扩展邀请。确认主屏始终不被借用，虚拟屏优先，借用屏从整桌面列表消失。核对实际分辨率、混合 DPI、负坐标点击、撤回触控、断网重连及退出后的模式恢复。
-9. 用上文输入框运行 `cargo test -p paneferry-backend-windows --test input_activation isolated_input_preserves_foreground_and_cursor -- --ignored`。核对后台输入期间本机前台和指针不变，再手动验收临时激活、切回本机、跨屏拖动、收回和崩溃后重启归还。
+9. 单独启动上文的输入框并保持在后台，运行 `cargo test -p paneferry-backend-windows --test isolated_input -- --ignored`。核对后台输入期间本机前台和指针不变，再手动验收临时激活、切回本机、跨屏拖动、收回和崩溃后重启归还。
 
 参考系统接口：[WGC 指定窗口](https://learn.microsoft.com/en-us/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow)、[Media Foundation H.264 编码器](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder)、[SendInput 权限边界](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)。
 
