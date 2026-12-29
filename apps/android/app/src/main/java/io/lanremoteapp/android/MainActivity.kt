@@ -51,9 +51,12 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.UUID
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 
 // Intent and saved state must never contain a launch request, peer invitation or display offer.
 // Single-use, main thread only. Process recreation intentionally requires another user action.
@@ -129,8 +132,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         model.refreshGestureMode()
-        // A permission or scanner result may just have opened the confirmation dialog.
-        if (model.edit !is Edit.Add) model.reload()
+        model.refresh()
     }
 }
 
@@ -162,9 +164,28 @@ internal sealed interface Edit {
     fun showsAddress(fields: PairFields) = this is Address || (this is Add && (addressExpanded || fields.invalidAddress))
 }
 
+// Main thread only. The first request and peer switches start immediately.
+// HomeModel cancels superseded calls, so a burst leaves one trailing read
+// instead of dropping the resume that followed a host policy change.
+internal class WorkbenchRefresh(
+    private val clock: TimeSource = TimeSource.Monotonic,
+    private val fetch: suspend (String) -> Overview,
+) {
+    private var lastPeer: String? = null
+    private var started = clock.markNow()
+
+    suspend fun read(peerId: String): Overview {
+        if (lastPeer == peerId) delay(300.milliseconds - started.elapsedNow())
+        lastPeer = peerId
+        started = clock.markNow()
+        return fetch(peerId)
+    }
+}
+
 internal class HomeModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("controls", Context.MODE_PRIVATE)
     private var query: Job? = null
+    private val remote = WorkbenchRefresh { peerId -> PaneFerryClient.overview(app, peerId) }
     private var initial = true
     var devices by mutableStateOf<Devices?>(null)
     var nearby by mutableStateOf<List<DiscoveredDevice>>(emptyList())
@@ -194,22 +215,28 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
         prefs.gestureMode = mode
     }
 
-    fun reload(id: String? = selected?.id) {
+    fun refresh() {
+        // A permission or scanner result may just have opened the confirmation dialog.
+        if (edit !is Edit.Add) reload(keepOverview = workbench)
+    }
+
+    fun reload(id: String? = selected?.id, keepOverview: Boolean = false) {
         if (saving) return
         query?.cancel()
         loading = true
         error = null
-        overview = null
+        if (!keepOverview || id != selected?.id) overview = null
         query = viewModelScope.launch {
             try {
                 val status = PaneFerryClient.status(getApplication())
                 devices = status
                 val peer = status.peers.firstOrNull { it.id == id } ?: status.peers.firstOrNull()
+                if (peer?.id != selected?.id) overview = null
                 selected = peer
                 if (initial) workbench = peer != null
                 initial = false
                 if (workbench && peer != null) {
-                    overview = PaneFerryClient.overview(getApplication(), peer.id)
+                    overview = remote.read(peer.id)
                     devices = PaneFerryClient.status(getApplication())
                 } else if (!workbench && edit == null) {
                     nearbyWarning = null
@@ -225,6 +252,7 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                overview = null
                 error = messageFor(e.message)
             } finally {
                 if (query == coroutineContext[Job]) loading = false
@@ -276,7 +304,7 @@ private fun Home(model: HomeModel, scan: () -> Unit, launch: (Launch) -> Unit) {
                 Image(painterResource(R.drawable.ic_paneferry), null, Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)))
                 Text(stringResource(R.string.app_name), Modifier.padding(start = 10.dp).weight(1f),
                     style = MaterialTheme.typography.titleLarge)
-                TextButton(onClick = { model.reload() }, enabled = !model.loading) { Text("刷新") }
+                TextButton(onClick = model::refresh, enabled = !model.loading && !model.saving) { Text("刷新") }
             }
             TabRow(if (work) 0 else 1, Modifier.widthIn(max = 760.dp), containerColor = Color.Transparent) {
                 for ((index, label) in listOf("工作台", "设备").withIndex()) {
