@@ -377,14 +377,18 @@ private fun Workbench(model: HomeModel, peer: Peer, launch: (Launch) -> Unit) {
                 contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (filtered.isEmpty()) item { Muted(if (search.isBlank()) "暂无可用应用" else "未找到匹配的应用") }
                 items(filtered) { app ->
-                    CatalogRow(app, "在原桌面打开", enabled = app.desktop, detail = null, open = { open(app.launchApp()) },
-                        isolated = if (app.supports("isolated")) ({ open(app.launchApp(true)) }) else null)
+                    val separate = app.supports("isolated")
+                    CatalogRow(app, "在原桌面打开", enabled = app.desktop,
+                        detail = if (separate && app.desktop) "打开（原桌面）" else null,
+                        open = { open(app.launchApp()) }, isolationAction = isolationName(overview.concurrentWindow),
+                        isolated = if (separate) ({ open(app.launchApp(isolated = true)) }) else null)
                 }
             }
         } else {
             LazyColumn(Modifier.fillMaxWidth().weight(1f), state = windowsState,
                 contentPadding = PaddingValues(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                catalog("运行中的窗口", overview.windows, "连接") { open(it.connect()) }
+                catalog("运行中的窗口", overview.windows, "连接",
+                    onIsolate = { open(it.connect(isolated = true)) }) { open(it.connect()) }
                 catalog("可恢复会话", overview.sessions, "恢复") { open(it.connect()) }
                 if (overview.desktops.isNotEmpty()) {
                     catalog("整桌面", overview.desktops, "查看") { open(it.monitor()) }
@@ -447,10 +451,22 @@ private fun WorkbenchControls(model: HomeModel, selected: Peer) {
     }
 }
 
-private fun LazyListScope.catalog(title: String, list: List<Entry>, action: String, onClick: (Entry) -> Unit) {
+private fun LazyListScope.catalog(
+    title: String,
+    list: List<Entry>,
+    action: String,
+    onIsolate: ((Entry) -> Unit)? = null,
+    onClick: (Entry) -> Unit,
+) {
     item { Section(title, list.size) }
     if (list.isEmpty()) item { Muted("暂无$title") }
-    items(list) { entry -> CatalogRow(entry, action, open = { onClick(entry) }) }
+    if (onIsolate != null && list.any { it.canAttachIsolated }) {
+        item { Muted("点窗口直接连接，选「并发隔离」可将窗口移到 Mac 隔离屏。") }
+    }
+    items(list) { entry ->
+        CatalogRow(entry, action, open = { onClick(entry) },
+            isolated = if (onIsolate != null && entry.canAttachIsolated) ({ onIsolate(entry) }) else null)
+    }
 }
 
 @Composable
@@ -470,12 +486,20 @@ private fun InitialBadge(name: String) {
 }
 
 @Composable
+internal fun IsolationBadge(label: String) {
+    Text(label, Modifier.background(MaterialTheme.colorScheme.primaryContainer, CircleShape)
+        .padding(horizontal = 9.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.onPrimaryContainer,
+        style = MaterialTheme.typography.labelMedium, maxLines = 1)
+}
+
+@Composable
 private fun CatalogRow(
     item: Entry,
     action: String,
     enabled: Boolean = true,
     detail: String? = item.detail,
     open: () -> Unit,
+    isolationAction: String = "并发隔离",
     isolated: (() -> Unit)? = null,
 ) {
     val clickable = if (enabled && item.reason == null)
@@ -492,14 +516,17 @@ private fun CatalogRow(
                         color = if (item.reason == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
                 }
             }
-            if (isolated != null) Box {
-                var menu by remember(item.id) { mutableStateOf(false) }
-                TextButton({ menu = true }, enabled = item.reason == null) { Text("更多") }
-                DropdownMenu(menu, { menu = false }) {
-                    DropdownMenuItem(text = { Text("独立运行") }, onClick = { menu = false; isolated() })
+            if (isolated != null) {
+                FilledTonalButton(isolated, enabled = item.reason == null,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    shape = CircleShape) {
+                    Text(isolationAction, maxLines = 1)
                 }
-            } else if (enabled && item.reason == null) {
-                Text("›", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleLarge)
+            } else {
+                item.isolationBadge?.let { IsolationBadge(it) }
+                if (enabled && item.reason == null) {
+                    Text("›", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleLarge)
+                }
             }
         }
     }

@@ -22,6 +22,8 @@ internal fun messageFor(code: String?): String = when (code) {
     "wayland_bridge_failed", "wayland_bridge_unavailable", "wayland_capture_unavailable" -> "请检查源设备的 GNOME 桌面桥接"
     "connection_failed", "session_inactive", "operation_failed" -> "无法连接，请检查设备地址、网络和共享状态"
     "unsupported_capability", "input_unsupported" -> "源设备暂不支持此操作"
+    "launch_mode_unavailable" -> "电脑端未开启此运行方式，请刷新列表"
+    "unsupported_fullscreen" -> "请先在电脑端退出原生全屏，再试一次"
     "invalid_protocol", "invalid_video" -> "无法识别远端数据，请检查两端版本"
     "decoder_failed" -> "无法解码画面，请断开后重试"
     "input_queue_full" -> "操作过快，请稍后再试"
@@ -186,7 +188,16 @@ internal class Devices(data: JSONObject) {
 private fun JSONObject.dimension(key: String) =
     (opt(key) as? Number)?.toString()?.toIntOrNull()?.takeIf { it > 0 }
 
-internal class Entry(data: JSONObject, appNames: Map<String, String> = emptyMap()) {
+internal fun JSONObject.launchMode() = if (opt("launch_mode") == "isolated") "isolated" else "desktop"
+
+internal fun isolationName(concurrentWindow: Boolean) = if (concurrentWindow) "并发隔离" else "独立运行"
+
+internal class Entry(
+    data: JSONObject,
+    appNames: Map<String, String> = emptyMap(),
+    linkedSession: Entry? = null,
+    concurrentWindow: Boolean = false,
+) {
     val session = data.text("session_id")
     val id = data.text("id") ?: requireNotNull(session)
     // Application metadata is for display only. Connections still use the listed window/session ID.
@@ -200,19 +211,32 @@ internal class Entry(data: JSONObject, appNames: Map<String, String> = emptyMap(
         if (width != null && height != null) "$width × $height" else null,
         if (data.optBoolean("minimized")) "已最小化" else null,
     ).joinToString(" · ").takeIf { it.isNotEmpty() }
-    val reason = data.text("unavailable_reason")?.let(::messageFor)
-        ?: if (data.optBoolean("controlled")) messageFor("session_busy") else null
+    val reason: String? = data.text("unavailable_reason")?.let(::messageFor)
+        ?: if (data.optBoolean("controlled")) messageFor("session_busy") else linkedSession?.reason
+    val launchMode: String = linkedSession?.launchMode ?: data.launchMode()
+    val isolationBadge: String? = if (launchMode == "isolated") {
+        linkedSession?.isolationBadge ?: isolationName(concurrentWindow)
+    } else null
+    val canAttachIsolated = concurrentWindow && data.text("id") != null && reason == null &&
+        launchMode != "isolated" && (session == null || linkedSession != null)
     private val modes = data.optJSONArray("launch_modes")
     fun supports(mode: String) = modes != null && (0 until modes.length()).any { modes.optString(it) == mode }
     val desktop = modes == null || modes.length() == 0 || supports("desktop")
 }
 
 internal class Overview(data: JSONObject) {
+    val concurrentWindow = data.opt("concurrent_window") == true
     val apps = data.objects("apps") { Entry(it) }
     private val appNames = apps.associate { it.id to it.name }
-    val windows = data.objects("windows") { Entry(it, appNames) }
+    // Join before hiding duplicate sessions. The same session can own multiple windows.
+    private val bySession = data.objects("sessions") {
+        Entry(it, appNames, concurrentWindow = it.opt("concurrent_window") as? Boolean ?: concurrentWindow)
+    }.associateBy { it.session }
+    val windows = data.objects("windows") {
+        Entry(it, appNames, it.text("session_id")?.let(bySession::get), concurrentWindow)
+    }
     private val listedSessions = windows.mapNotNullTo(mutableSetOf()) { it.session }
-    val sessions = data.objects("sessions") { Entry(it, appNames) }.filterNot { it.session in listedSessions }
+    val sessions = bySession.values.filterNot { it.session in listedSessions }
     val desktops = data.objects("desktops") { Entry(it) }
     val offer = data.optJSONObject("extension")?.text("offer")
     val allowInput = offer != null && data.optJSONObject("extension")?.opt("allow_input") == true
@@ -236,8 +260,13 @@ internal fun Entry.launchApp(isolated: Boolean = false): JSONObject {
         .put("launch_mode", if (isolated) "isolated" else "auto")
 }
 
-internal fun Entry.connect() = if (session != null) {
-    JSONObject().put("type", "resume_session").put("session_id", session)
-} else launchApp()
+internal fun Entry.connect(isolated: Boolean = false): JSONObject = when {
+    isolated -> {
+        require(canAttachIsolated)
+        JSONObject().put("type", "attach_window").put("id", id).put("isolated", true)
+    }
+    session != null -> JSONObject().put("type", "resume_session").put("session_id", session)
+    else -> launchApp()
+}
 
 internal fun Entry.monitor() = JSONObject().put("type", "launch_desktop").put("monitor_id", id)

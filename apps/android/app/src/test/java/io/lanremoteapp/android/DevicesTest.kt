@@ -305,4 +305,77 @@ class DevicesTest {
         assertNull(invalid.height)
         assertNull(invalid.detail)
     }
+
+    @Test fun isolatedAttachmentUsesOnlyTheListedWindowEvenWithAResumableDesktopSession() {
+        val overview = Overview(JSONObject("""{
+            "concurrent_window":true,
+            "windows":[
+                {"id":"window-42-17-1","window_id":17,"app_id":"editor","pid":42,"argv":["ignored"]},
+                {"id":"window-42-18-2","session_id":"saved"}
+            ],
+            "sessions":[{"session_id":"saved","launch_mode":"desktop"}]
+        }"""))
+        assertTrue(overview.concurrentWindow)
+        assertEquals("并发隔离", isolationName(overview.concurrentWindow))
+        for (window in overview.windows) {
+            assertTrue(window.canAttachIsolated)
+            val target = window.connect(isolated = true)
+            assertEquals(3, target.length())
+            assertEquals("attach_window", target.getString("type"))
+            assertEquals(window.id, target.getString("id"))
+            assertEquals(true, target.get("isolated"))
+        }
+        assertEquals("auto", overview.windows.first().connect().getString("launch_mode"))
+        assertEquals("saved", overview.windows.last().connect().getString("session_id"))
+    }
+
+    @Test fun sessionBadgesReachEveryLinkedWindowAndBusyWindowsCannotBeTakenOver() {
+        val overview = Overview(JSONObject("""{
+            "concurrent_window":true,
+            "windows":[
+                {"id":"main","session_id":"active"},
+                {"id":"dialog","session_id":"active"},
+                {"id":"busy","session_id":"other"},
+                {"id":"locked","controlled":true},
+                {"id":"stale","session_id":"missing"}
+            ],
+            "sessions":[
+                {"session_id":"active","launch_mode":"isolated"},
+                {"session_id":"other","launch_mode":"desktop","controlled":true},
+                {"session_id":"saved","launch_mode":"isolated"}
+            ]
+        }"""))
+        for (entry in overview.windows + overview.sessions) {
+            assertFalse(entry.canAttachIsolated)
+            assertThrows(IllegalArgumentException::class.java) { entry.connect(isolated = true) }
+        }
+        assertEquals("并发隔离", overview.sessions.single().isolationBadge)
+        for (window in overview.windows.take(2)) {
+            assertEquals("并发隔离", window.isolationBadge)
+            assertEquals("active", window.connect().getString("session_id"))
+        }
+        assertEquals(messageFor("session_busy"), overview.windows[2].reason)
+        assertNull(overview.windows[2].isolationBadge)
+    }
+
+    @Test fun ubuntuAndOldCatalogsNeverOfferMacAttachment() {
+        val data = JSONObject("""{
+            "apps":[{"id":"editor","launch_modes":["isolated"]}],
+            "windows":[{"id":"window-1","concurrent_window":true}],
+            "sessions":[{"session_id":"saved","launch_mode":"isolated"}]
+        }""")
+        for (flag in listOf(null, false, "true", 1)) {
+            val overview = Overview(data.put("concurrent_window", flag))
+            assertFalse(overview.concurrentWindow)
+            val app = overview.apps.single()
+            assertFalse(app.desktop)
+            assertThrows(IllegalArgumentException::class.java) { app.launchApp() }
+            assertEquals("isolated", app.launchApp(isolated = true).getString("launch_mode"))
+            assertEquals("独立运行", overview.sessions.single().isolationBadge)
+            val window = overview.windows.single()
+            assertFalse(window.canAttachIsolated)
+            assertThrows(IllegalArgumentException::class.java) { window.connect(isolated = true) }
+            assertNull(window.isolationBadge)
+        }
+    }
 }
