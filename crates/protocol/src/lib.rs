@@ -10,6 +10,7 @@ pub use local_frame::{
     LOCAL_BINARY_FRAME_READY,
 };
 pub use video_color::ColorMode;
+pub const ADAPTIVE_WINDOW: &str = "window.adaptive.v1";
 pub const MAX_LINE: usize = 16 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 8_000_000;
 pub const MAX_TEXT_BYTES: usize = 8 * 1024;
@@ -136,6 +137,15 @@ pub enum Request {
         window_id: u32,
         width: u32,
         height: u32,
+        #[serde(default)]
+        adaptive: bool,
+        #[serde(default)]
+        force: bool,
+    },
+    #[serde(rename = "window.restore")]
+    Restore {
+        #[serde(default, deserialize_with = "present_window")]
+        window_id: Option<u32>,
     },
     #[serde(rename = "window.focus")]
     Focus { window_id: u32 },
@@ -174,6 +184,10 @@ pub enum Request {
     },
     #[serde(rename = "clipboard.cut")]
     Cut { window_id: u32, request_id: String },
+}
+// A malformed explicit ID (including null) must never broaden a restore to all windows.
+fn present_window<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(de).map(Some)
 }
 fn attach_by_default() -> bool {
     true
@@ -247,6 +261,11 @@ pub fn parse_request(data: &[u8]) -> Result<Request> {
                 bail!("max_fps must be between 1 and 90")
             }
         }
+        Request::Configure {
+            adaptive: false,
+            force: true,
+            ..
+        } => bail!("force requires adaptive"),
         Request::KeyFrame { window_id: 0 } => bail!("invalid window_id"),
         Request::VideoFeedback { frame_id } if *frame_id == 0 => bail!("invalid frame_id"),
         _ => {}
@@ -513,6 +532,60 @@ mod tests {
         ] {
             assert!(parse_request(data.as_bytes()).is_ok());
         }
+    }
+    #[test]
+    fn adaptive_requests_are_optional_and_strict() {
+        let mut r = serde_json::json!({"version":1,"type":"window.configure","window_id":2,"width":960,"height":640});
+        let parse = |r: &serde_json::Value| parse_request(r.to_string().as_bytes());
+        assert!(matches!(
+            parse(&r).unwrap(),
+            Request::Configure {
+                adaptive: false,
+                force: false,
+                ..
+            }
+        ));
+        r["force"] = true.into();
+        assert!(parse(&r).is_err());
+        r["adaptive"] = true.into();
+        assert!(matches!(
+            parse(&r).unwrap(),
+            Request::Configure {
+                adaptive: true,
+                force: true,
+                ..
+            }
+        ));
+        for key in ["adaptive", "force", "extra"] {
+            for bad in [serde_json::Value::Null, 1.into(), "true".into()] {
+                let mut invalid = r.clone();
+                invalid[key] = bad;
+                assert!(parse(&invalid).is_err());
+            }
+        }
+        let mut restore = serde_json::json!({"version":1,"type":"window.restore"});
+        assert!(matches!(
+            parse(&restore).unwrap(),
+            Request::Restore { window_id: None }
+        ));
+        restore["window_id"] = 2.into();
+        assert!(matches!(
+            parse(&restore).unwrap(),
+            Request::Restore { window_id: Some(2) }
+        ));
+        for bad in [
+            serde_json::Value::Null,
+            true.into(),
+            (-1).into(),
+            "2".into(),
+            u64::MAX.into(),
+        ] {
+            restore["window_id"] = bad;
+            assert!(parse(&restore).is_err());
+        }
+        assert!(
+            parse(&serde_json::json!({"version":1,"type":"window.restore","force":true})).is_err()
+        );
     }
     #[test]
     fn desktop_requests_are_scoped_and_bounded() {

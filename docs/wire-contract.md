@@ -2,7 +2,7 @@
 
 下文定义RWP/1 本机业务接口。原生 QUIC 通过 RWN/2 多可靠流承载相同业务语义、二进制视频及控制水位，见[统一传输指南](native-transport.md)。
 
-私有本机 IPC 与本机桥接的 stdin/stdout 默认承载 UTF-8 JSON Lines（Protobuf 留待兼容升级，当前不称 protobuf 实现）。客户端请求行最大 64 KiB，服务端事件行最大 16 MiB，H.264 视频帧默认用 Base64，双方可协商[本机二进制帧](#本机二进制帧)。视频宽高 1..4096，总像素 <= 8M；协议帧率上限 90 fps，旧控制端未指定时默认 60 fps，静止帧去重。所有请求与响应都必须包含 version:1，其他版本拒绝。每个消息 type 为以下字符串，version:1，服务端事件带 session_id、seq；窗口事件带 window_id（u32）与 geometry_revision（u64）。跨机传输只允许已配对的 QUIC 设备，不接受远端 shell 命令。
+私有本机 IPC 与本机桥接的 stdin/stdout 默认承载 UTF-8 JSON Lines（Protobuf 留待兼容升级，当前不称 protobuf 实现）。客户端请求行最大 64 KiB，服务端事件行最大 16 MiB，H.264 视频帧默认用 Base64，双方可协商[本机二进制帧](#本机二进制帧)。视频宽高 1..4096，总像素 <= 8M；协议帧率上限 90 fps，旧控制端未指定时默认 60 fps，静止帧去重。所有请求与响应都必须包含 version:1，其他版本拒绝。每个消息 type 为以下字符串，version:1，服务端事件带 session_id、seq；窗口几何事件带 window_id（u32）与 geometry_revision（u64）。跨机传输只允许已配对的 QUIC 设备，不接受远端 shell 命令。
 
 客户端第一条：{"type":"hello","version":1}；服务端 hello 包含 capabilities 字符串数组。
 支持 H.264 时 hello 声明 native.h264；客户端在 launch/resume 之前发送 video.enable {codec:"h264"}，服务端回 video.ready {codec:"h264"}。没有 H.264 能力时客户端拒绝附着；没有 PNG 窗口帧、静止 PNG 补帧或编码失败回退。支持自适应速率时还声明 video.qos，并可在 hello 中报告 video_max_fps:1..90。Mac 控制端按用户选择的 30 或 60 fps 上限（缺省 60）与发布端报告上限的较小值发送 video.enable {max_fps,feedback:true}；运行中从显示菜单选择后发送 video.configure {max_fps:1..90}，编码流随之重建。自动重连保留当前选择，显示器迁移不覆盖它；协议整体仍允许最高 90 fps，Ubuntu 接收端保留其原有显示器协商策略。远端未报告上限时按协议 90 fps 处理，显示器未报告刷新率时按 60 Hz 处理。控制端在 AppKit/GTK 绘制回调完成后确认带 frame_id 的帧，并发送 video.feedback {frame_id}；该终点不包含系统合成、屏幕扫描或光子延迟。发布端按反馈降低或恢复采集目标。静止画面不重复发送，实际帧率还受应用重绘、采集、编码、网络和解码限制；协商值只是上限。旧控制端不发送反馈时保持固定 60 fps 上限。Ubuntu 接收端用解码输出的时间戳匹配帧号，避免丢帧后误确认未显示的画面。这些设置仅影响该控制连接，不能指定客户端编码程序或采集进程。
@@ -35,6 +35,13 @@ display 为本地 X11 显示号，允许 0；原生 Wayland 使用 0 占位，�
 发布端声明 `video.keyframe` 时接受 `video.keyframe {window_id}`。网络桥接按窗口请求新的独立编码流，静止画面也必须重新采集或提交保留的原始图像。队列/发送流恢复前丢弃依赖 P 帧；只在新的 IDR 成功排入队列后恢复。旧发布端缺少该能力且遇到丢帧时明确结束连接，避免无期限保留无法恢复的画面。窗口销毁取消其发送任务并回收缓冲；显式 created/snapshot 与有序控制水位界定新窗口生命周期，迟到 metadata/frame 不能复活旧身份。
 
 window.configure {window_id,width,height}；window.focus {window_id}；window.close.request {window_id}。
+
+Mac 和 Linux 发布端可在 hello 中声明 `window.adaptive.v1`。仅分窗口应用会话可用，固定画布、整桌面和副屏不适用。整桌面拒绝窗口调整和还原，返回 `input_unsupported`。未声明能力时，控制端只发送原有的 `window.configure`，省略扩展字段，不发送还原请求。
+
+- `{"version":1,"type":"window.configure","window_id":7,"width":900,"height":1440,"adaptive":true,"force":false}` 请求按渲染像素就地调整。两个新增字段均为可选布尔值，默认 false，拒绝未知字段。仅用户主动选择“重新适配”时，控制端才能随 `adaptive:true` 发送 `force:true`。普通调整不建立还原记录。
+- 首次自适应前，发布端先在本机保存原始位置、尺寸与进程和窗口身份，后续调整保留最初记录。以应用实际接受的几何为基准，本机移动或缩放超出容差时立即暂停，后续自动调整不得覆盖，直到主动重新适配或还原。原生全屏期间不调整窗口，即使带 force 也不退出全屏。
+- `{"version":1,"type":"window.restore","window_id":7}` 还原当前会话指定窗口，省略 window_id 还原本会话所有已适配窗口。显式 null 或非 u32 均无效。未适配过的窗口幂等成功。成功还原后移除记录，推送 `window.metadata`。会话释放时自动还原，Mac 意外断线保留 20 秒重连宽限。发布端重启只恢复身份仍匹配的窗口。还原不关闭应用。
+- 仅在当前控制连接对当前会话发过 `adaptive:true` 后，发布端才可发送 `{"version":1,"type":"window.adaptive.state","session_id":"s","seq":9,"window_id":7,"state":"active"}`。state 仅取 `active`、`restored`、`paused_local`、`unsupported_fullscreen`。事件走有序控制流，seq 递增，几何与帧版本仍以窗口元数据为准。重连不继承上一控制连接的通知订阅。
 
 已下线的 `window.page-scale` 按未知请求处理。
 

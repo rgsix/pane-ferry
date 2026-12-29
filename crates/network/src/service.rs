@@ -1712,6 +1712,7 @@ fn allowed_request(value: &Value) -> bool {
                     | "window.close"
                     | "window.close.request"
                     | "window.configure"
+                    | "window.restore"
                     | "input.pointer"
                     | "input.key"
                     | "input.key.logical"
@@ -1798,6 +1799,16 @@ mod tests {
         assert!(deliver(json!({"type":"display.extension.input"})).is_err());
         assert_eq!(deliver(input(json!(21)))?, 4);
         Ok(())
+    }
+
+    #[test]
+    fn adaptive_state_is_publisher_only() {
+        assert!(allowed_request(
+            &json!({"version":1,"type":"window.restore"})
+        ));
+        assert!(!allowed_request(
+            &json!({"version":1,"type":"window.adaptive.state"})
+        ));
     }
 
     #[test]

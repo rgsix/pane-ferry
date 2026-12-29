@@ -2144,7 +2144,12 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                         }
                         let b = s.backend.as_mut().context("native backend unavailable")?;
                         match request {
+                            Request::Configure { adaptive: true, .. } | Request::Restore { .. } => {
+                                bail!("input_unsupported")
+                            }
                             Request::Configure {
+                                adaptive: false,
+                                force: _,
                                 window_id,
                                 width,
                                 height,

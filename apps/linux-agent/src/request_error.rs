@@ -4,6 +4,7 @@ pub fn code(message: &str) -> &'static str {
         "application_scene_unavailable" => "application_scene_unavailable",
         "session_mode_conflict" => "session_mode_conflict",
         "sharing disabled" => "sharing_disabled",
+        "input_unsupported" => "input_unsupported",
         "desktop_locked" => "desktop_locked",
         "desktop_monitor_unavailable" => "desktop_monitor_unavailable",
         "desktop_capture_unavailable" => "desktop_capture_unavailable",
