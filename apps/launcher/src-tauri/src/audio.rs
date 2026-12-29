@@ -391,6 +391,7 @@ mod tests {
     #[test]
     fn default_off_and_per_device_persistence() {
         let dir = tempfile::tempdir().unwrap();
+        paneferry_platform::storage::private_directory(dir.path()).unwrap();
         let path = dir.path().join("audio.json");
         let service = Service::open(path.clone());
         assert!(service.inner.lock().unwrap().enabled.is_empty());
@@ -409,6 +410,7 @@ mod tests {
     #[test]
     fn failed_save_preserves_enabled_devices_but_revoke_still_stops_playback() {
         let dir = tempfile::tempdir().unwrap();
+        paneferry_platform::storage::private_directory(dir.path()).unwrap();
         let path = dir.path().join("audio.json");
         let service = Service::open(path.clone());
         let id = uuid::Uuid::new_v4().to_string();

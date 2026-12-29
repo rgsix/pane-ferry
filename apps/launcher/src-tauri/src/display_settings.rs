@@ -144,6 +144,7 @@ mod tests {
     #[test]
     fn color_save_failure_preserves_current_preference() {
         let dir = tempfile::tempdir().unwrap();
+        paneferry_platform::storage::private_directory(dir.path()).unwrap();
         let service = Service::open(dir.path().join("display.json"));
         std::fs::create_dir(dir.path().join("display-video-color.json")).unwrap();
         assert!(service.set_color(VideoColor::Full).is_err());

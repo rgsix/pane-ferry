@@ -3,6 +3,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 pub mod color;
+pub mod extension;
 #[cfg(any(windows, test))]
 mod icon;
 pub mod input;
@@ -112,6 +113,29 @@ pub enum Input {
 /// Each instance stays on its creating thread. Capture implementations may own
 /// additional workers and expose owned frame tasks without moving COM objects.
 pub trait WindowSystem {
+    fn outputs(&mut self) -> Result<Vec<extension::Output>> {
+        Ok(vec![])
+    }
+    fn check_output(&mut self, output: &extension::Output) -> Result<()> {
+        let outputs = self.outputs()?;
+        anyhow::ensure!(
+            extension::select(&outputs, |d| d == output).is_some(),
+            "display_extension_unavailable"
+        );
+        Ok(())
+    }
+    fn activate_extension(
+        &mut self,
+        output: &extension::Output,
+        _mode: extension::Mode,
+    ) -> Result<extension::Display> {
+        self.check_output(output)?;
+        Ok(extension::Display::new(output.clone(), None))
+    }
+    /// Independent of window/capture input state so management can revoke immediately.
+    fn extension_pointer(&mut self, _output: &extension::Output, _input: Input) -> Result<()> {
+        anyhow::bail!("input_unsupported")
+    }
     fn monitors(&mut self) -> Result<Vec<Monitor>> {
         Ok(Vec::new())
     }
@@ -133,6 +157,10 @@ pub trait WindowSystem {
     fn launch_application(&mut self, _id: &str, _start: bool) -> Result<Target> {
         anyhow::bail!("app_not_approved")
     }
+    /// Ask the shell to show a new application without foreground activation.
+    fn launch_isolated_application(&mut self, _id: &str, _start: bool) -> Result<Target> {
+        anyhow::bail!("launch_mode_unavailable")
+    }
     fn windows(&mut self) -> Result<Vec<Target>>;
     fn geometry(&mut self, target: &Target) -> Result<Geometry>;
     /// Both methods must revalidate the local window and its process, even
@@ -143,6 +171,14 @@ pub trait WindowSystem {
     fn place(&mut self, _target: &Target, _rect: Rect) -> Result<()> {
         anyhow::bail!("input_unsupported")
     }
+    /// Cross-monitor moves are reserved for a server-selected isolation or recovery output.
+    fn move_to(&mut self, target: &Target, output: &extension::Output, rect: Rect) -> Result<()> {
+        self.place(target, rect.bounded(output.work))
+    }
+    fn isolated_input(&mut self, _target: &Target, _input: Input, _activate: bool) -> Result<()> {
+        anyhow::bail!("input_unsupported")
+    }
+    fn yield_if_unfocused(&mut self) {}
     fn attach(&mut self, target: &Target, fps: u32) -> Result<()>;
     fn set_video_color(&mut self, mode: color::ColorMode) -> Result<()> {
         anyhow::ensure!(

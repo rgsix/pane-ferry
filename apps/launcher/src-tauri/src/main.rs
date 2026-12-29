@@ -49,22 +49,22 @@ async fn set_concurrent_isolation(
     app: tauri::AppHandle,
     enabled: bool,
 ) -> Result<serde_json::Value, String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     return blocking(move || local_node::set_concurrent_isolation(&app, enabled)).await;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (app, enabled);
-        Err("双人并发隔离屏仅支持 Mac 发布端。".into())
+        Err("双人并发隔离屏仅支持 Mac 或 Windows 发布端。".into())
     }
 }
 #[tauri::command]
 async fn reclaim_isolated_windows(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     return blocking(move || local_node::reclaim_isolated_windows(&app)).await;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = app;
-        Err("收回隔离窗口仅支持 Mac 发布端。".into())
+        Err("收回隔离窗口仅支持 Mac 或 Windows 发布端。".into())
     }
 }
 #[tauri::command]
@@ -846,12 +846,20 @@ fn main() {
         })
         .invoke_handler(|invoke| {
             // Only the local workbench may manage private displays.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             if matches!(
                 invoke.message.command(),
                 "display_extension_action"
                     | "set_concurrent_isolation"
                     | "reclaim_isolated_windows"
+            ) && invoke.message.webview_ref().label() != "main"
+            {
+                return false;
+            }
+            #[cfg(windows)]
+            if matches!(
+                invoke.message.command(),
+                "display_extension_status" | "local_node_info" | "set_local_sharing"
             ) && invoke.message.webview_ref().label() != "main"
             {
                 return false;
@@ -910,7 +918,7 @@ fn main() {
                 app.state::<audio::Service>().stop();
                 #[cfg(any(target_os = "linux", windows))]
                 app.state::<screen_extension::Service>().shutdown();
-                #[cfg(target_os = "macos")]
+                #[cfg(any(windows, target_os = "macos"))]
                 local_node::on_launcher_exit(app);
             }
             #[cfg(not(target_os = "macos"))]

@@ -1,5 +1,8 @@
 mod adaptive;
 mod audio;
+mod extension;
+mod isolation;
+mod launch;
 mod request;
 mod video_flow;
 use anyhow::{bail, ensure, Result};
@@ -10,7 +13,7 @@ use paneferry_platform::ipc::{self, LocalListener, LocalStream};
 use paneferry_protocol::{
     LOCAL_BINARY_FRAME_CAPABILITY, LOCAL_BINARY_FRAME_MAX_PAYLOAD, LOCAL_BINARY_FRAME_READY,
 };
-use request::Request;
+use request::{LaunchMode, Request};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -22,6 +25,23 @@ use tokio::{
     sync::{watch, Semaphore},
 };
 
+#[derive(Clone, Copy)]
+enum Notice {
+    Input(bool),
+    Replaced,
+    Exit,
+}
+
+async fn next_notice(receiver: &mut Option<watch::Receiver<Notice>>) -> Notice {
+    let Some(rx) = receiver else {
+        return std::future::pending().await;
+    };
+    if rx.changed().await.is_err() {
+        return Notice::Exit;
+    }
+    *rx.borrow_and_update()
+}
+
 struct Session {
     app_id: String,
     target: Target,
@@ -30,12 +50,14 @@ struct Session {
 pub struct State {
     device_id: String,
     sharing: bool,
+    extension: Option<extension::Offer>,
+    isolation: isolation::Isolation,
     stopping: watch::Sender<bool>,
     adaptive: Arc<Mutex<adaptive::Windows>>,
     approved: HashMap<String, Target>,
     sessions: HashMap<String, Session>,
-    requests: HashMap<String, (String, String)>,
-    launch_attempts: HashMap<String, String>,
+    requests: HashMap<String, (String, LaunchMode, String)>,
+    launch_attempts: HashMap<String, (String, LaunchMode, u64)>,
 }
 impl State {
     pub fn open(
@@ -44,14 +66,26 @@ impl State {
         directory: &std::path::Path,
         system: &mut dyn WindowSystem,
     ) -> Result<Arc<Mutex<Self>>> {
+        paneferry_platform::storage::private_directory(directory)?;
         let mut windows = adaptive::Windows::open(directory)?;
         windows.recover(system, Instant::now(), true);
         let state = Self::new(device_id, sharing);
         state.lock().unwrap().adaptive = Arc::new(Mutex::new(windows));
+        state.lock().unwrap().isolation = isolation::Isolation::open(directory)?;
         Ok(state)
     }
     pub fn recover(state: &Mutex<Self>, system: &mut dyn WindowSystem, all: bool) {
-        let windows = state.lock().unwrap().adaptive.clone();
+        let windows = {
+            let mut state = state.lock().unwrap();
+            if all {
+                state.stop_extension(system);
+                state.reclaim(system);
+            } else {
+                state.maintain_extension(system, Instant::now(), true);
+                state.maintain_isolation(system, Instant::now());
+            }
+            state.adaptive.clone()
+        };
         windows.lock().unwrap().recover(system, Instant::now(), all);
     }
     pub fn stop(&mut self) {
@@ -62,6 +96,8 @@ impl State {
         Arc::new(Mutex::new(Self {
             device_id,
             sharing,
+            extension: None,
+            isolation: Default::default(),
             stopping: watch::channel(false).0,
             adaptive: Arc::default(),
             approved: HashMap::new(),
@@ -71,10 +107,27 @@ impl State {
         }))
     }
 }
-fn prior_request<'a>(state: &'a State, request: &str, app: &str) -> Result<Option<&'a str>> {
+fn prior_request<'a>(
+    state: &'a State,
+    request: &str,
+    app: &str,
+    mode: LaunchMode,
+) -> Result<Option<&'a str>> {
+    if let Some((original, original_mode, ticket)) = state.launch_attempts.get(request) {
+        ensure!(
+            original == app && *original_mode == mode,
+            "request_id_conflict"
+        );
+        if mode == LaunchMode::Isolated {
+            state.isolation.authorize(*ticket)?;
+        }
+    }
     match state.requests.get(request) {
-        Some((original_app, session)) => {
-            ensure!(original_app == app, "request_id_conflict");
+        Some((original_app, original_mode, session)) => {
+            ensure!(
+                original_app == app && *original_mode == mode,
+                "request_id_conflict"
+            );
             Ok(Some(session))
         }
         None => Ok(None),
@@ -125,6 +178,9 @@ struct Client {
     state: Arc<Mutex<State>>,
     system: Box<dyn WindowSystem>,
     session: Option<(String, Target)>,
+    extension: bool,
+    isolated: bool,
+    notices: Option<watch::Receiver<Notice>>,
     video: bool,
     binary_frames: bool,
     color: paneferry_backend_windows::color::ColorMode,
@@ -139,8 +195,28 @@ struct Client {
 }
 impl Drop for Client {
     fn drop(&mut self) {
+        if self.extension {
+            self.extension_disconnect();
+            return;
+        }
         self.system.detach();
         if let Some((id, target)) = &self.session {
+            if self.isolated {
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .sessions
+                    .get(id)
+                    .is_some_and(|s| s.controller == Some(self.id))
+                {
+                    if self.detached || !state.sharing {
+                        state.retire(id, self.system.as_mut());
+                    } else {
+                        state.isolation.disconnected(id);
+                        release_controller(&mut state, id, self.id, false);
+                    }
+                }
+                return;
+            }
             let (windows, immediate) = {
                 let state = self.state.lock().unwrap();
                 let exited = !state.sessions.contains_key(id);
@@ -165,6 +241,24 @@ impl Drop for Client {
 impl Client {
     fn windows(&self) -> Arc<Mutex<adaptive::Windows>> {
         self.state.lock().unwrap().adaptive.clone()
+    }
+
+    fn with_placement<T>(
+        &mut self,
+        action: impl FnOnce(&mut dyn WindowSystem, &mut adaptive::Windows) -> Result<T>,
+    ) -> Result<T> {
+        // Serialize isolation resize/restore with revocation. A stale request
+        // must not resize a window just returned to the user's desktop.
+        if self.isolated {
+            let mut state = self.state.lock().unwrap();
+            let id = &self.session.as_ref().unwrap().0;
+            state.check_lease(id, self.system.as_mut(), Instant::now())?;
+            let mut windows = state.adaptive.lock().unwrap();
+            return action(self.system.as_mut(), &mut windows);
+        }
+        let windows = self.windows();
+        let mut windows = windows.lock().unwrap();
+        action(self.system.as_mut(), &mut windows)
     }
 
     async fn adaptive_event<W: AsyncWrite + Unpin>(
@@ -211,7 +305,7 @@ impl Client {
                 .is_err_and(|error| public_error(&error) == "session_exited")
             {
                 // Retain request tombstones: retrying an old launch cannot acquire a new window.
-                self.state.lock().unwrap().sessions.remove(&id);
+                self.state.lock().unwrap().retire(&id, self.system.as_mut());
             }
         }
     }
@@ -262,6 +356,17 @@ impl Client {
         ensure!(self.video && self.session.is_none(), "invalid_request");
         let target = {
             let mut state = self.state.lock().unwrap();
+            ensure!(state.sharing, "sharing_disabled");
+            if state.isolation.contains(id) {
+                state.check_lease(id, self.system.as_mut(), Instant::now())?;
+            }
+            if let Some(monitor) = state
+                .sessions
+                .get(id)
+                .and_then(|s| s.target.monitor.as_deref())
+            {
+                ensure!(!state.reserved(monitor), "desktop_monitor_unavailable");
+            }
             let session = state
                 .sessions
                 .get_mut(id)
@@ -277,43 +382,98 @@ impl Client {
             Ok(())
         })();
         if let Err(error) = result {
-            release_controller(
-                &mut self.state.lock().unwrap(),
-                id,
-                self.id,
-                public_error(&error) == "session_exited",
-            );
             self.system.detach();
+            let mut state = self.state.lock().unwrap();
+            if state.isolation.contains(id) && public_error(&error) == "session_exited" {
+                state.retire(id, self.system.as_mut());
+            } else {
+                release_controller(
+                    &mut state,
+                    id,
+                    self.id,
+                    public_error(&error) == "session_exited",
+                );
+            }
             return Err(error);
         }
-        if !self
-            .state
-            .lock()
-            .unwrap()
-            .sessions
-            .get(id)
-            .is_some_and(|s| s.controller == Some(self.id))
         {
-            self.system.detach();
-            bail!("session_expired");
+            let mut state = self.state.lock().unwrap();
+            if !state.sharing
+                || !state
+                    .sessions
+                    .get(id)
+                    .is_some_and(|s| s.controller == Some(self.id))
+            {
+                release_controller(&mut state, id, self.id, false);
+                self.system.detach();
+                bail!("session_expired");
+            }
+            if state.isolation.contains(id) {
+                if let Err(e) = state.check_lease(id, self.system.as_mut(), Instant::now()) {
+                    self.system.detach();
+                    return Err(e);
+                }
+            }
+            self.notices = state.isolation.resume(id);
+            self.isolated = self.notices.is_some();
+            state.adaptive.lock().unwrap().resume(&target);
         }
-        self.windows().lock().unwrap().resume(&target);
         self.session = Some((id.into(), target));
         self.revision = 1;
         Ok(())
     }
+    fn node_info(&mut self, local: bool) -> Value {
+        let state = self.state.lock().unwrap();
+        let mut value = json!({"type":"node.info","device_id":state.device_id,
+            "name":std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),
+            "platform":"windows","publishing_supported":true,"receiving_supported":true,
+            "display_extension_receive":true,"display_extension_source":true,
+            "sharing_enabled":state.sharing,"session_count":state.sessions.len()});
+        if local {
+            let outputs = self.system.outputs().unwrap_or_default();
+            state.isolation_info(&mut value, &outputs);
+            if state.extension.is_none() && state.spare(&outputs).is_none() {
+                value["display_extension_hint"] = json!(extension::unavailable_hint(&outputs));
+            }
+        }
+        value
+    }
+
     async fn handle<W: AsyncWrite + Unpin>(
         &mut self,
         request: Request,
         write: &mut W,
         local: bool,
     ) -> Result<bool> {
+        if self.extension {
+            match request {
+                Request::Pointer { .. } => {
+                    self.extension_input(request)?;
+                    return Ok(false);
+                }
+                Request::KeyFrame { .. }
+                | Request::VideoFeedback { .. }
+                | Request::Display(extension::Command::Release { .. }) => {}
+                _ => bail!("input_unsupported"),
+            }
+        }
         match request {
+            Request::Display(cmd) => self.display_command(write, cmd, local).await?,
             Request::Info => {
-                let value = {
-                    let state = self.state.lock().unwrap();
-                    json!({"type":"node.info","device_id":state.device_id,"name":std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),"platform":"windows","publishing_supported":true,"receiving_supported":true,"display_extension_receive":true,"sharing_enabled":state.sharing,"session_count":state.sessions.len()})
-                };
+                let value = self.node_info(local);
+                self.send(write, value).await?;
+            }
+            Request::Isolation { .. } | Request::Reclaim {} => {
+                ensure!(local, "invalid_request");
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if let Request::Isolation { enabled } = request {
+                        state.set_isolation(self.system.as_mut(), enabled)?;
+                    } else {
+                        state.reclaim(self.system.as_mut());
+                    }
+                }
+                let value = self.node_info(true);
                 self.send(write, value).await?;
             }
             Request::Sharing { enabled } => {
@@ -327,7 +487,7 @@ impl Client {
             }
             Request::Apps => {
                 self.shared()?;
-                let (apps, error) = match self.system.applications() {
+                let (mut apps, error) = match self.system.applications() {
                     Ok(apps) => (apps.into_iter().take(512).map(|a| json!({
                         "id":a.id,"name":a.name,"description":a.description,
                         "source":"desktop","icon_png":a.icon_png,"unavailable_reason":a.unavailable_reason
@@ -337,11 +497,20 @@ impl Client {
                         (vec![], Some("windows_application_discovery_unavailable"))
                     }
                 };
+                if self.state.lock().unwrap().isolation.enabled {
+                    for app in &mut apps {
+                        app["launch_modes"] = json!(["desktop", "isolated"]);
+                    }
+                }
                 self.send(write,json!({"type":"app.list","apps":apps,"discovery_supported":true,"discovery_error":error})).await?;
             }
             Request::Desktops => {
                 self.shared()?;
-                let monitors = self.system.monitors()?;
+                let mut monitors = self.system.monitors()?;
+                {
+                    let state = self.state.lock().unwrap();
+                    monitors.retain(|m| !state.reserved(&m.id));
+                }
                 self.send(
                     write,
                     json!({"type":"desktop.list","monitors":monitors,"unavailable_reason":null}),
@@ -371,11 +540,14 @@ impl Client {
                 let id = {
                     let mut state = self.state.lock().unwrap();
                     ensure!(state.sharing, "sharing_disabled");
+                    ensure!(!state.reserved(&monitor_id), "desktop_monitor_unavailable");
                     ensure!(
                         !state.launch_attempts.contains_key(&request_id),
                         "request_id_conflict"
                     );
-                    if let Some(id) = prior_request(&state, &request_id, &app_id)? {
+                    if let Some(id) =
+                        prior_request(&state, &request_id, &app_id, LaunchMode::Desktop)?
+                    {
                         ensure!(state.sessions.contains_key(id), "session_exited");
                         id.to_owned()
                     } else {
@@ -402,7 +574,9 @@ impl Client {
                             );
                             id
                         };
-                        state.requests.insert(request_id, (app_id, id.clone()));
+                        state
+                            .requests
+                            .insert(request_id, (app_id, LaunchMode::Desktop, id.clone()));
                         id
                     }
                 };
@@ -446,23 +620,35 @@ impl Client {
                 self.shared()?;
                 self.retire_exited();
                 let sessions: Vec<_> = {
-                    let s = self.state.lock().unwrap();
-                    s.sessions
+                    let state = self.state.lock().unwrap();
+                    state
+                        .sessions
                         .iter()
+                        .filter(|(_, s)| {
+                            s.target
+                                .monitor
+                                .as_deref()
+                                .is_none_or(|m| !state.reserved(m))
+                        })
                         .map(|(id, s)| {
                             (
                                 id.clone(),
                                 s.app_id.clone(),
                                 s.target.clone(),
                                 s.controller.is_some(),
+                                state.isolation.mode(id),
                             )
                         })
                         .collect()
                 };
                 let mut values = Vec::new();
-                for (id, app_id, target, controlled) in sessions {
+                for (id, app_id, target, controlled, mode) in sessions {
                     if let Ok(g) = self.system.geometry(&target) {
-                        values.push(json!({"session_id":id,"app_id":app_id,"backend":"native","display":0,"controlled":controlled,"window_count":if g.visible{1}else{0},"mode":if target.monitor.is_some(){"desktop"}else{"app"},"monitor_id":target.monitor}));
+                        let mut value = json!({"session_id":id,"app_id":app_id,"backend":"native","display":0,"controlled":controlled,"window_count":if g.visible{1}else{0},"mode":if target.monitor.is_some(){"desktop"}else{"app"},"monitor_id":target.monitor});
+                        if target.monitor.is_none() {
+                            value["launch_mode"] = json!(mode);
+                        }
+                        values.push(value);
                     }
                 }
                 self.send(write, json!({"type":"session.list","sessions":values}))
@@ -471,7 +657,9 @@ impl Client {
             Request::KeyFrame { window_id } => {
                 eprintln!("PF_VIDEO keyframe_reason=request");
                 self.video_epoch = self.video_epoch.wrapping_add(1);
-                self.shared()?;
+                if !self.extension {
+                    self.shared()?;
+                }
                 ensure!(window_id == 1, "window_unavailable");
                 let (_, target) = self
                     .session
@@ -516,115 +704,11 @@ impl Client {
                 )
                 .await?;
             }
-            Request::Launch {
-                app_id,
-                request_id,
-                backend,
-                attach,
-                scale_factor,
-            } => {
-                self.shared()?;
-                ensure!(
-                    paneferry_protocol::identifier(&app_id)
-                        && paneferry_protocol::identifier(&request_id)
-                        && backend == "native"
-                        && (1..=2).contains(&scale_factor),
-                    "invalid_request"
-                );
-                if attach {
-                    ensure!(self.video && self.session.is_none(), "invalid_request");
-                }
-                let existing_target = {
-                    let s = self.state.lock().unwrap();
-                    if let Some(original) = s.launch_attempts.get(&request_id) {
-                        ensure!(original == &app_id, "request_id_conflict");
-                    }
-                    if let Some(id) = prior_request(&s, &request_id, &app_id)? {
-                        Some(
-                            s.sessions
-                                .get(id)
-                                .ok_or_else(|| anyhow::anyhow!("session_exited"))?
-                                .target
-                                .clone(),
-                        )
-                    } else {
-                        s.approved.get(&app_id).cloned()
-                    }
-                };
-                let target = if let Some(target) = existing_target {
-                    target
-                } else {
-                    // Re-resolve catalog IDs locally even when a restored client
-                    // skips app.list. No remote path, command or argv is accepted.
-                    ensure!(
-                        self.system.application_approved(&app_id)?,
-                        "app_not_approved"
-                    );
-                    let start = {
-                        let mut s = self.state.lock().unwrap();
-                        ensure!(s.sharing, "sharing_disabled");
-                        ensure!(s.sessions.len() < 16, "session_limit");
-                        if let Some(original) = s.launch_attempts.get(&request_id) {
-                            ensure!(original == &app_id, "request_id_conflict");
-                            false
-                        } else {
-                            ensure!(
-                                s.requests.len() + s.launch_attempts.len() < 1024,
-                                "request_history_limit"
-                            );
-                            // Reserve before spawning. Concurrent retries may
-                            // wait for its window, but cannot launch it twice.
-                            s.launch_attempts.insert(request_id.clone(), app_id.clone());
-                            true
-                        }
-                    };
-                    self.system.launch_application(&app_id, start)?
-                };
-                self.shared()?;
-                self.system.geometry(&target)?; // Recheck process creation time and current user before acquiring.
-                let id = {
-                    let mut s = self.state.lock().unwrap();
-                    // Another client can claim this request while geometry is
-                    // checked outside the mutex. Revalidate its app binding.
-                    ensure!(s.sharing, "sharing_disabled");
-                    if let Some(original) = s.launch_attempts.get(&request_id) {
-                        ensure!(original == &app_id, "request_id_conflict");
-                    }
-                    if let Some(id) = prior_request(&s, &request_id, &app_id)? {
-                        id.to_owned()
-                    } else {
-                        ensure!(
-                            s.requests.len() + s.launch_attempts.len()
-                                - usize::from(s.launch_attempts.contains_key(&request_id))
-                                < 1024,
-                            "request_history_limit"
-                        );
-                        let old = s
-                            .sessions
-                            .iter()
-                            .find(|(_, v)| v.target.id == target.id)
-                            .map(|(id, _)| id.clone());
-                        let id = if let Some(id) = old {
-                            id
-                        } else {
-                            ensure!(s.sessions.len() < 16, "session_limit");
-                            let id = uuid::Uuid::new_v4().to_string();
-                            s.sessions.insert(
-                                id.clone(),
-                                Session {
-                                    app_id: app_id.clone(),
-                                    target,
-                                    controller: None,
-                                },
-                            );
-                            id
-                        };
-                        s.launch_attempts.remove(&request_id);
-                        s.requests.insert(request_id, (app_id, id.clone()));
-                        id
-                    }
-                };
-                self.send(write,json!({"type":"session.started","session_id":id,"backend":"native","display":0,"scale_factor":1})).await?;
+            Request::Launch(launch) => {
+                let mode = launch.launch_mode;
+                let attach = launch.attach;
+                let id = self.launch(launch)?;
+                self.send(write,json!({"type":"session.started","session_id":id,"backend":"native","display":0,"scale_factor":1,"launch_mode":mode})).await?;
                 if attach {
                     self.attach(&id)?;
                     let mut value = self.metadata();
@@ -638,11 +722,19 @@ impl Client {
                     "invalid_request"
                 );
                 self.attach(&session_id)?;
-                self.send(
-                    write,
-                    json!({"type":"session.snapshot","windows":[self.metadata()]}),
-                )
-                .await?;
+                let mut value = json!({"type":"session.snapshot","windows":[self.metadata()]});
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|(_, t)| t.monitor.is_none())
+                {
+                    value["launch_mode"] = json!(if self.isolated {
+                        LaunchMode::Isolated
+                    } else {
+                        LaunchMode::Desktop
+                    });
+                }
+                self.send(write, value).await?;
             }
             Request::Resize {
                 window_id,
@@ -653,31 +745,34 @@ impl Client {
             } => {
                 let target = self.app_target()?;
                 ensure!(window_id == 1, "window_unavailable");
-                if adaptive {
-                    self.adaptive_requested = true;
-                    let status = self.windows().lock().unwrap().configure(
-                        self.system.as_mut(),
-                        &target,
-                        width,
-                        height,
-                        force,
-                    )?;
+                self.adaptive_requested |= adaptive;
+                let status = self.with_placement(|system, windows| {
+                    if adaptive {
+                        return windows
+                            .configure(system, &target, width, height, force)
+                            .map(Some);
+                    }
+                    if windows.pending_isolation(&target) {
+                        let live = system.placement(&target)?;
+                        ensure!(!live.fullscreen, "unsupported_fullscreen");
+                        system.place(&target, live.fit(width, height))?;
+                    } else {
+                        system.input(
+                            &target,
+                            paneferry_backend_windows::Input::Resize { width, height },
+                        )?;
+                    }
+                    Ok(None)
+                })?;
+                if let Some(status) = status {
                     self.adaptive_event(write, status).await?;
-                } else {
-                    self.system.input(
-                        &target,
-                        paneferry_backend_windows::Input::Resize { width, height },
-                    )?;
                 }
             }
             Request::Restore { window_id } => {
                 let target = self.app_target()?;
                 if window_id.is_none_or(|id| id == 1) {
-                    let status = self
-                        .windows()
-                        .lock()
-                        .unwrap()
-                        .restore(self.system.as_mut(), &target)?;
+                    let status =
+                        self.with_placement(|system, windows| windows.restore(system, &target))?;
                     if let Some(status) = status {
                         self.adaptive_event(write, status).await?;
                         if status == adaptive::Status::Restored {
@@ -699,6 +794,8 @@ impl Client {
             }
             other => {
                 self.shared()?;
+                let activate = matches!(&other, Request::Focus { activate: true, .. });
+                ensure!(!activate || self.isolated, "input_unsupported");
                 let (window, input) = other.input()?;
                 ensure!(window == 1, "window_unavailable");
                 let target = &self
@@ -706,7 +803,12 @@ impl Client {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("window_unavailable"))?
                     .1;
-                if let Err(error) = self.system.input(target, input) {
+                if self.isolated {
+                    let mut state = self.state.lock().unwrap();
+                    let id = &self.session.as_ref().unwrap().0;
+                    state.check_lease(id, self.system.as_mut(), Instant::now())?;
+                    self.system.isolated_input(target, input, activate)?;
+                } else if let Err(error) = self.system.input(target, input) {
                     // Static failure stages only: do not log keys, text, pointer
                     // positions, window titles or incoming request payloads.
                     eprintln!("PaneFerry Windows input error: {error:#}");
@@ -727,7 +829,17 @@ impl Client {
         &mut self,
         write: &mut W,
     ) -> Result<Option<paneferry_backend_windows::FrameTask>> {
-        self.shared()?;
+        if self.extension {
+            if !self.extension_live()? {
+                return Ok(None);
+            }
+        } else if self.isolated {
+            if self.check_isolation().is_err() {
+                return Ok(None);
+            }
+        } else {
+            self.shared()?;
+        }
         let target = self.session.as_ref().unwrap().1.clone();
         let geometry = self.system.geometry(&target)?;
         self.publish_geometry(write, geometry).await?;
@@ -779,7 +891,16 @@ impl Client {
         write: &mut W,
         frame: Option<paneferry_backend_windows::VideoFrame>,
     ) -> Result<()> {
-        self.shared()?;
+        if self.isolated && self.check_isolation().is_err() {
+            return Ok(());
+        }
+        if self.extension {
+            if !self.extension_live()? {
+                return Ok(());
+            }
+        } else {
+            self.shared()?;
+        }
         let target = self.session.as_ref().unwrap().1.clone();
         if let Some(frame) = frame {
             // The worker publishes the layout used by this capture before it
@@ -829,6 +950,8 @@ impl Client {
 }
 fn public_error(error: &anyhow::Error) -> &'static str {
     match error.root_cause().to_string().as_str() {
+        "launch_mode_unavailable" => "launch_mode_unavailable",
+        "display_extension_unavailable" => "display_extension_unavailable",
         "sharing_disabled" => "sharing_disabled",
         "desktop_locked" => "desktop_locked",
         "session_exited" => "session_exited",
@@ -884,6 +1007,9 @@ pub async fn client(
         state,
         system,
         session: None,
+        notices: None,
+        extension: false,
+        isolated: false,
         video: false,
         binary_frames: false,
         color: Default::default(),
@@ -896,17 +1022,26 @@ pub async fn client(
         adaptive_requested: false,
         detached: false,
     };
-    client.send(&mut write, json!({
+    let mut greeting = json!({
         "type":"hello",
         "capabilities":[
             LOCAL_BINARY_FRAME_CAPABILITY,paneferry_protocol::ADAPTIVE_WINDOW,"audio.system.opus.v1","native.h264",
             "video.color.444-atlas-v1","video.color.444-atlas-v2","video.keyframe",
             "video.qos","video.feedback.timing.v1","platform.windows","display.extension.receive.v1",
+            "display.extension.source.v1","display.extension.resume.v1","display.extension.feedback.v1",
+            "display.extension.mode.v1","display.extension.touch.v1",
             "desktop.list","desktop.start","node.info","input.key.logical","input.text.commit",
             "clipboard.remote-only","window.list","session.list","session.resume",
         ],
         "video_max_fps":paneferry_protocol::MAX_VIDEO_FPS
-    })).await?;
+    });
+    if client.state.lock().unwrap().isolation.enabled {
+        greeting["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!("window.concurrent.v1"), json!("app.launch_mode")]);
+    }
+    client.send(&mut write, greeting).await?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
     // Dedicated reader preserves partially read JSON when a capture timer fires.
     let _reader = Reader(tokio::spawn(async move {
@@ -936,6 +1071,18 @@ pub async fn client(
         tokio::select! {
             biased;
             _ = stopping.changed() => return Ok(()),
+            notice = next_notice(&mut client.notices) => {
+                match notice {
+                    Notice::Exit => {
+                        client.send(&mut write,json!({"type":"session.exited"})).await?;
+                        return Ok(());
+                    }
+                    Notice::Replaced => return Ok(()),
+                    Notice::Input(allow) => {
+                        client.send(&mut write,json!({"type":"display.extension.input","allow_input":allow})).await?;
+                    }
+                }
+            },
             request=rx.recv(), if input_burst < 8 =>{
                 input_burst += 1;
                 let (value,received)=request.ok_or_else(||anyhow::anyhow!("connection closed"))??;
@@ -943,7 +1090,7 @@ pub async fn client(
                     paneferry_backend_windows::metrics::sample("input.dispatch_delay",received.elapsed());
                 }
                 let result=match request::parse(value){
-                    Ok(Request::LocalBinaryFrameEnable) => {
+                    Ok(Request::LocalBinaryFrameEnable) if !client.extension => {
                         // A failed partial write must terminate this stream.
                         client.enable_binary_frames(&mut write).await?;
                         continue;
@@ -970,7 +1117,7 @@ pub async fn client(
                             eprintln!("PaneFerry Windows frame error: {error:#}");
                             let code=public_error(&error);
                             if code=="session_exited" {
-                                if let Some((id,_))=&client.session { client.state.lock().unwrap().sessions.remove(id); }
+                                if let Some((id,_))=&client.session { client.state.lock().unwrap().retire(id,client.system.as_mut()); }
                                 client.send(&mut write,json!({"type":"session.exited"})).await?;
                             } else {
                                 client.send(&mut write,json!({"type":"error","code":code})).await?;
@@ -998,7 +1145,7 @@ pub async fn client(
                         eprintln!("PaneFerry Windows frame error: {error:#}");
                     }
                     if code=="session_exited" {
-                        if let Some((id,_))=&client.session {client.state.lock().unwrap().sessions.remove(id);}
+                        if let Some((id,_))=&client.session {client.state.lock().unwrap().retire(id,client.system.as_mut());}
                         client.send(&mut write,json!({"type":"session.exited"})).await?;}
                     else{client.send(&mut write,json!({"type":"error","code":code})).await?;}
                     bail!("publisher stream ended");
@@ -1019,21 +1166,24 @@ mod race_tests {
     fn request_binding_is_rechecked_after_another_client_claims_it() {
         let state = State::new("test".into(), true);
         let mut state = state.lock().unwrap();
-        assert!(prior_request(&state, "request", "window-b")
-            .unwrap()
-            .is_none());
+        assert!(
+            prior_request(&state, "request", "window-b", LaunchMode::Desktop)
+                .unwrap()
+                .is_none()
+        );
         // Represents the other client's insertion during the geometry check.
-        state
-            .requests
-            .insert("request".into(), ("window-a".into(), "session-a".into()));
+        state.requests.insert(
+            "request".into(),
+            ("window-a".into(), LaunchMode::Desktop, "session-a".into()),
+        );
         assert_eq!(
-            prior_request(&state, "request", "window-b")
+            prior_request(&state, "request", "window-b", LaunchMode::Desktop)
                 .unwrap_err()
                 .to_string(),
             "request_id_conflict"
         );
         assert_eq!(
-            prior_request(&state, "request", "window-a").unwrap(),
+            prior_request(&state, "request", "window-a", LaunchMode::Desktop).unwrap(),
             Some("session-a")
         );
     }
@@ -1099,6 +1249,9 @@ mod geometry_tests {
             state: State::new("test".into(), true),
             system: Box::new(system),
             session: Some(("fixture".into(), target)),
+            notices: None,
+            extension: false,
+            isolated: false,
             video: true,
             binary_frames: false,
             color: ColorMode::Full,
@@ -1289,6 +1442,9 @@ mod geometry_tests {
             state: State::new("test".into(), true),
             system: Box::new(system),
             session: Some(("session".into(), target)),
+            notices: None,
+            extension: false,
+            isolated: false,
             video: true,
             binary_frames: false,
             color: Default::default(),

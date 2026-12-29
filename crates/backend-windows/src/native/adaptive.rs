@@ -55,7 +55,26 @@ pub(super) fn place(target: &Target, rect: Rect) -> Result<()> {
     let live = placement(target)?;
     ensure!(!live.fullscreen, "unsupported_fullscreen");
     ensure!(rect.width > 0 && rect.height > 0, "window_resize_failed");
-    let rect = rect.bounded(live.work);
+    apply(target, rect.bounded(live.work))
+}
+
+pub(super) fn move_to(
+    target: &Target,
+    output: &crate::extension::Output,
+    rect: Rect,
+) -> Result<()> {
+    let live = placement(target)?;
+    ensure!(!live.fullscreen, "unsupported_fullscreen");
+    let current = extension_display::outputs()?
+        .into_iter()
+        .find(|d| d.same_device(output) && d.bounds == output.bounds && d.primary == output.primary)
+        .context("window_unavailable")?;
+    apply(target, rect.bounded(current.work))
+}
+
+fn apply(target: &Target, rect: Rect) -> Result<()> {
+    ensure!(rect.width > 0 && rect.height > 0, "window_resize_failed");
+    validate(target)?;
     unsafe {
         SetWindowPos(
             hwnd(target),

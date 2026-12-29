@@ -190,6 +190,50 @@ pub async fn write_bytes<W: tokio::io::AsyncWrite + Unpin>(
         .map_err(|_| "发送超时。")?
         .map_err(|_| "连接中断。".into())
 }
+fn management_error(response: &Value) -> &'static str {
+    match response["code"].as_str() {
+        Some("display_extension_unavailable")=>"Windows 需要空闲的扩展屏。请将第二块屏幕设为「扩展」，或安装开源虚拟显示器驱动（Virtual Display Driver）。",
+        Some("desktop_locked")=>"请先解锁 Windows 桌面。",
+        Some("session_controlled")=>"扩展屏正在使用中，请先结束当前连接。",
+        Some("session_expired")=>"屏幕扩展邀请已失效，请重新发送。",
+        _=>"操作未完成，请检查设备地址、邀请和共享状态。",
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn confirmed_management(body: &Value, result: Value) -> Result<Value, String> {
+    if result["version"] != 1 {
+        return Err("本机共享组件协议无效。".into());
+    }
+    let valid = match body["type"].as_str() {
+        Some("isolation.set" | "isolation.reclaim") => {
+            result["type"] == "node.info"
+                && result["isolation_enabled"].is_boolean()
+                && result["isolated_window_count"].is_u64()
+                && (body["type"] != "isolation.set"
+                    || result["isolation_enabled"] == body["enabled"])
+        }
+        Some("display.extension.offer") => {
+            matches!(
+                result["type"].as_str(),
+                Some("display.extension.offered" | "display.extension.status")
+            ) && result["offer"].is_string()
+        }
+        Some(
+            "display.extension.local"
+            | "display.extension.status"
+            | "display.extension.stop"
+            | "display.extension.input",
+        ) => result["type"] == "display.extension.status" && result["state"].is_string(),
+        _ => false,
+    };
+    if valid {
+        Ok(result)
+    } else {
+        Err("请更新本机 Windows 共享组件后重试。".into())
+    }
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn exchange(path: &Path, body: Value, hello: bool) -> Result<Value, String> {
     // All synchronous management calls enter via the blocking pool. Reuse
@@ -215,7 +259,7 @@ pub fn exchange(path: &Path, body: Value, hello: bool) -> Result<Value, String> 
             write(&mut output, &body).await?;
             let response = read(&mut input).await?;
             if response.get("error").is_some() || response["type"] == "error" {
-                return Err("操作未完成，请检查设备地址、邀请和共享状态。".into());
+                return Err(management_error(&response).into());
             }
             Ok(response)
         })
@@ -235,6 +279,25 @@ pub fn unpack_ipc(bytes: &[u8]) -> (Value, &[u8]) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn windows_extension_and_isolation_require_management_acknowledgements() {
+        let set = json!({"type":"isolation.set","enabled":true});
+        let result = json!({"type":"node.info","version":1,"isolation_enabled":true,"isolated_window_count":2});
+        assert_eq!(confirmed_management(&set, result.clone()).unwrap(), result);
+        assert!(confirmed_management(&set, json!({"type":"node.info","version":1})).is_err());
+        for kind in ["display.extension.offered", "display.extension.status"] {
+            assert!(confirmed_management(
+                &json!({"type":"display.extension.offer"}),
+                json!({"type":kind,"version":1,"offer":"id"})
+            )
+            .is_ok());
+        }
+        assert!(
+            management_error(&json!({"code":"display_extension_unavailable"}))
+                .contains("Virtual Display Driver")
+        );
+    }
 
     #[tokio::test]
     async fn ready_newline_switches_framing_without_consuming_the_next_message() {

@@ -127,6 +127,7 @@ impl Worker {
 
 pub struct PublishingDesktop {
     control: Desktop,
+    isolation: isolation::InputState,
     worker: Option<Worker>,
     color: crate::color::ColorMode,
 }
@@ -134,12 +135,29 @@ impl PublishingDesktop {
     pub fn new() -> Result<Self> {
         Ok(Self {
             control: Desktop::new()?,
+            isolation: Default::default(),
             worker: None,
             color: crate::color::ColorMode::Compatible,
         })
     }
 }
 impl WindowSystem for PublishingDesktop {
+    fn outputs(&mut self) -> Result<Vec<crate::extension::Output>> {
+        extension_display::outputs()
+    }
+    fn check_output(&mut self, output: &crate::extension::Output) -> Result<()> {
+        extension_display::check(output)
+    }
+    fn activate_extension(
+        &mut self,
+        output: &crate::extension::Output,
+        mode: crate::extension::Mode,
+    ) -> Result<crate::extension::Display> {
+        extension_display::activate(output, mode)
+    }
+    fn extension_pointer(&mut self, output: &crate::extension::Output, input: Input) -> Result<()> {
+        extension_display::pointer(output, input)
+    }
     fn monitors(&mut self) -> Result<Vec<crate::Monitor>> {
         self.control.monitors()
     }
@@ -154,6 +172,9 @@ impl WindowSystem for PublishingDesktop {
     }
     fn launch_application(&mut self, id: &str, start: bool) -> Result<Target> {
         self.control.launch_application(id, start)
+    }
+    fn launch_isolated_application(&mut self, id: &str, start: bool) -> Result<Target> {
+        self.control.launch_isolated_application(id, start)
     }
     fn windows(&mut self) -> Result<Vec<Target>> {
         self.control.windows()
@@ -170,6 +191,27 @@ impl WindowSystem for PublishingDesktop {
     }
     fn place(&mut self, target: &Target, rect: crate::Rect) -> Result<()> {
         self.control.place(target, rect)
+    }
+    fn move_to(
+        &mut self,
+        target: &Target,
+        output: &crate::extension::Output,
+        rect: crate::Rect,
+    ) -> Result<()> {
+        adaptive::move_to(target, output, rect)
+    }
+    fn isolated_input(&mut self, target: &Target, input: Input, activate: bool) -> Result<()> {
+        let worker = self
+            .worker
+            .as_ref()
+            .filter(|w| w.target.id == target.id)
+            .context("session_exited")?;
+        let scene = worker.snapshot.lock().unwrap().1.clone();
+        self.isolation
+            .dispatch(&mut self.control, &scene, input, activate)
+    }
+    fn yield_if_unfocused(&mut self) {
+        self.isolation.yield_if_unfocused(&mut self.control);
     }
     fn attach(&mut self, target: &Target, fps: u32) -> Result<()> {
         self.detach();
@@ -231,6 +273,7 @@ impl WindowSystem for PublishingDesktop {
         self.control.input(target, input)
     }
     fn detach(&mut self) {
+        self.isolation.reset();
         self.control.detach();
         self.worker.take();
     }

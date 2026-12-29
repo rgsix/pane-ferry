@@ -101,6 +101,7 @@ mod tests {
     #[test]
     fn legacy_files_are_readable_and_replaced_privately() {
         let dir = tempfile::tempdir().unwrap();
+        paneferry_platform::storage::private_directory(dir.path()).unwrap();
         let path = dir.path().join("preferences.json");
         fs::write(&path, b"42").unwrap();
         assert_eq!(load::<u32>(&path), 42);

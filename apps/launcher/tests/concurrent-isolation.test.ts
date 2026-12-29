@@ -96,8 +96,8 @@ it("keeps the current count and offers a retry when reclaim fails", async () => 
   expect(switchButton()!.getAttribute("aria-checked")).toBe("true");
 });
 
-it.each(["linux", "windows"])("hides Mac controls on %s", async platform => {
-  await mount(() => ({ ...active, platform }));
+it.each(["linux", "windows"])("hides isolation controls on unsupported %s nodes", async platform => {
+  await mount(() => ({ ...active, platform, isolation_available: platform === "windows" ? undefined : true }));
   await sharing();
   expect(switchButton()).toBeNull();
   expect(banner()).toBeNull();
@@ -158,4 +158,29 @@ it("attaches the listed window ID for isolation and keeps Ubuntu independent ses
   await refresh();
   expect(isolate()).toBeNull();
   expect(list().querySelector(".isolation-badge")).toBeNull();
+});
+
+it("supports Windows opt-in and reclaim, without disclosing isolated titles", async () => {
+  const windows = { ...mac, platform: "windows", concurrent_isolation_supported: true };
+  await mount(() => windows, cmd => cmd === "set_concurrent_isolation"
+    ? { ...active, platform: "windows" } : { ...windows, isolation_enabled: true });
+  await sharing();
+  expect(document.querySelector("#isolation-hint")?.textContent).toContain("扩展屏");
+  switchButton()!.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(switchButton()?.getAttribute("aria-checked")).toBe("true");
+  expect(banner()?.textContent).not.toContain("private title");
+  reclaim()!.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(banner()).toBeNull();
+  expect(actions()).toEqual([["set_concurrent_isolation", { enabled: true }], ["reclaim_isolated_windows"]]);
+});
+
+it("keeps single-monitor Windows guidance visible and isolation disabled", async () => {
+  await mount(() => ({ ...mac, platform: "windows", isolation_available: false,
+    display_extension_hint: "请接入扩展屏或安装 Virtual Display Driver。" }));
+  await sharing();
+  expect(switchButton()?.disabled).toBe(true);
+  expect(document.querySelector("#isolation-hint")?.textContent).toContain("Virtual Display Driver");
+  expect(actions()).toHaveLength(0);
 });

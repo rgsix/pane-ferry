@@ -2,7 +2,7 @@
 //! Persist its native identity before moving it. Never persist a title,
 //! client-supplied handle, input grant or subscription.
 use anyhow::{ensure, Result};
-use paneferry_backend_windows::{Placement, Rect, Target, WindowSystem};
+use paneferry_backend_windows::{extension::Output, Placement, Rect, Target, WindowSystem};
 use paneferry_platform::storage;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,8 +12,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-const GRACE: Duration = Duration::from_secs(20);
+pub(super) const GRACE: Duration = Duration::from_secs(20);
 const TOLERANCE: u32 = 12;
+
+// A WM_DPICHANGED handler can replace the requested bounds during a move.
+// Correct one such adjustment, but never pull a locally moved window back.
+fn isolated_bounds(
+    system: &mut dyn WindowSystem,
+    target: &Target,
+    monitor: Rect,
+    mut live: Placement,
+) -> Result<Placement> {
+    ensure!(live.monitor == monitor, "session_exited");
+    let bounded = live.outer.bounded(live.work);
+    if !live.fullscreen && bounded != live.outer {
+        system.place(target, bounded)?;
+        live = system.placement(target)?;
+        ensure!(live.monitor == monitor, "session_exited");
+        ensure!(
+            live.outer.near(live.outer.bounded(live.work), TOLERANCE),
+            "window_resize_failed"
+        );
+    }
+    Ok(live)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +47,16 @@ pub enum Status {
 }
 
 #[derive(Serialize, Deserialize)]
+struct Home {
+    device: String,
+    identity: String,
+    monitor: Rect,
+    isolation: Rect,
+    destination: String,
+    destination_identity: String,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Original {
     id: String,
     hwnd: usize,
@@ -33,6 +65,8 @@ struct Original {
     generation: usize,
     application_key: String,
     original_rect: Rect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<Home>,
 }
 
 impl Original {
@@ -45,6 +79,7 @@ impl Original {
             generation: t.generation,
             application_key: t.application_key.clone(),
             original_rect,
+            home: None,
         }
     }
 
@@ -79,6 +114,7 @@ impl Original {
 struct Entry {
     original: Original,
     expected: Rect,
+    adaptive_origin: Option<Rect>,
     pending: Option<(Instant, Rect)>,
     paused: bool,
     fullscreen: bool,
@@ -89,6 +125,7 @@ impl Entry {
     fn new(original: Original) -> Self {
         Self {
             expected: original.original_rect,
+            adaptive_origin: None,
             original,
             pending: None,
             paused: false,
@@ -170,21 +207,131 @@ impl Windows {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let mut file = storage::options().write(true).create_new(true).open(&tmp)?;
-        let save = || -> Result<()> {
-            let records: Vec<_> = self.entries.values().map(|e| &e.original).collect();
-            serde_json::to_writer(&mut file, &records)?;
-            file.sync_all()?;
-            drop(file);
-            storage::replace(&tmp, path)?;
-            Ok(())
-        };
-        let result = save();
-        if result.is_err() {
-            let _ = fs::remove_file(tmp);
+        let records: Vec<_> = self.entries.values().map(|e| &e.original).collect();
+        save_private(path, &records)
+    }
+
+    pub(super) fn isolate(
+        &mut self,
+        system: &mut dyn WindowSystem,
+        t: &Target,
+        outputs: &[Output],
+        destination: &Output,
+    ) -> Result<()> {
+        ensure!(
+            t.monitor.is_none() && !destination.primary,
+            "window_unavailable"
+        );
+        // Finish any outstanding adaptive handoff before taking the home snapshot.
+        if self.entries.contains_key(&t.id) {
+            self.finish(system, t)?;
+            ensure!(!self.entries.contains_key(&t.id), "unsupported_fullscreen");
         }
-        result
+        let live = system.placement(t)?;
+        ensure!(!live.fullscreen, "unsupported_fullscreen");
+        let home = outputs
+            .iter()
+            .find(|d| d.bounds == live.monitor)
+            .ok_or_else(|| anyhow::anyhow!("window_unavailable"))?;
+        let mut original = Original::new(t, live.outer);
+        original.home = Some(Home {
+            device: home.target.id.clone(),
+            identity: home.identity.clone(),
+            monitor: home.bounds,
+            isolation: destination.bounds,
+            destination: destination.target.id.clone(),
+            destination_identity: destination.identity.clone(),
+        });
+        let mut entry = Entry::new(original);
+        entry.deadline = Some(Instant::now());
+        self.entries.insert(t.id.clone(), entry);
+        if self.persist().is_err() {
+            self.entries.remove(&t.id);
+            anyhow::bail!("window_resize_failed");
+        }
+        let area = destination.work;
+        let mut wanted = live.outer.bounded(area);
+        wanted.x = area
+            .x
+            .saturating_add_unsigned((area.width - wanted.width) / 2);
+        wanted.y = area
+            .y
+            .saturating_add_unsigned((area.height - wanted.height) / 2);
+        let moved = (|| {
+            system.check_output(destination)?;
+            ensure!(
+                system.placement(t)?.outer.near(live.outer, TOLERANCE),
+                "window_unavailable"
+            );
+            system.move_to(t, destination, wanted)?;
+            let after = system.placement(t)?;
+            let after = isolated_bounds(system, t, destination.bounds, after)?;
+            ensure!(!after.fullscreen, "window_resize_failed");
+            let entry = self.entries.get_mut(&t.id).unwrap();
+            entry.expected = after.outer;
+            entry.deadline = None;
+            Ok(())
+        })();
+        if moved.is_err() {
+            self.recover(system, Instant::now(), false);
+        }
+        moved
+    }
+
+    pub(super) fn pending_isolation(&self, t: &Target) -> bool {
+        self.entries
+            .get(&t.id)
+            .is_some_and(|e| e.original.home.is_some())
+    }
+
+    // A client restore only undoes adaptive sizing. Lifecycle recovery always
+    // goes back to the original physical placement saved before isolation.
+    fn finish(&mut self, system: &mut dyn WindowSystem, t: &Target) -> Result<Option<Status>> {
+        let Some(entry) = self.entries.get(&t.id) else {
+            return Ok(None);
+        };
+        let Some(home) = entry.original.home.as_ref() else {
+            return self.restore(system, t);
+        };
+        ensure!(entry.original.matches(t), "window_unavailable");
+        let live = system.placement(t)?;
+        let outputs = system.outputs()?;
+        let destination = outputs
+            .iter()
+            .find(|d| d.target.id == home.destination && d.identity == home.destination_identity);
+        if destination.is_some_and(|d| d.bounds != live.monitor) {
+            // A local drag takes precedence, even just before reclaim or a crash.
+            self.forget(&t.id)?;
+            return Ok(Some(Status::Restored));
+        }
+        if live.fullscreen {
+            return Ok(Some(Status::UnsupportedFullscreen));
+        }
+        let output = outputs
+            .iter()
+            .find(|d| d.target.id == home.device && d.identity == home.identity)
+            .or_else(|| outputs.iter().find(|d| d.primary))
+            .ok_or_else(|| anyhow::anyhow!("window_unavailable"))?;
+        let mut goal = entry.original.original_rect;
+        goal.x = output
+            .bounds
+            .x
+            .saturating_add(goal.x.saturating_sub(home.monitor.x));
+        goal.y = output
+            .bounds
+            .y
+            .saturating_add(goal.y.saturating_sub(home.monitor.y));
+        let goal = goal.bounded(output.work);
+        if goal != live.outer {
+            system.move_to(t, output, goal)?;
+        }
+        let actual = system.placement(t)?;
+        ensure!(
+            actual.monitor == output.bounds && actual.outer.near(goal, TOLERANCE),
+            "window_resize_failed"
+        );
+        self.forget(&t.id)?;
+        Ok(Some(Status::Restored))
     }
 
     pub fn configure(
@@ -199,6 +346,12 @@ impl Windows {
         let live = system.placement(t)?;
         if let Some(entry) = self.entries.get_mut(&t.id) {
             ensure!(entry.original.matches(t), "window_unavailable");
+            if let Some(home) = &entry.original.home {
+                ensure!(home.isolation == live.monitor, "session_exited");
+                if entry.adaptive_origin.is_none() {
+                    entry.expected = live.outer;
+                }
+            }
             entry.observe(live, Instant::now());
             if entry.paused && !force && !live.fullscreen {
                 return Ok(Status::PausedLocal);
@@ -217,6 +370,9 @@ impl Windows {
             }
         }
         let entry = self.entries.get_mut(&t.id).unwrap();
+        if entry.original.home.is_some() {
+            entry.adaptive_origin.get_or_insert(live.outer);
+        }
         if let Err(err) = system.place(t, wanted) {
             if err.to_string() == "unsupported_fullscreen" {
                 entry.fullscreen = true;
@@ -228,6 +384,11 @@ impl Windows {
         entry.pending = None;
         entry.expected = wanted;
         let after = system.placement(t)?;
+        let after = if let Some(home) = &entry.original.home {
+            isolated_bounds(system, t, home.isolation, after)?
+        } else {
+            after
+        };
         entry.fullscreen = after.fullscreen;
         if after.fullscreen {
             return Ok(Status::UnsupportedFullscreen);
@@ -247,6 +408,9 @@ impl Windows {
         if !entry.original.matches(t) {
             return None;
         }
+        if entry.original.home.is_some() && entry.adaptive_origin.is_none() {
+            return None;
+        }
         entry.observe(system.placement(t).ok()?, Instant::now())
     }
 
@@ -259,7 +423,17 @@ impl Windows {
         if live.fullscreen {
             return Ok(Some(Status::UnsupportedFullscreen));
         }
-        let goal = entry.original.original_rect.bounded(live.work);
+        let isolated = entry.original.home.is_some();
+        let goal = if let Some(home) = &entry.original.home {
+            ensure!(home.isolation == live.monitor, "session_exited");
+            let Some(origin) = entry.adaptive_origin else {
+                return Ok(None);
+            };
+            origin
+        } else {
+            entry.original.original_rect
+        }
+        .bounded(live.work);
         if goal != live.outer {
             system.place(t, goal)?;
             let after = system.placement(t)?;
@@ -268,7 +442,15 @@ impl Windows {
             }
             ensure!(after.outer.near(goal, TOLERANCE), "window_resize_failed");
         }
-        self.forget(&t.id)?;
+        if isolated {
+            let entry = self.entries.get_mut(&t.id).unwrap();
+            entry.adaptive_origin = None;
+            entry.expected = goal;
+            entry.paused = false;
+            entry.pending = None;
+        } else {
+            self.forget(&t.id)?;
+        }
         Ok(Some(Status::Restored))
     }
 
@@ -310,7 +492,7 @@ impl Windows {
             .map(|e| e.original.target())
             .collect();
         for target in due {
-            match self.restore(system, &target) {
+            match self.finish(system, &target) {
                 Ok(Some(Status::Restored)) => continue,
                 Err(e)
                     if e.root_cause().to_string() == "session_exited"
@@ -326,6 +508,25 @@ impl Windows {
             }
         }
     }
+}
+
+pub(super) fn save_private(path: &Path, value: &impl Serialize) -> Result<()> {
+    if path.try_exists()? {
+        storage::check_private_file(path)?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = storage::options().write(true).create_new(true).open(&tmp)?;
+    let result = (|| {
+        serde_json::to_writer(&mut file, value)?;
+        file.sync_all()?;
+        drop(file);
+        storage::replace(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 #[cfg(test)]

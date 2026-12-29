@@ -603,3 +603,28 @@ test("a hidden source follows its pending offer through active sharing, then pau
     assert.equal(reads, 4);
   } finally { view.close(); }
 });
+
+test("Windows source explains borrowed displays and keeps receiving available on a single monitor", async () => {
+  const endpoint = { peerId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" };
+  const peers = [{ id: endpoint.peerId, name: "工作设备", connected: true, address: "192.168.1.20" }];
+  for (const backend of [null, "virtual", "extended"]) {
+    const hint = backend ? undefined : "请接入扩展屏或安装 Virtual Display Driver。";
+    globalThis.extensionTestInvoke = async () => ({
+      local: { state: "idle", offer: null, allow_input: false, display_backend: backend, display_name: backend && "Windows 显示器 2", display_extension_hint: hint },
+      remote: { source: true, receive: true, offer: backend ? null : "invite" }, receiving: null,
+    });
+    const card = mount({ endpoint, peers, canProvide: true, canReceive: true });
+    try {
+      await settle();
+      assert.equal(card.button("将本机桌面扩展到此设备").props.disabled, !backend);
+      if (!backend) {
+        assert.match(card.hint(), /Virtual Display Driver/);
+        assert.ok(card.button("接受并用本机显示"));
+        assert.equal(card.touch(), undefined);
+      } else {
+        assert.match(card.hint(), backend === "extended" ? /现有扩展屏「Windows 显示器 2」上的全部内容/ : /虚拟显示器「Windows 显示器 2」/);
+        assert.ok(card.touch());
+      }
+    } finally { card.close(); }
+  }
+});

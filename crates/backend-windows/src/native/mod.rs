@@ -3,8 +3,10 @@ mod applications;
 mod blend;
 mod capture;
 mod composition;
+mod extension_display;
 mod gpu;
 mod icons;
+mod isolation;
 mod monitor;
 mod scene;
 mod video;
@@ -317,6 +319,23 @@ impl Desktop {
             || unsafe { GetForegroundWindow() == hwnd(target) },
             |s| s.foreground_for(target),
         )
+    }
+    fn application_target(&mut self, id: &str, start: bool, isolated: bool) -> Result<Target> {
+        ensure!(self.application_approved(id)?, "app_not_approved");
+        if let Some(target) = self.application_window(id)? {
+            return Ok(target);
+        }
+        if start {
+            applications::launch(id, isolated)?;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if let Some(target) = self.application_window(id)? {
+                return Ok(target);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        bail!("application_window_pending")
     }
     fn application_window(&mut self, id: &str) -> Result<Option<Target>> {
         let mut windows = window_catalog()?
@@ -646,21 +665,10 @@ impl WindowSystem for Desktop {
         applications::approved(id)
     }
     fn launch_application(&mut self, id: &str, start: bool) -> Result<Target> {
-        ensure!(self.application_approved(id)?, "app_not_approved");
-        if let Some(target) = self.application_window(id)? {
-            return Ok(target);
-        }
-        if start {
-            applications::launch(id)?;
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while std::time::Instant::now() < deadline {
-            if let Some(target) = self.application_window(id)? {
-                return Ok(target);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        bail!("application_window_pending")
+        self.application_target(id, start, false)
+    }
+    fn launch_isolated_application(&mut self, id: &str, start: bool) -> Result<Target> {
+        self.application_target(id, start, true)
     }
     fn windows(&mut self) -> Result<Vec<Target>> {
         let mut entries = window_catalog()?;
@@ -907,7 +915,7 @@ impl WindowSystem for Desktop {
         } else {
             (target.clone(), input)
         };
-        self.input_one(&routed.0, routed.1)
+        self.input_one(&routed.0, routed.1, true)
     }
     fn detach(&mut self) {
         self.timer = None;
@@ -979,7 +987,7 @@ fn mouse_button(button: u8, pressed: bool) -> Result<()> {
 }
 
 impl Desktop {
-    fn input_one(&mut self, target: &Target, input: Input) -> Result<()> {
+    fn input_one(&mut self, target: &Target, input: Input, may_activate: bool) -> Result<()> {
         validate(target)?;
         if target.monitor.is_some() {
             ensure!(!matches!(input, Input::Close), "desktop_close_unavailable");
@@ -997,7 +1005,11 @@ impl Desktop {
         if matches!(input, Input::Focus) {
             // Focusing the receiver prepares its source for a subsequent click.
             // A denied programmatic activation is not a failed user click/key.
-            return self.prepare_focus(target);
+            return if may_activate {
+                self.prepare_focus(target)
+            } else {
+                Ok(())
+            };
         }
         // Key/button release must not steal focus; all new input must target this window.
         let releasing = matches!(
@@ -1011,7 +1023,9 @@ impl Desktop {
         );
         if !releasing && !matches!(input, Input::Resize { .. } | Input::Close) {
             ensure!(window_geometry(target)?.visible, "window_unavailable");
-            if matches!(
+            if !may_activate {
+                ensure!(self.input_foreground(target), "input_focus_required");
+            } else if matches!(
                 input,
                 Input::Pointer {
                     button: 1..=3,
@@ -1129,6 +1143,10 @@ impl Desktop {
                         )));
                         }
                     }
+                    ensure!(
+                        may_activate || self.input_foreground(target),
+                        "input_focus_required"
+                    );
                     SetCursorPos(rect.left + x, rect.top + y)?;
                 }
                 if button != 0 {

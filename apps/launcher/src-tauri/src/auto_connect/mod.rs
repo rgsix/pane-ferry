@@ -806,6 +806,7 @@ mod tests {
     #[tokio::test]
     async fn forget_cancels_inflight_poll_and_retires_only_the_revoked_device() {
         let dir = tempfile::tempdir().unwrap();
+        paneferry_platform::storage::private_directory(dir.path()).unwrap();
         let path = dir.path().join("rules.json");
         let service = Service::open(path.clone());
         let id = uuid::Uuid::new_v4().to_string();
