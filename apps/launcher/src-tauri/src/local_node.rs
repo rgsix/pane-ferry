@@ -36,6 +36,12 @@ fn same_bundle(actual: &Path, expected: &Path) -> bool {
 
 fn idle(info: &Value) -> bool {
     info["session_count"].as_u64().unwrap_or(0) == 0
+        && info
+            .get("isolated_window_count")
+            .is_none_or(|count| count.as_u64() == Some(0))
+        && info
+            .get("isolated_windows")
+            .is_none_or(|windows| windows.as_array().is_some_and(Vec::is_empty))
 }
 
 fn has_screen_recording(info: &Value) -> bool {
@@ -104,8 +110,9 @@ fn request(reader: &mut BufReader<UnixStream>, mut body: Value) -> Result<Value,
         .write_all(&data)
         .map_err(|_| "本机服务连接失败。")?;
     let mut line = String::new();
+    // Local node.info can include 16 escaped UTF-8 window and application names.
     reader
-        .take(16384)
+        .take(128 * 1024)
         .read_line(&mut line)
         .map_err(|_| "本机服务响应失败。")?;
     if !line.ends_with('\n') {
@@ -130,11 +137,23 @@ fn connect(path: &Path) -> Result<BufReader<UnixStream>, String> {
 }
 
 fn exchange(path: &Path, body: Value) -> Result<Value, String> {
+    let isolation = matches!(
+        body["type"].as_str(),
+        Some("isolation.set" | "isolation.reclaim")
+    );
     let display = body["type"]
         .as_str()
         .is_some_and(|kind| kind.starts_with("display.extension."));
     let result = request(&mut connect(path)?, body)?;
     if result["type"] == "error" {
+        if isolation {
+            return Err(match result["code"].as_str() {
+                Some("display_extension_unavailable") => "这台 Mac 暂不支持并发隔离屏。",
+                Some("invalid_request") => "请更新 Mac 本机共享组件后再使用并发隔离屏。",
+                _ => "并发隔离屏操作失败，请检查辅助功能权限后重试。",
+            }
+            .into());
+        }
         if display {
             if result["code"] == "accessibility_required" {
                 return Err("开启副屏触控需要辅助功能权限。请在 Mac「系统设置 → 隐私与安全性 → 辅助功能」中允许窗渡的本机共享组件，或关闭触控仅显示画面。".into());
@@ -144,6 +163,13 @@ fn exchange(path: &Path, body: Value) -> Result<Value, String> {
             ));
         }
         return Err("本机共享操作失败，请检查系统权限。".into());
+    }
+    if isolation
+        && (result["type"] != "node.info"
+            || !result["isolation_enabled"].is_boolean()
+            || !result["isolated_window_count"].is_u64())
+    {
+        return Err("本机共享组件未确认并发隔离屏状态。".into());
     }
     Ok(result)
 }
@@ -393,6 +419,14 @@ pub fn sharing(app: &tauri::AppHandle, enabled: bool) -> Result<Value, String> {
     local_request(app, json!({"type":"sharing.set","enabled":enabled}))
 }
 
+pub fn set_concurrent_isolation(app: &tauri::AppHandle, enabled: bool) -> Result<Value, String> {
+    local_request(app, json!({"type":"isolation.set","enabled":enabled}))
+}
+
+pub fn reclaim_isolated_windows(app: &tauri::AppHandle) -> Result<Value, String> {
+    local_request(app, json!({"type":"isolation.reclaim"}))
+}
+
 pub fn permissions(app: &tauri::AppHandle) -> Result<Value, String> {
     local_request(app, json!({"type":"permissions.request"}))
 }
@@ -470,6 +504,81 @@ mod tests {
         let missing_sharing = json!({"permissions":{"screen_recording":true}});
         assert!(!should_restart_for_permission_refresh(&missing_sharing));
         assert!(should_shutdown_on_exit(&missing_sharing));
+    }
+
+    #[test]
+    fn isolated_windows_protect_the_publisher_even_with_a_stale_session_count() {
+        let mut info = status(0, false, false);
+        info["isolated_window_count"] = json!(1);
+        info["isolated_windows"] = json!([{"window_id":17,"title":"Book","app_name":"Editor"}]);
+        assert!(!should_restart_on_startup(
+            &info,
+            Path::new("/new/PaneFerryNode.app")
+        ));
+        assert!(!should_restart_for_permission_refresh(&info));
+        assert!(!should_shutdown_on_exit(&info));
+        info["isolated_window_count"] = json!(0);
+        assert!(!idle(&info));
+        info["isolated_windows"] = json!([]);
+        assert!(should_shutdown_on_exit(&info));
+        info["isolated_window_count"] = json!(1);
+        assert!(!idle(&info));
+    }
+
+    #[test]
+    fn isolation_management_expects_confirmed_local_status_and_preserves_the_window_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("management.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let set = json!({"type":"isolation.set","enabled":true});
+        let reclaim = json!({"type":"isolation.reclaim"});
+        let mut active = status(16, true, true);
+        active["isolation_available"] = json!(true);
+        active["isolation_enabled"] = json!(true);
+        active["isolated_window_count"] = json!(16);
+        active["isolated_windows"] = Value::Array(
+            (1..=16)
+                .map(|id| {
+                    json!({
+                        "window_id":id, "title":"\n".repeat(512), "app_name":"Editor"
+                    })
+                })
+                .collect(),
+        );
+        let mut returned = active.clone();
+        returned["isolated_window_count"] = json!(0);
+        returned["isolated_windows"] = json!([]);
+        let cases = [
+            (set.clone(), active.clone()),
+            (reclaim.clone(), returned.clone()),
+            (reclaim.clone(), json!({"type":"node.info"})),
+            (
+                set.clone(),
+                json!({"type":"error","code":"display_extension_unavailable"}),
+            ),
+        ];
+        let server = std::thread::spawn(move || {
+            for (mut command, reply) in cases {
+                let mut stream = BufReader::new(listener.accept().unwrap().0);
+                command["version"] = json!(1);
+                for (expected, response) in [
+                    (json!({"type":"hello","version":1}), json!({"type":"hello"})),
+                    (command, reply),
+                ] {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
+                    writeln!(stream.get_mut(), "{response}").unwrap();
+                }
+            }
+        });
+        let result = sanitize_public_info(exchange(&socket, set.clone()).unwrap());
+        assert_eq!(result["isolated_windows"], active["isolated_windows"]);
+        assert!(result.get("pid").is_none() && result.get("bundle_path").is_none());
+        assert_eq!(exchange(&socket, reclaim.clone()).unwrap(), returned);
+        assert!(exchange(&socket, reclaim).is_err());
+        assert!(exchange(&socket, set).unwrap_err().contains("暂不支持"));
+        server.join().unwrap();
     }
 
     #[test]

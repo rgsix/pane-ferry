@@ -45,6 +45,29 @@ async fn set_local_sharing(
     blocking(move || local_node::sharing(&app, enabled)).await
 }
 #[tauri::command]
+async fn set_concurrent_isolation(
+    app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "macos")]
+    return blocking(move || local_node::set_concurrent_isolation(&app, enabled)).await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, enabled);
+        Err("双人并发隔离屏仅支持 Mac 发布端。".into())
+    }
+}
+#[tauri::command]
+async fn reclaim_isolated_windows(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "macos")]
+    return blocking(move || local_node::reclaim_isolated_windows(&app)).await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("收回隔离窗口仅支持 Mac 发布端。".into())
+    }
+}
+#[tauri::command]
 async fn request_local_permissions(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
     blocking(move || local_node::permissions(&app)).await
 }
@@ -108,6 +131,8 @@ mod network_action_tests {
             json!({}),
             json!({"op":"bulk-upload"}),
             json!({"op":"discover_lan"}),
+            json!({"op":"isolation.set","enabled":true}),
+            json!({"op":"isolation.reclaim"}),
         ] {
             assert!(checked_network_request(request).is_err());
         }
@@ -793,10 +818,14 @@ fn main() {
             }
         })
         .invoke_handler(|invoke| {
-            // Only the local workbench may grant control of an extension.
+            // Only the local workbench may manage private displays.
             #[cfg(target_os = "macos")]
-            if invoke.message.command() == "display_extension_action"
-                && invoke.message.webview_ref().label() != "main"
+            if matches!(
+                invoke.message.command(),
+                "display_extension_action"
+                    | "set_concurrent_isolation"
+                    | "reclaim_isolated_windows"
+            ) && invoke.message.webview_ref().label() != "main"
             {
                 return false;
             }
@@ -833,6 +862,8 @@ fn main() {
                 local_node_info,
                 lan::local_lan_addresses,
                 set_local_sharing,
+                set_concurrent_isolation,
+                reclaim_isolated_windows,
                 request_local_permissions,
                 refresh_local_permissions,
                 reveal_local_component,
