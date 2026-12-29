@@ -222,6 +222,7 @@ impl Plan {
         let mut snapshot = Link::reply(message, "session.snapshot")?;
         ensure!(snapshot["session_id"] == id, "invalid_protocol");
         let windows = video::windows(&snapshot, display)?;
+        link.caps.scope_windows(&snapshot);
         if display {
             display::normalize_window(&mut snapshot["windows"][0], &link.caps)?;
         }
@@ -418,6 +419,13 @@ impl Attachment {
                                 callbacks.on_event(&event);
                             }
                         }
+                        Some("window.adaptive.state") if !display => {
+                            if let Some(change) =
+                                controls.adaptive_event(&event, &mut last_input_seq)?
+                            {
+                                callbacks.on_event(&change);
+                            }
+                        }
                         Some("clipboard.data") if !display => controls.copy_result(&event),
                         Some("input.authorization") if !display => {
                             controls.authorization(&event["state"]);
@@ -486,6 +494,7 @@ async fn drive(
             "type":"mobile.state",
             "state":connected,
             "clipboard_remote_only":current.link.caps.has("clipboard.remote-only"),
+            "adaptive_window":current.link.caps.adaptive_window(),
         }));
         let result = tokio::select! {
             result = current.read(controls, callbacks, plan.is_display()) => result,

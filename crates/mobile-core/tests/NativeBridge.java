@@ -18,11 +18,17 @@ public final class NativeBridge {
     private volatile long session;
     private final CountDownLatch frames = new CountDownLatch(64);
     private final CountDownLatch stopped = new CountDownLatch(3);
+    private final CountDownLatch adaptive = new CountDownLatch(1);
+    private final CountDownLatch paused = new CountDownLatch(1);
     private final CountDownLatch retina = new CountDownLatch(1);
     private final CountDownLatch revoked = new CountDownLatch(1);
 
     public void onEvent(String event) {
         if (event.contains("\"state\":\"stopped\"")) stopped.countDown();
+        if (event.contains("\"state\":\"connected\"") && event.contains("\"adaptive_window\":true"))
+            adaptive.countDown();
+        if (event.contains("\"type\":\"window.adaptive.state\"") && event.contains("\"state\":\"paused_local\"")
+                && event.contains("\"window_id\":1")) paused.countDown();
         if (event.contains("\"mode\":\"extension\"") && event.contains("\"input_enabled\":true")
                 && event.contains("\"scale\":2") && event.contains("\"width\":2400")
                 && event.contains("\"logical_width\":1200") && event.contains("\"logical_height\":720"))
@@ -65,6 +71,14 @@ public final class NativeBridge {
         b.session = b.nativeOpenWindow(client, open, b);
         String focus = "{\"op\":\"focus_window\",\"window_id\":1}";
         b.nativeCommand(b.session, focus);
+        if (!b.adaptive.await(5, TimeUnit.SECONDS)) throw new AssertionError("adaptive negotiation");
+        String resize = "{\"op\":\"resize\",\"window_id\":1,\"width\":900,\"height\":1440,\"adaptive\":true,\"force\":true}";
+        b.expectRejected(b.session, resize.replace("true", "1"), "invalid_request");
+        b.expectRejected(b.session, "{\"op\":\"restore_window\",\"window_id\":null}", "invalid_request");
+        b.nativeCommand(b.session, resize);
+        if (!b.paused.await(5, TimeUnit.SECONDS)) throw new AssertionError("adaptive pause");
+        b.nativeCommand(b.session, "{\"op\":\"restore_window\",\"window_id\":1}");
+        b.nativeCommand(b.session, "{\"op\":\"restore_window\"}");
         if (!b.frames.await(10, TimeUnit.SECONDS)) throw new AssertionError("frame callbacks");
         b.nativeClose(b.session);
         try {
@@ -82,6 +96,8 @@ public final class NativeBridge {
         String pointer = "{\"op\":\"send_pointer\",\"window_id\":1,\"x\":2000,\"y\":800,\"button\":1,\"pressed\":true}";
         long display = b.nativeOpenDisplay(client, args[2], "display-1", b);
         b.expectRejected(display, focus, "read_only");
+        b.expectRejected(display, resize, "read_only");
+        b.expectRejected(display, "{\"op\":\"restore_window\"}", "read_only");
         b.expectRejected(display, pointer, "read_only");
         b.nativeClose(display);
 

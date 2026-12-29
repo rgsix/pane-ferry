@@ -31,12 +31,28 @@ pub struct ExtensionStatus {
 pub(crate) struct Capabilities {
     pub names: HashSet<String>,
     pub feedback: bool,
+    pub fixed_surface: bool,
     max_fps: u64,
 }
 
 impl Capabilities {
     pub fn has(&self, name: &str) -> bool {
         self.names.contains(name)
+    }
+
+    pub fn scope_windows(&mut self, snapshot: &Value) {
+        self.fixed_surface = !matches!(snapshot["mode"].as_str(), None | Some("app"))
+            || snapshot["windows"].as_array().is_some_and(|windows| {
+                windows.iter().any(|w| {
+                    ["role", "surface_type"]
+                        .iter()
+                        .any(|key| matches!(w[*key].as_str(), Some("desktop" | "session")))
+                })
+            });
+    }
+
+    pub fn adaptive_window(&self) -> bool {
+        !self.fixed_surface && self.has(paneferry_protocol::ADAPTIVE_WINDOW)
     }
 
     fn supports(&self, request: &str) -> bool {
@@ -256,4 +272,29 @@ pub(crate) async fn overview(service: &Arc<Service>, peer: &str) -> Result<Remot
         sessions,
         extension,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_capability_is_scoped_to_real_application_windows() {
+        let mut caps = Capabilities::default();
+        assert!(!caps.adaptive_window());
+        caps.names
+            .insert(paneferry_protocol::ADAPTIVE_WINDOW.into());
+        for fixed in [
+            json!({"mode":"desktop"}),
+            json!({"mode":"scene"}),
+            json!({"mode":"extension"}),
+            json!({"windows":[{"surface_type":"desktop"}]}),
+            json!({"windows":[{"role":"session"}]}),
+        ] {
+            caps.scope_windows(&fixed);
+            assert!(!caps.adaptive_window());
+        }
+        caps.scope_windows(&json!({"windows":[{"role":"toplevel"}]}));
+        assert!(caps.adaptive_window());
+    }
 }

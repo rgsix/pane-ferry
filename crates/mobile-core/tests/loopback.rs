@@ -37,6 +37,7 @@ const FULL: &[&str] = &[
     "session.resume",
     "session.list",
     "window.list",
+    "window.adaptive.v1",
     "desktop.monitor",
     "video.qos",
     "video.keyframe",
@@ -414,6 +415,69 @@ fn missing_capabilities_degrade_and_unlisted_launch_is_rejected() -> Result<()> 
         .open_display_extension(f.peer(), "display-1".into(), callbacks().0)
         .is_err());
     assert!(f.publisher.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn adaptive_resize_restore_and_legacy_fallback_over_quic() -> Result<()> {
+    for (caps, supported) in [
+        (FULL, true),
+        (&["native.h264", "session.resume"][..], false),
+    ] {
+        let f = Fixture::new(caps)?;
+        let (sink, output) = callbacks();
+        let session = f.client.open_window_session(
+            f.request(WindowTarget::ResumeSession {
+                session_id: "existing".into(),
+            }),
+            sink,
+        )?;
+        let source = f.attach();
+        assert_eq!(output.connected("connected")["adaptive_window"], supported);
+        assert!(session.resize(1, 900, 1440, false, true).is_err());
+        session.resize(1, 900, 1440, true, false)?;
+        let request = source.expect("window.configure");
+        if supported {
+            assert_eq!(request["adaptive"], true);
+            assert_eq!(request["force"], false);
+            for state in [
+                "active",
+                "paused_local",
+                "unsupported_fullscreen",
+                "restored",
+            ] {
+                match state {
+                    "unsupported_fullscreen" => {
+                        session.resize(1, 900, 1440, true, true)?;
+                        assert_eq!(source.expect("window.configure")["force"], true);
+                    }
+                    "restored" => {
+                        session.restore_window(Some(1))?;
+                        assert_eq!(source.expect("window.restore")["window_id"], 1);
+                    }
+                    _ => (),
+                }
+                source.event(json!({"type":"window.adaptive.state","state":state,"window_id":1}));
+                let change = output.event("window.adaptive.state");
+                assert_eq!(change["window_id"], 1);
+                assert_eq!(change["state"], state);
+                assert_eq!(change["session_id"], "existing");
+            }
+            session.restore_window(None)?;
+            assert!(source.expect("window.restore").get("window_id").is_none());
+        } else {
+            assert_eq!(
+                request,
+                json!({"version":1,"type":"window.configure","window_id":1,"width":900,"height":1440})
+            );
+            assert_eq!(
+                session.restore_window(None).unwrap_err().to_string(),
+                "unsupported_capability"
+            );
+        }
+        session.detach()?;
+        source.expect("session.detach");
+    }
     Ok(())
 }
 
@@ -854,6 +918,15 @@ fn jvm_calls_every_export_over_quic() -> Result<()> {
     writeln!(java.stdin.take().unwrap(), "{pair}")?;
     let publisher = f.attach();
     publisher.expect("window.focus");
+    let resize = publisher.expect("window.configure");
+    assert_eq!(resize["adaptive"], true);
+    assert_eq!(resize["force"], true);
+    publisher.event(json!({"type":"window.adaptive.state","window_id":1,"state":"paused_local"}));
+    assert_eq!(publisher.expect("window.restore")["window_id"], 1);
+    assert!(publisher
+        .expect("window.restore")
+        .get("window_id")
+        .is_none());
     for id in 1..=64 {
         publisher.frame(id, 1, true, IDR);
         assert_eq!(publisher.expect("video.feedback")["frame_id"], id);

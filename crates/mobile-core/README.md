@@ -111,7 +111,8 @@ object NativeBridge {
 | `send_pointer` | `window_id, x, y, button, pressed`。窗口内像素坐标，按钮 0..7，连续同窗口的移动可合并 |
 | `send_key` | `window_id, keysym, logical_key, pressed`。同时传 X11 数值和 GDK 键名，如 `Return`，按源端能力选择 |
 | `commit_text` | `window_id, text`。仅发送输入法已提交文字 |
-| `configure_window` | `window_id, width, height`。每边 1..4096，最多 8,000,000 像素 |
+| `resize`（兼容 `configure_window`） | `window_id, width, height`。每边 1..4096，最多 8,000,000 像素。可选布尔 `adaptive, force` 均默认 false |
+| `restore_window` | 可选 `window_id`，省略还原本会话所有已适配窗口。显式 null 无效 |
 | `focus_window` | `window_id` |
 | `ack_frame` | `frame_id`。只接受本次连接已投递的帧，重复或过期确认会被忽略 |
 | `request_keyframe` | `window_id`。需要 `video.keyframe` |
@@ -119,6 +120,19 @@ object NativeBridge {
 | `paste_clipboard` | `window_id, text` |
 
 文本必须非空、无 NUL、UTF-8 最多 8192 字节。剪贴板只允许用户主动复制或粘贴，声明 `clipboard.remote-only` 的设备禁止上述两个跨设备操作。
+
+### 手机窗口自适应
+
+`mobile.state` 的 `connected` 和 `reconnected` 事件都含 `adaptive_window:bool`。每次连接重新读取，仅当源端声明 `window.adaptive.v1` 且当前是分窗口应用会话时为 true。整桌面、固定画布和副屏都为 false。旧发布端的 resize 自动省略两个标志，按普通调整发送，无法自动还原。此时 restore_window 返回 `unsupported_capability`。
+
+```json
+{"op":"resize","window_id":7,"width":900,"height":1440,"adaptive":true}
+{"op":"resize","window_id":7,"width":900,"height":1440,"adaptive":true,"force":true}
+{"op":"restore_window","window_id":7}
+{"op":"restore_window"}
+```
+
+宽高用物理像素。仅用户主动选择“重新适配”时发送第二条。收到 `onEvent` 的 `{"type":"window.adaptive.state","session_id":"s","seq":9,"window_id":7,"state":"paused_local"}` 后停止自动调整，保留手动重新适配和还原入口。其他状态为 `active`（已适配）、`restored`（已还原）、`unsupported_fullscreen`（原生全屏跳过）。实际几何仍以 `window.metadata` 为准。重连不会重放命令，尤其不要自动重发 force。
 
 ## 本地验证
 

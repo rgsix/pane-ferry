@@ -196,10 +196,19 @@ enum Command {
         window_id: u32,
         text: String,
     },
+    #[serde(alias = "resize")]
     ConfigureWindow {
         window_id: u32,
         width: u32,
         height: u32,
+        #[serde(default)]
+        adaptive: bool,
+        #[serde(default)]
+        force: bool,
+    },
+    RestoreWindow {
+        #[serde(default, deserialize_with = "explicit_window_id")]
+        window_id: Option<u32>,
     },
     FocusWindow {
         window_id: u32,
@@ -217,6 +226,10 @@ enum Command {
         window_id: u32,
         text: String,
     },
+}
+
+fn explicit_window_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(de).map(Some)
 }
 
 fn command(key: jlong, request: Command) -> Result<Value> {
@@ -258,7 +271,10 @@ fn command(key: jlong, request: Command) -> Result<Value> {
             window_id,
             width,
             height,
-        } => window.configure_window(window_id, width, height)?,
+            adaptive,
+            force,
+        } => window.resize(window_id, width, height, adaptive, force)?,
+        RestoreWindow { window_id } => window.restore_window(window_id)?,
         FocusWindow { window_id } => window.focus_window(window_id)?,
         AckFrame { frame_id } => window.ack_frame(frame_id)?,
         RequestKeyframe { window_id } => window.request_keyframe(window_id)?,

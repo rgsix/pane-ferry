@@ -33,6 +33,7 @@ struct State {
     active: bool,
     input_paused: bool,
     display_input: bool,
+    adaptive_requested: bool,
     display_buttons: u8,
     finished: Option<bool>,
     caps: Capabilities,
@@ -115,10 +116,19 @@ impl State {
         Ok(())
     }
 
-    fn invalidate(&mut self, window: u32) {
+    fn invalidate(&mut self, window: u32, metadata_only: bool) {
         self.streams.remove(&window);
         self.refresh.remove(&window);
-        self.requests.retain(|r| r["window_id"] != window);
+        // A preceding resize can change the layout while a later restore is
+        // queued. Geometry commands do not use coordinates from the old frame.
+        self.requests.retain(|r| {
+            r["window_id"] != window
+                || (metadata_only
+                    && matches!(
+                        r["type"].as_str(),
+                        Some("window.configure" | "window.restore")
+                    ))
+        });
         self.copies.remove(&window);
         self.delivered.retain(|(_, id)| *id != window);
     }
@@ -148,6 +158,9 @@ impl State {
                 {
                     continue;
                 }
+            }
+            if request["type"] == "window.configure" && request["adaptive"] == true {
+                self.adaptive_requested = true;
             }
             return Some(request);
         }
@@ -206,7 +219,7 @@ impl Controls {
             .and_then(|v| u32::try_from(v).ok())
             .context("invalid_protocol")?;
         if event["type"] == "window.destroyed" {
-            state.invalidate(id);
+            state.invalidate(id, false);
             return Ok(state.windows.remove(&id).is_some());
         }
         let next = Geometry::parse(event)?;
@@ -225,9 +238,38 @@ impl Controls {
             state.windows.contains_key(&id) || state.windows.len() < 128,
             "invalid_protocol"
         );
-        state.invalidate(id);
+        state.invalidate(id, event["type"] == "window.metadata");
         state.windows.insert(id, next);
         Ok(true)
+    }
+
+    pub fn adaptive_event(&self, event: &Value, last_seq: &mut u64) -> Result<Option<Value>> {
+        let state = self.state.lock().unwrap();
+        if !state.adaptive_requested || !state.caps.adaptive_window() {
+            return Ok(None);
+        }
+        let id = event["window_id"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .context("invalid_protocol")?;
+        let seq = event["seq"]
+            .as_u64()
+            .filter(|s| s > last_seq)
+            .context("invalid_protocol")?;
+        ensure!(
+            matches!(
+                event["state"].as_str(),
+                Some("active" | "restored" | "paused_local" | "unsupported_fullscreen")
+            ),
+            "invalid_protocol"
+        );
+        *last_seq = seq;
+        Ok(state.windows.contains_key(&id).then(|| {
+            json!({
+                "type":"window.adaptive.state","window_id":id,"state":event["state"],
+                "session_id":event["session_id"],"seq":seq
+            })
+        }))
     }
 
     pub fn frame(&self, meta: &Value, payload: &[u8]) -> Result<bool> {
@@ -271,7 +313,12 @@ impl Controls {
         let mut state = self.state.lock().unwrap();
         state.input_paused = status != "ready";
         if state.input_paused {
-            state.requests.retain(|r| r["type"] == "video.keyframe");
+            state.requests.retain(|r| {
+                matches!(
+                    r["type"].as_str(),
+                    Some("video.keyframe" | "window.restore")
+                )
+            });
             state.copies.clear();
         }
     }
@@ -487,8 +534,40 @@ impl WindowSession {
     }
 
     pub fn configure_window(&self, window_id: u32, width: u32, height: u32) -> Result<()> {
+        self.resize(window_id, width, height, false, false)
+    }
+
+    pub fn resize(
+        &self,
+        window_id: u32,
+        width: u32,
+        height: u32,
+        adaptive: bool,
+        force: bool,
+    ) -> Result<()> {
         dimensions(width, height)?;
-        self.input(window_id, true, |s| s.push(json!({"type":"window.configure","window_id":window_id,"width":width,"height":height})))
+        ensure!(!force || adaptive, "invalid_request");
+        self.input(window_id, true, |s| {
+            ensure!(!adaptive || !s.caps.fixed_surface, "input_unsupported");
+            let mut request = json!({"type":"window.configure","window_id":window_id,"width":width,"height":height});
+            if adaptive && s.caps.adaptive_window() {
+                request["adaptive"] = json!(true);
+                request["force"] = json!(force);
+            }
+            s.push(request)
+        })
+    }
+
+    pub fn restore_window(&self, window_id: Option<u32>) -> Result<()> {
+        self.0.update(|s| {
+            ensure!(s.caps.adaptive_window(), "unsupported_capability");
+            let mut request = json!({"type":"window.restore"});
+            if let Some(id) = window_id {
+                ensure!(s.windows.contains_key(&id), "window_unavailable");
+                request["window_id"] = json!(id);
+            }
+            s.push(request)
+        })
     }
 
     pub fn focus_window(&self, window_id: u32) -> Result<()> {
@@ -592,6 +671,46 @@ mod tests {
         assert!(state.display_pointer(1, 1, 1, 4, true).is_err());
         state.display_pointer(1, 1, 1, 1, false)?;
         assert_eq!(state.requests.len(), QUEUE_LIMIT);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_events_require_opt_in_current_window_and_increasing_sequence() -> Result<()> {
+        let controls = Controls::default();
+        let mut seq = 1;
+        let mut event =
+            json!({"window_id":4,"state":"paused_local","seq":2,"unexpected":"private"});
+        let mut state = controls.state.lock().unwrap();
+        state
+            .caps
+            .names
+            .insert(paneferry_protocol::ADAPTIVE_WINDOW.into());
+        state.push(json!({"type":"window.configure","window_id":4,"adaptive":true}))?;
+        state.push(json!({"type":"window.restore","window_id":4}))?;
+        drop(state);
+        assert!(controls.adaptive_event(&event, &mut seq)?.is_none());
+        let window = json!({"type":"window.created","window_id":4,"geometry_revision":1,"width":1280,"height":960});
+        controls
+            .state
+            .lock()
+            .unwrap()
+            .windows
+            .insert(4, Geometry::parse(&window)?);
+        controls.state.lock().unwrap().next();
+        let filtered = controls.adaptive_event(&event, &mut seq)?.unwrap();
+        assert!(filtered.get("unexpected").is_none());
+        assert!(controls.adaptive_event(&event, &mut seq).is_err());
+        event["seq"] = json!(3);
+        event["state"] = json!("invalid");
+        assert!(controls.adaptive_event(&event, &mut seq).is_err());
+        controls.window(&json!({"type":"window.metadata","window_id":4,"geometry_revision":2,"width":640,"height":480}))?;
+        assert_eq!(
+            controls.state.lock().unwrap().next().unwrap()["type"],
+            "window.restore"
+        );
+        controls.window(&json!({"type":"window.destroyed","window_id":4}))?;
+        event["state"] = json!("active");
+        assert!(controls.adaptive_event(&event, &mut seq)?.is_none());
         Ok(())
     }
 
