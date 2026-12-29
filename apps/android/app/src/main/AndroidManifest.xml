@@ -18,9 +18,10 @@
         android:label="@string/app_name"
         android:theme="@style/PaneFerry"
         android:usesCleartextTraffic="false">
-        <!-- A read-only display cannot request an IDR for an idle desktop. Let Compose
-             resize the existing SurfaceView in place during common orientation changes. -->
+        <!-- Only the extension uses landscape. Leaving it restores the caller's policy.
+             Keep the SurfaceView in place across orientation changes. -->
         <activity android:name=".DisplayExtensionActivity" android:exported="false"
+            android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" />
         <activity android:name=".RemoteWindowActivity" android:exported="false"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"

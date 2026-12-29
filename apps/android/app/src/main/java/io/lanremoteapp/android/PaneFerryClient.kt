@@ -81,7 +81,7 @@ internal object PaneFerryClient {
         val id = handle(context)
         return when (launch) {
             is Launch.Window -> NativeBridge.nativeOpenWindow(id, launch.request().toString(), callbacks)
-            is Launch.Display -> NativeBridge.nativeOpenDisplay(id, launch.peerId, launch.offer, callbacks)
+            is Launch.Display -> NativeBridge.nativeOpenDisplay(id, launch.peerId, launch.request().toString(), callbacks)
         }
     }
 

@@ -5,7 +5,9 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -33,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -299,6 +302,18 @@ private fun Home(model: HomeModel, scan: () -> Unit, launch: (Launch) -> Unit) {
     model.edit?.let { EditDialog(model, it, scan) }
 }
 
+@Suppress("DEPRECATION") // getRealMetrics includes the system bars before API 30.
+private fun Context.displayExtensionMode(): DisplayExtensionMode {
+    val manager = getSystemService(WindowManager::class.java)
+    val metrics = resources.displayMetrics
+    if (manager != null && Build.VERSION.SDK_INT >= 30) {
+        val bounds = manager.currentWindowMetrics.bounds
+        return DisplayExtensionMode.forScreen(bounds.width(), bounds.height(), metrics.density)
+    }
+    val real = if (manager == null) metrics else DisplayMetrics().also { manager.defaultDisplay.getRealMetrics(it) }
+    return DisplayExtensionMode.forScreen(real.widthPixels, real.heightPixels, real.density)
+}
+
 @Composable
 private fun Workbench(model: HomeModel, peer: Peer, launch: (Launch) -> Unit) {
     val overview = model.overview
@@ -311,16 +326,18 @@ private fun Workbench(model: HomeModel, peer: Peer, launch: (Launch) -> Unit) {
     }
     Column(Modifier.widthIn(max = 760.dp).fillMaxSize().padding(horizontal = 16.dp)) {
         overview?.offer?.let { offer ->
+            val context = LocalContext.current
             Surface(Modifier.fillMaxWidth().padding(top = 8.dp), shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.primaryContainer) {
                 Row(Modifier.padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("无线副屏邀请", style = MaterialTheme.typography.titleSmall)
-                        Text("${peer.name} · 只读显示", style = MaterialTheme.typography.bodySmall,
+                        Text(if (overview.allowInput) "无线副屏邀请 · 含副屏触控" else "无线副屏邀请 · 纯显副屏",
+                            style = MaterialTheme.typography.titleSmall)
+                        Text(peer.name, style = MaterialTheme.typography.bodySmall,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    Button({ launch(Launch.Display(peer.id, offer)) }) { Text("接受并全屏") }
+                    Button({ launch(Launch.Display(peer.id, offer, context.displayExtensionMode())) }) { Text("接受并全屏") }
                 }
             }
         }

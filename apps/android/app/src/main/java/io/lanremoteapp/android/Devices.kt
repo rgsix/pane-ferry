@@ -215,10 +215,14 @@ internal class Overview(data: JSONObject) {
     val sessions = data.objects("sessions") { Entry(it, appNames) }.filterNot { it.session in listedSessions }
     val desktops = data.objects("desktops") { Entry(it) }
     val offer = data.optJSONObject("extension")?.text("offer")
+    val allowInput = offer != null && data.optJSONObject("extension")?.opt("allow_input") == true
 }
 
 internal sealed class Launch(val peerId: String) {
-    class Display(peer: String, val offer: String) : Launch(peer)
+    class Display(peer: String, private val offer: String, private val mode: DisplayExtensionMode) : Launch(peer) {
+        fun request() = JSONObject().put("offer", offer).put("width", mode.width)
+            .put("height", mode.height).put("scale", mode.scale)
+    }
 
     class Window(peer: String, val fps: Int, val direct: Boolean, val target: JSONObject) : Launch(peer) {
         fun request() = JSONObject().put("peer_id", peerId).put("max_fps", fps).put("target", target)
