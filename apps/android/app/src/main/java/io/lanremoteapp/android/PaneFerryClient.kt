@@ -10,7 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/** The client lives for the process. Only session handles belong to an Activity's ViewModel. */
+/** Video sessions belong to Activity ViewModels. Audio is shared by the visible application. */
 internal object PaneFerryClient {
     private var client = 0L
 
@@ -72,8 +72,13 @@ internal object PaneFerryClient {
     suspend fun edit(context: Context, peer: String, address: String) =
         query(context, op("update_peer_address").put("peer_id", peer).put("address", address)) { Unit }
 
-    suspend fun revoke(context: Context, peer: String) =
+    suspend fun revoke(context: Context, peer: String) {
+        context.systemAudio.stop(peer)
         query(context, op("revoke_peer").put("peer_id", peer)) { Unit }
+    }
+
+    fun openAudioOnIo(context: Context, peer: String, callbacks: NativeBridge.AudioCallbacks) =
+        NativeBridge.nativeOpenAudio(handle(context), peer, callbacks)
 
     // Called inside the session's IO job. Keep ownership in that job until nativeClose,
     // including when the Activity goes away while the blocking open is still running.

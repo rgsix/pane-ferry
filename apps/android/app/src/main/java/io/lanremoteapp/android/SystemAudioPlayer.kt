@@ -1,0 +1,176 @@
+package io.lanremoteapp.android
+
+import android.app.Application
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRouting
+import android.media.AudioTrack
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import android.os.SystemClock
+import io.lanremoteapp.android.nativebridge.NativeBridge
+import org.json.JSONObject
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+
+/** JNI delivers complete 10 ms blocks. Never wait on a slow audio device in that callback. */
+internal class PcmQueue {
+    companion object {
+        const val BYTES = 480 * 2 * 2
+        private val silence = ByteArray(BYTES)
+    }
+
+    private val blocks = ArrayBlockingQueue<ByteArray>(4)
+
+    fun offer(pcm: ByteArray) {
+        if (pcm.size != BYTES) return
+        while (!blocks.offer(pcm)) blocks.poll()
+    }
+
+    fun poll(waitMs: Long = 0): ByteArray? = blocks.poll(waitMs, TimeUnit.MILLISECONDS)
+    fun next(waitMs: Long = 0): ByteArray = poll(waitMs) ?: silence
+    fun clear() = blocks.clear()
+}
+
+internal class SystemAudioPlayer(
+    private val app: Application,
+    private val peer: String,
+    private val attributes: AudioAttributes,
+    private val report: (AudioPhase) -> Unit,
+) : AudioStream, NativeBridge.AudioCallbacks {
+    private val main = Handler(Looper.getMainLooper())
+    private val queue = PcmQueue()
+    private val revision = AtomicLong()
+    @Volatile private var paused = false
+    @Volatile private var closed = false
+
+    override fun start() = Thread(::run, "PaneFerry-AudioTrack").start()
+
+    @Synchronized
+    override fun close() {
+        closed = true
+        invalidate()
+    }
+
+    @Synchronized
+    override fun pause(paused: Boolean) {
+        this.paused = paused
+        invalidate()
+    }
+
+    private fun invalidate() {
+        revision.incrementAndGet()
+        queue.clear()
+    }
+
+    @Synchronized
+    override fun onAudioFrame(pcm: ByteArray) {
+        if (!closed && !paused) queue.offer(pcm)
+    }
+
+    override fun onEvent(eventJson: String) {
+        if (closed) return
+        val event = JSONObject(eventJson)
+        val phase = when (event.getString("state")) {
+            "connected", "reconnected" -> AudioPhase.PLAYING
+            "reconnecting" -> {
+                invalidate()
+                AudioPhase.RECONNECTING
+            }
+            "stopped" -> {
+                close()
+                if (event.optString("code") == "unsupported_capability") AudioPhase.UNSUPPORTED else AudioPhase.FAILED
+            }
+            else -> return
+        }
+        main.post { report(phase) }
+    }
+
+    private fun run() {
+        var handle = 0L
+        try {
+            if (closed) return
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            handle = PaneFerryClient.openAudioOnIo(app, peer, this)
+            while (!closed) {
+                val generation = revision.get()
+                val first = queue.poll(20) ?: continue
+                if (paused || generation != revision.get()) continue
+                play(generation, first)
+            }
+        } catch (_: Exception) {
+            if (!closed) main.post { report(AudioPhase.FAILED) }
+        } finally {
+            close()
+            if (handle != 0L) PaneFerryClient.closeOnIo(handle)
+        }
+    }
+
+    private fun track(): AudioTrack {
+        val stereo = AudioFormat.CHANNEL_OUT_STEREO
+        val pcm = AudioFormat.ENCODING_PCM_16BIT
+        val minimum = AudioTrack.getMinBufferSize(48000, stereo, pcm)
+        check(minimum > 0)
+        val format = AudioFormat.Builder().setSampleRate(48000).setChannelMask(stereo).setEncoding(pcm).build()
+        return AudioTrack.Builder()
+            .setAudioAttributes(attributes)
+            .setAudioFormat(format)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .setBufferSizeInBytes(maxOf(minimum, 2 * PcmQueue.BYTES))
+            .build()
+    }
+
+    // Only this thread touches the track. A route change discards old PCM and
+    // rebuilds against the new default output without reopening the QUIC stream.
+    private fun play(generation: Long, first: ByteArray) {
+        val track = track()
+        var deviceId: Int? = null
+        val routing = AudioRouting.OnRoutingChangedListener { route ->
+            if (generation == revision.get()) {
+                val next = route.routedDevice?.id
+                if (deviceId != null && deviceId != next) invalidate()
+                deviceId = next
+            }
+        }
+        try {
+            check(track.state == AudioTrack.STATE_INITIALIZED)
+            track.addOnRoutingChangedListener(routing, main)
+            track.play()
+            var frame = first
+            while (!closed && generation == revision.get()) {
+                var offset = 0
+                val deadline = SystemClock.elapsedRealtime() + 100
+                while (offset < frame.size && !closed && generation == revision.get()) {
+                    // Even a stalled driver cannot hold the native handle indefinitely.
+                    val count = track.write(frame, offset, frame.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                    when {
+                        count == AudioTrack.ERROR_DEAD_OBJECT -> {
+                            invalidate()
+                            return
+                        }
+                        count < 0 -> error("audio_output_failed")
+                        count == 0 -> {
+                            check(SystemClock.elapsedRealtime() < deadline)
+                            Thread.sleep(2)
+                        }
+                        else -> offset += count
+                    }
+                }
+                if (generation == revision.get()) frame = queue.next(10)
+            }
+        } finally {
+            try {
+                track.removeOnRoutingChangedListener(routing)
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                    track.flush()
+                }
+            } finally {
+                track.release()
+            }
+        }
+    }
+}

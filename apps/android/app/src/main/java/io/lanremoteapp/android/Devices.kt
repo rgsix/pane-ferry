@@ -225,6 +225,7 @@ internal class Entry(
 }
 
 internal class Overview(data: JSONObject) {
+    val systemAudio = data.opt("system_audio") == true
     val concurrentWindow = data.opt("concurrent_window") == true
     val apps = data.objects("apps") { Entry(it) }
     private val appNames = apps.associate { it.id to it.name }
