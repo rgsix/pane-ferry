@@ -2,6 +2,7 @@
 //! identity or wait for clipboard text are synchronous and belong on an IO
 //! thread. Session input and frame acknowledgements only enqueue bounded work.
 mod control;
+mod display;
 mod session;
 mod video;
 mod wire;
@@ -180,6 +181,8 @@ impl MobileClient {
         Ok(Arc::new(WindowSession(handle)))
     }
 
+    /// `offer` accepts the original invitation ID or a JSON object with
+    /// `offer` and optional physical `width`, `height` and integer `scale`.
     pub fn open_display_extension(
         &self,
         peer_id: String,

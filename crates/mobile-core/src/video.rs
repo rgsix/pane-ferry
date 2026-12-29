@@ -35,7 +35,10 @@ pub(crate) fn windows(snapshot: &Value, display: bool) -> Result<HashMap<u32, Ge
     ensure!(items.len() <= 128, "invalid_protocol");
     if display {
         ensure!(
-            snapshot["mode"] == "extension" && items.len() == 1 && items[0]["role"] == "desktop",
+            snapshot["mode"] == "extension"
+                && items.len() == 1
+                && items[0]["role"] == "desktop"
+                && items[0]["window_id"] == 1,
             "invalid_protocol"
         );
     } else {
@@ -367,6 +370,7 @@ mod tests {
             ("role", json!("toplevel")),
             ("width", json!(4097)),
             ("geometry_revision", json!(0)),
+            ("window_id", json!(2)),
             ("window_id", json!(u64::MAX)),
         ] {
             snapshot["windows"][0] = window.clone();

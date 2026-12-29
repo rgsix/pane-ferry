@@ -45,6 +45,8 @@ const FULL: &[&str] = &[
     "display.extension.source.v1",
     "display.extension.resume.v1",
     "display.extension.feedback.v1",
+    "display.extension.mode.v1",
+    "display.extension.touch.v1",
 ];
 
 struct Publisher {
@@ -57,6 +59,14 @@ struct Publisher {
 }
 
 impl Publisher {
+    fn grant(&self, seq: u64, enabled: bool) {
+        self.events
+            .send(LocalMessage::Json(json!({
+                "version":1, "type":"display.extension.input", "session_id":self.session_id,
+                "seq":seq, "allow_input":enabled
+            })))
+            .unwrap();
+    }
     fn expect(&self, kind: &str) -> Value {
         let value = self.requests.recv_timeout(WAIT).expect("publisher request");
         assert_eq!(value["type"], kind);
@@ -120,7 +130,11 @@ async fn serve(socket: LocalStream, caps: &[&str], tx: mpsc::Sender<Publisher>) 
             }
             Some("display.extension.query") => {
                 ensure!(request["peer_id"].is_string());
-                json!({"type":"display.extension.status","offer":"display-1","pending_ms":51000})
+                let mut status = json!({"type":"display.extension.status","offer":"display-1","pending_ms":51000});
+                if caps.contains(&"display.extension.touch.v1") {
+                    status["allow_input"] = json!(true);
+                }
+                status
             }
             Some("video.enable") => {
                 enable = request;
@@ -142,6 +156,17 @@ async fn serve(socket: LocalStream, caps: &[&str], tx: mpsc::Sender<Publisher>) 
                     "role":if display {"desktop"} else {"toplevel"}}]});
                 if caps.contains(&"bad-extension") {
                     snapshot["mode"] = json!("desktop");
+                }
+                if display && request["scale"] == 2 {
+                    // The publisher chose a different physical resolution. A grant
+                    // withdrawn between connections must not survive the redial.
+                    let window = &mut snapshot["windows"][0];
+                    window["width"] = json!(2400);
+                    window["height"] = json!(1440);
+                    window["scale"] = json!(2);
+                    window["logical_width"] = json!(1200);
+                    window["logical_height"] = json!(720);
+                    window["input_enabled"] = json!(request["attempt"] != 2);
                 }
                 let lost = caps.contains(&"lost-snapshot") && request["attempt"] == 1;
                 if !lost {
@@ -335,6 +360,7 @@ fn private_identity_pair_update_discovery_restart_and_revoke() -> Result<()> {
     let ext = overview.extension.unwrap();
     assert_eq!(ext.offer.as_deref(), Some("display-1"));
     assert_eq!(ext.pending_ms, Some(51000));
+    assert!(ext.allow_input);
     assert!(f.publisher.try_recv().is_err());
     f.client.update_peer_address(f.peer(), "127.0.0.1".into())?;
     let id = f.peer();
@@ -554,6 +580,16 @@ fn extension_uses_an_authenticated_receiver_and_new_attempt_then_releases() -> R
     assert_eq!(first.attach["offer"], "display-1");
     assert_eq!(first.attach["peer_id"], f.client.status().device_id);
     assert_eq!(first.attach["attempt"], 1);
+    assert_eq!(first.attach["width"], 1920);
+    assert_eq!(first.attach["height"], 1080);
+    assert_eq!(first.attach["scale"], 1);
+    assert_eq!(
+        session
+            .send_pointer(1, 0, 0, 1, true)
+            .unwrap_err()
+            .to_string(),
+        "read_only"
+    );
     let receiver = first.attach["receiver_id"].as_str().unwrap().to_owned();
     uuid::Uuid::parse_str(&receiver)?;
     assert_eq!(first.enable["feedback"], true);
@@ -585,12 +621,28 @@ fn extension_uses_an_authenticated_receiver_and_new_attempt_then_releases() -> R
 #[test]
 fn extension_legacy_source_omits_resume_and_feedback_and_rejects_wrong_mode() -> Result<()> {
     let f = Fixture::new(&["native.h264", "display.extension.source.v1", "video.qos"])?;
+    assert!(
+        !f.client
+            .list_remote_overview(f.peer())?
+            .extension
+            .unwrap()
+            .allow_input
+    );
     let (sink, output) = callbacks();
     let session = f
         .client
-        .open_display_extension(f.peer(), "display-1".into(), sink)?;
+        .open_display_extension(f.peer(), DISPLAY_REQUEST.into(), sink)?;
     let publisher = f.attach();
-    output.connected("connected");
+    let window = &output.event("session.snapshot")["windows"][0];
+    assert_eq!(window["scale"], 1);
+    assert_eq!(window["logical_width"], 32);
+    assert_eq!(window["logical_height"], 24);
+    assert_eq!(window["input_enabled"], false);
+    output.status("connected");
+    for key in ["width", "height", "scale"] {
+        assert!(publisher.attach.get(key).is_none());
+    }
+    assert!(session.send_pointer(1, 10, 10, 1, true).is_err());
     assert!(publisher.attach.get("receiver_id").is_none());
     assert!(publisher.attach.get("attempt").is_none());
     assert!(publisher.enable.get("feedback").is_none());
@@ -611,6 +663,131 @@ fn extension_legacy_source_omits_resume_and_feedback_and_rejects_wrong_mode() ->
         .client
         .open_display_extension(f.peer(), "display-1".into(), callbacks().0)
         .is_err());
+    Ok(())
+}
+
+const DISPLAY_REQUEST: &str = r#"{"offer":"display-1","width":2560,"height":1600,"scale":2}"#;
+
+#[test]
+fn extension_negotiates_physical_pixels_tracks_live_grants_and_resets_on_redial() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    let (sink, output) = callbacks();
+    let session = f
+        .client
+        .open_display_extension(f.peer(), DISPLAY_REQUEST.into(), sink)?;
+    let first = f.attach();
+    let window = &output.event("session.snapshot")["windows"][0];
+    assert_eq!(window["width"], 2400);
+    assert_eq!(window["height"], 1440);
+    assert_eq!(window["scale"], 2);
+    assert_eq!(window["logical_width"], 1200);
+    assert_eq!(window["logical_height"], 720);
+    assert_eq!(window["input_enabled"], true);
+    output.status("connected");
+    assert_eq!(first.attach["width"], 2560);
+    assert_eq!(first.attach["height"], 1600);
+    assert_eq!(first.attach["scale"], 2);
+    assert!(first.attach.get("allow_input").is_none());
+    for (id, x, y, button) in [
+        (2, 1, 1, 1),
+        (1, -1, 0, 1),
+        (1, 2400, 0, 1),
+        (1, 0, 1440, 1),
+        (1, 0, 0, 8),
+    ] {
+        assert!(session.send_pointer(id, x, y, button, true).is_err());
+    }
+    session.send_pointer(1, 2399, 1439, 1, true)?;
+    assert_eq!(
+        first.expect("input.pointer"),
+        json!({"version":1,"type":"input.pointer",
+        "window_id":1,"x":2399,"y":1439,"button":1,"pressed":true})
+    );
+    first.grant(20, false);
+    let revoked = output.event("display.extension.input");
+    assert_eq!(revoked["allow_input"], false);
+    assert!(session.send_pointer(1, 10, 10, 1, false).is_err());
+    first.grant(21, true);
+    let enabled = output.event("display.extension.input");
+    assert_eq!(enabled["allow_input"], true);
+    assert!(enabled["seq"].as_u64().unwrap() > revoked["seq"].as_u64().unwrap());
+    session.send_pointer(1, 10, 10, 1, false)?; // stale up, not sent
+    session.send_pointer(1, 42, 23, 7, true)?;
+    assert_eq!(first.expect("input.pointer")["button"], 7);
+    drop(first);
+    output.status("reconnecting");
+    assert!(session.send_pointer(1, 42, 23, 0, false).is_err());
+    let second = f.attach();
+    assert_eq!(second.attach["attempt"], 2);
+    assert_eq!(second.attach["width"], 2560);
+    assert_eq!(second.attach["height"], 1600);
+    assert_eq!(second.attach["scale"], 2);
+    assert_eq!(
+        output.event("session.snapshot")["windows"][0]["input_enabled"],
+        false
+    );
+    output.status("reconnected");
+    assert!(session.send_pointer(1, 42, 23, 1, true).is_err());
+    second.grant(13, true);
+    assert_eq!(output.event("display.extension.input")["allow_input"], true);
+    session.send_pointer(1, 42, 23, 0, false)?;
+    assert_eq!(second.expect("input.pointer")["button"], 0);
+    session.release()?;
+    second.expect("display.extension.release");
+    Ok(())
+}
+
+#[test]
+fn extension_does_not_trust_a_snapshot_or_event_without_touch_capability() -> Result<()> {
+    let f = Fixture::new(&[
+        "native.h264",
+        "display.extension.source.v1",
+        "display.extension.mode.v1",
+    ])?;
+    let (sink, output) = callbacks();
+    let session = f
+        .client
+        .open_display_extension(f.peer(), DISPLAY_REQUEST.into(), sink)?;
+    let publisher = f.attach();
+    assert_eq!(
+        output.event("session.snapshot")["windows"][0]["input_enabled"],
+        false
+    );
+    output.status("connected");
+    publisher.grant(14, true);
+    publisher.event(json!({"type":"error","code":"input_unsupported"}));
+    output.event("error");
+    assert!(session.send_pointer(1, 1, 1, 1, true).is_err());
+    session.release()?;
+    publisher.expect("display.extension.release");
+    Ok(())
+}
+
+#[test]
+fn extension_rejects_repeated_or_foreign_grants_before_they_can_enable_input() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    for (id, seq) in [("display-1", 15), ("other-session", 16)] {
+        let (sink, output) = callbacks();
+        let session = f
+            .client
+            .open_display_extension(f.peer(), "display-1".into(), sink)?;
+        let publisher = f.attach();
+        output.connected("connected");
+        publisher.grant(15, false);
+        assert_eq!(
+            output.event("display.extension.input")["allow_input"],
+            false
+        );
+        publisher
+            .events
+            .send(LocalMessage::Json(
+                json!({"version":1,"type":"display.extension.input",
+            "session_id":id,"seq":seq,"allow_input":true}),
+            ))
+            .unwrap();
+        assert_eq!(output.status("stopped")["code"], "invalid_protocol");
+        assert!(session.send_pointer(1, 1, 1, 1, true).is_err());
+    }
     Ok(())
 }
 
@@ -683,7 +860,19 @@ fn jvm_calls_every_export_over_quic() -> Result<()> {
     }
     publisher.expect("session.detach");
     let display = f.attach();
+    assert_eq!(display.attach["scale"], 1);
     display.expect("display.extension.release");
+    let touch = f.attach();
+    assert_eq!(touch.attach["scale"], 2);
+    assert_eq!(touch.attach["width"], 2560);
+    assert_eq!(touch.attach["height"], 1600);
+    assert_eq!(
+        touch.expect("input.pointer"),
+        json!({"version":1,"type":"input.pointer",
+        "window_id":1,"x":2000,"y":800,"button":1,"pressed":true})
+    );
+    touch.grant(20, false);
+    touch.expect("display.extension.release");
     assert!(java.wait()?.success());
     Ok(())
 }

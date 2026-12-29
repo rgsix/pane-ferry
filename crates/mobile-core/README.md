@@ -47,7 +47,7 @@ object NativeBridge {
 | `revoke_peer` | `peer_id` | 撤销信任并断开现有连接 |
 | `list_remote_overview` | `peer_id` | `apps[], windows[], desktops[], sessions[], extension` |
 
-已配对设备条目含 `device_id, name, address, fingerprint, connected`，其中 `fingerprint` 是完整证书的 SHA-256 十六进制指纹。每项只读目录查询分别握手。缺失的目录返回空数组。目录保留 UI 文本、ID 和必要属性，省略图标、可执行路径与参数。副屏不支持时 `extension` 为 null，支持时含可空的 `offer` 和 `pending_ms`。只在用户确认接受后用该设备的邀请打开副屏。
+已配对设备条目含 `device_id, name, address, fingerprint, connected`，其中 `fingerprint` 是完整证书的 SHA-256 十六进制指纹。每项只读目录查询分别握手。缺失的目录返回空数组。目录保留 UI 文本、ID 和必要属性，省略图标、可执行路径与参数。副屏不支持时 `extension` 为 null，支持时含可空的 `offer`、`pending_ms` 和布尔值 `allow_input`。无邀请或旧源端省略授权时按 false 处理。邀请状态仅用于提示，只在用户确认接受后用该设备的邀请打开副屏。
 
 ### 免填地址配对与附近设备
 
@@ -80,15 +80,31 @@ object NativeBridge {
 
 `max_fps` 允许 30 或 60，默认 60，协商时服从源端限制。兼容模式使用 8 位 4:2:0。应用启动先以 `attach:false` 准备会话，整桌面先发 `desktop.start`，再用会话 ID 获取快照。断线后只恢复原会话。副屏的接收器 UUID 和递增的尝试序号保存在内存中，按源端能力协商。
 
+### 无线副屏
+
+`open_display_extension` 和 `nativeOpenDisplay` 的 `offer` 字符串可直接传旧版邀请 ID，也可传以下 JSON。设备 ID 仍由单独的 `peerId` 参数传递。
+
+```json
+{"offer":"<邀请 ID>","width":2560,"height":1600,"scale":2}
+```
+
+`width` 和 `height` 是期望的物理像素，须为正整数。`scale` 只接受整数 1 或 2。三个字段可独立省略，默认值分别为 1920、1080、1。拒绝 null、浮点、布尔、字符串尺寸及额外字段。每次接入和重连按当前握手协商。源端支持 `display.extension.mode.v1` 时显式发送全部三个值，包括默认的 `scale:1`，否则全部省略。
+
+每次连接以 `session.snapshot.windows[0]` 为准。唯一副屏的 `window_id` 为 1，`width, height` 是实际编码画面的物理尺寸。`scale, logical_width, logical_height` 是生效的缩放和逻辑尺寸。旧端缺省为 1×，逻辑尺寸等于物理尺寸。源端可调整尺寸或回退到 1×。
+
+`input_enabled` 默认 false，仅源端声明 `display.extension.touch.v1` 且快照明确授权时启用。随后 `onEvent` 会交付已校验当前会话和递增序号的 `display.extension.input` 事件，以其布尔字段 `allow_input` 更新授权。撤权和断线时立即丢弃待发输入、取消手势，源端负责释放按键。本地锁定纯显时应先在授权有效期间发送抬起。再次授权或重连后只接受新手势。
+
+### 回调顺序
+
 - 每次打开使用独立回调对象。回调可能早于打开方法返回，运行在 Tokio 工作线程。快速移交给应用队列，避免在回调内等待 UI 或调用阻塞操作。
 - `onEvent` 先交付 `session.snapshot`，再交付 `{"type":"mobile.state","state":"connected"}`。重连期间状态为 `reconnecting`，成功后收到新快照和 `reconnected`，结束时收到 `stopped` 和可空的 `code`。重试总窗口为 35 秒。还会收到窗口生命周期、输入授权以及只含错误码和可选窗口号的错误事件。
 - `connected` 和 `reconnected` 状态还携带布尔值 `clipboard_remote_only`，来自本次握手协商。仅当窗口会话已连接且该值明确为 false 时，才允许由用户主动触发跨端剪贴板操作。重连前清除旧权限。
 - `onVideoFrame` 的第二个参数是直接复制到 Java 数组的一个完整 Annex B 访问单元。第一项是对应 RWP 帧元数据 JSON，含 `session_id, window_id, geometry_revision, stream_id, key_frame, width, height, encoded_width, encoded_height` 和可选的 `frame_id`。按窗口和流分配解码器，丢弃旧代次结果，显示时裁掉奇数尺寸的补边。仅在实际绘制后确认该帧。重连时丢弃旧回调队列和待确认帧。
-- 控制端丢失压缩帧时暂停提交依赖帧并调用 `request_keyframe`，等待新独立关键帧。副屏只接收画面，禁止输入。JNI 为回调持有全局引用，每次交付结束释放局部引用，任务退出时释放全局引用。
+- 窗口控制端丢失压缩帧时暂停提交依赖帧并调用 `request_keyframe`，等待新独立关键帧。JNI 为回调持有全局引用，每次交付结束释放局部引用，任务退出时释放全局引用。
 
 ## 会话命令
 
-`nativeCommand` 同样使用 `op` 字段。副屏只接受 `ack_frame`。输入成功表示已入队，源端可通过控制事件报告失败。
+`nativeCommand` 同样使用 `op` 字段。副屏只接受 `ack_frame` 和当前授权下的 `send_pointer`。指针必须指向窗口 1，坐标以物理像素为单位，HiDPI 下也不除以缩放倍数。按钮 0 移动，1/2/3 左中右键，4/5/6/7 向上、下、左、右滚动。副屏上的键盘、文字、剪贴板和窗口控制一律返回 `read_only`。输入成功表示已入队，源端可通过控制事件报告失败。
 
 | op | 其余字段及约束 |
 | --- | --- |

@@ -1,5 +1,6 @@
 use crate::{
     control::{Controls, SessionHandle},
+    display::{self, DisplayRequest},
     video,
     wire::{self, Link},
     LaunchMode, MobileClient,
@@ -56,7 +57,7 @@ pub enum WindowTarget {
 enum Target {
     Window(WindowTarget),
     Display {
-        offer: String,
+        display: DisplayRequest,
         receiver_id: String,
         attempt: u64,
     },
@@ -128,12 +129,13 @@ impl Plan {
     }
 
     pub fn display(peer: String, offer: String) -> Result<Self> {
-        ensure!(valid_id(&offer), "invalid_offer");
+        let display = DisplayRequest::parse(offer)?;
+        ensure!(valid_id(&display.offer), "invalid_offer");
         Ok(Self {
             peer,
             fps: 60,
             target: Target::Display {
-                offer,
+                display,
                 receiver_id: Uuid::new_v4().to_string(),
                 attempt: 0,
             },
@@ -181,11 +183,11 @@ impl Plan {
         link.video(self.fps, display).await?;
         let (id, request) = match &mut self.target {
             Target::Display {
-                offer,
+                display,
                 receiver_id,
                 attempt,
             } => {
-                let mut request = json!({"type":"display.extension.attach","offer":offer});
+                let mut request = display.attach(&link.caps);
                 if link.caps.has("display.extension.resume.v1") {
                     *attempt = attempt.checked_add(1).context("invalid_protocol")?;
                     request["receiver_id"] = json!(receiver_id);
@@ -193,7 +195,7 @@ impl Plan {
                 } else {
                     ensure!(*attempt == 0, "unsupported_capability");
                 }
-                (offer.clone(), request)
+                (display.offer.clone(), request)
             }
             Target::Window(target) => {
                 ensure!(link.caps.has("session.resume"), "unsupported_capability");
@@ -217,9 +219,12 @@ impl Plan {
         // The source can acquire a lease or create the virtual display before
         // the first snapshot reaches us. Only transport loss is retryable here.
         let message = link.exchange(request).await.context(SnapshotInterrupted)?;
-        let snapshot = Link::reply(message, "session.snapshot")?;
+        let mut snapshot = Link::reply(message, "session.snapshot")?;
         ensure!(snapshot["session_id"] == id, "invalid_protocol");
         let windows = video::windows(&snapshot, display)?;
+        if display {
+            display::normalize_window(&mut snapshot["windows"][0], &link.caps)?;
+        }
         Ok(Attachment {
             link,
             snapshot,
@@ -253,12 +258,12 @@ impl Plan {
         match &self.target {
             Target::Window(_) => json!({"version":1,"type":"session.detach"}),
             Target::Display {
-                offer,
+                display,
                 receiver_id,
                 attempt,
             } => {
                 let mut release =
-                    json!({"version":1,"type":"display.extension.release","offer":offer});
+                    json!({"version":1,"type":"display.extension.release","offer":display.offer});
                 if *attempt > 0 {
                     release["receiver_id"] = json!(receiver_id);
                 }
@@ -343,7 +348,12 @@ struct Attachment {
 
 impl Attachment {
     fn activate(&mut self, controls: &Controls) {
-        controls.activate(self.link.caps.clone(), std::mem::take(&mut self.windows));
+        controls.activate(
+            self.link.caps.clone(),
+            std::mem::take(&mut self.windows),
+            self.snapshot["mode"] == "extension"
+                && self.snapshot["windows"][0]["input_enabled"] == true,
+        );
     }
 
     async fn read(
@@ -353,6 +363,7 @@ impl Attachment {
         display: bool,
     ) -> Result<()> {
         let session = &self.snapshot["session_id"];
+        let mut last_input_seq = self.snapshot["seq"].as_u64().unwrap_or(0);
         loop {
             match self.link.channel.recv().await? {
                 LocalMessage::BinaryFrame { meta, payload } => {
@@ -385,6 +396,16 @@ impl Attachment {
                     ensure!(&event["session_id"] == session, "invalid_protocol");
                     match event["type"].as_str() {
                         Some("session.exited") => bail!("session_exited"),
+                        Some("display.extension.input")
+                            if display && self.link.caps.has("display.extension.touch.v1") =>
+                        {
+                            let enabled = display::input_change(&event, &mut last_input_seq)?;
+                            controls.display_input(enabled);
+                            callbacks.on_event(&json!({
+                                "type":"display.extension.input", "session_id":session,
+                                "seq":last_input_seq, "allow_input":enabled
+                            }));
+                        }
                         Some("window.created" | "window.metadata" | "window.destroyed") => {
                             ensure!(
                                 !display

@@ -223,10 +223,17 @@ fn command(key: jlong, request: Command) -> Result<Value> {
     use Command::*;
     let session = resource(key)?;
     if let Resource::Display(display) = session {
-        let AckFrame { frame_id } = request else {
-            anyhow::bail!("read_only")
-        };
-        display.ack_frame(frame_id)?;
+        match request {
+            AckFrame { frame_id } => display.ack_frame(frame_id)?,
+            SendPointer {
+                window_id,
+                x,
+                y,
+                button,
+                pressed,
+            } => display.send_pointer(window_id, x, y, button, pressed)?,
+            _ => anyhow::bail!("read_only"),
+        }
         return Ok(json!({}));
     }
     let Resource::Window(window) = session else {

@@ -24,6 +24,7 @@ pub struct RemoteOverview {
 pub struct ExtensionStatus {
     pub offer: Option<String>,
     pub pending_ms: Option<u64>,
+    pub allow_input: bool,
 }
 
 #[derive(Clone, Default)]
@@ -237,12 +238,16 @@ pub(crate) async fn overview(service: &Arc<Service>, peer: &str) -> Result<Remot
         list(service, peer, "session.list"),
         query(service, peer, "display.extension.query")
     )?;
-    let extension = status.map(|s| ExtensionStatus {
-        offer: s["offer"]
+    let extension = status.map(|s| {
+        let offer = s["offer"]
             .as_str()
             .filter(|id| identifier(id))
-            .map(str::to_owned),
-        pending_ms: s["pending_ms"].as_u64().filter(|n| *n <= 120_000),
+            .map(str::to_owned);
+        ExtensionStatus {
+            allow_input: offer.is_some() && s["allow_input"] == true,
+            offer,
+            pending_ms: s["pending_ms"].as_u64().filter(|n| *n <= 120_000),
+        }
     });
     Ok(RemoteOverview {
         apps,

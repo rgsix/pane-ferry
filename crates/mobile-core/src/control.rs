@@ -32,6 +32,8 @@ struct CopyRequest {
 struct State {
     active: bool,
     input_paused: bool,
+    display_input: bool,
+    display_buttons: u8,
     finished: Option<bool>,
     caps: Capabilities,
     windows: HashMap<u32, Geometry>,
@@ -48,6 +50,54 @@ fn movement(request: &Value) -> bool {
 }
 
 impl State {
+    fn pointer(&mut self, window_id: u32, x: i32, y: i32, button: u8, pressed: bool) -> Result<()> {
+        let w = self
+            .windows
+            .get(&window_id)
+            .filter(|w| w.visible)
+            .context("window_unavailable")?;
+        ensure!(
+            button <= 7 && (0..w.width as i32).contains(&x) && (0..w.height as i32).contains(&y),
+            "invalid_pointer"
+        );
+        self.push(json!({"type":"input.pointer","window_id":window_id,"x":x,"y":y,"button":button,"pressed":pressed}))
+    }
+
+    fn display_pointer(
+        &mut self,
+        window_id: u32,
+        x: i32,
+        y: i32,
+        button: u8,
+        pressed: bool,
+    ) -> Result<()> {
+        ensure!(
+            self.display_input && self.caps.has("display.extension.touch.v1"),
+            "read_only"
+        );
+        ensure!(window_id == 1, "invalid_pointer");
+        let mut buttons = self.display_buttons;
+        if (1..=3).contains(&button) {
+            let mask = 1 << button;
+            if pressed {
+                buttons |= mask;
+            } else if buttons & mask == 0 {
+                // An up from a gesture cancelled by a previous grant.
+                return Ok(());
+            } else {
+                buttons &= !mask;
+            }
+        }
+        // Leave room to release every held button under backpressure.
+        ensure!(
+            self.requests.len() + (buttons.count_ones() as usize) < QUEUE_LIMIT,
+            "input_queue_full"
+        );
+        self.pointer(window_id, x, y, button, pressed)?;
+        self.display_buttons = buttons;
+        Ok(())
+    }
+
     fn push(&mut self, mut request: Value) -> Result<()> {
         request["version"] = json!(1);
         if movement(&request) {
@@ -114,13 +164,29 @@ pub(crate) struct Controls {
 }
 
 impl Controls {
-    pub fn activate(&self, caps: Capabilities, windows: HashMap<u32, Geometry>) {
+    pub fn activate(
+        &self,
+        caps: Capabilities,
+        windows: HashMap<u32, Geometry>,
+        display_input: bool,
+    ) {
         *self.state.lock().unwrap() = State {
             active: true,
             caps,
             windows,
+            display_input,
             ..State::default()
         };
+    }
+
+    pub fn display_input(&self, enabled: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.display_input = enabled;
+        if !enabled {
+            // The source already lifted all buttons when it revoked access.
+            state.display_buttons = 0;
+            state.requests.retain(|r| r["type"] != "input.pointer");
+        }
     }
 
     pub fn disconnect(&self) {
@@ -344,6 +410,18 @@ pub struct WindowSession(pub(crate) SessionHandle);
 pub struct DisplayExtensionSession(pub(crate) SessionHandle);
 
 impl DisplayExtensionSession {
+    pub fn send_pointer(
+        &self,
+        window_id: u32,
+        x: i32,
+        y: i32,
+        button: u8,
+        pressed: bool,
+    ) -> Result<()> {
+        self.0
+            .update(|s| s.display_pointer(window_id, x, y, button, pressed))
+    }
+
     pub fn ack_frame(&self, frame_id: u64) -> Result<()> {
         self.0.ack(frame_id)
     }
@@ -378,9 +456,7 @@ impl WindowSession {
         pressed: bool,
     ) -> Result<()> {
         self.input(window_id, true, |s| {
-            let w = s.windows[&window_id];
-            ensure!(button <= 7 && (0..w.width as i32).contains(&x) && (0..w.height as i32).contains(&y), "invalid_pointer");
-            s.push(json!({"type":"input.pointer","window_id":window_id,"x":x,"y":y,"button":button,"pressed":pressed}))
+            s.pointer(window_id, x, y, button, pressed)
         })
     }
 
@@ -487,6 +563,37 @@ impl WindowSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_revocation_clears_held_and_queued_buttons_and_keeps_feedback() -> Result<()> {
+        let controls = Controls::default();
+        let mut caps = Capabilities::default();
+        caps.names.insert("display.extension.touch.v1".into());
+        let window = Geometry::parse(
+            &json!({"window_id":1,"geometry_revision":1,"width":800,"height":600}),
+        )?;
+        controls.activate(caps, HashMap::from([(1, window)]), true);
+        {
+            let mut s = controls.state.lock().unwrap();
+            s.drawn = Some(12);
+            s.display_pointer(1, 20, 20, 1, true)?;
+            s.display_pointer(1, 21, 21, 0, false)?;
+        }
+        controls.display_input(false);
+        controls.display_input(true);
+        let mut state = controls.state.lock().unwrap();
+        state.display_pointer(1, 21, 21, 1, false)?;
+        assert!(state.next().is_none());
+        assert_eq!(state.drawn, Some(12));
+        state.display_pointer(1, 1, 1, 1, true)?;
+        for _ in 2..QUEUE_LIMIT {
+            state.display_pointer(1, 1, 1, 4, true)?;
+        }
+        assert!(state.display_pointer(1, 1, 1, 4, true).is_err());
+        state.display_pointer(1, 1, 1, 1, false)?;
+        assert_eq!(state.requests.len(), QUEUE_LIMIT);
+        Ok(())
+    }
 
     #[test]
     fn motion_merges_only_across_consecutive_unsent_moves_on_one_window() -> Result<()> {

@@ -17,10 +17,27 @@ public final class NativeBridge {
 
     private volatile long session;
     private final CountDownLatch frames = new CountDownLatch(64);
-    private final CountDownLatch stopped = new CountDownLatch(2);
+    private final CountDownLatch stopped = new CountDownLatch(3);
+    private final CountDownLatch retina = new CountDownLatch(1);
+    private final CountDownLatch revoked = new CountDownLatch(1);
 
     public void onEvent(String event) {
         if (event.contains("\"state\":\"stopped\"")) stopped.countDown();
+        if (event.contains("\"mode\":\"extension\"") && event.contains("\"input_enabled\":true")
+                && event.contains("\"scale\":2") && event.contains("\"width\":2400")
+                && event.contains("\"logical_width\":1200") && event.contains("\"logical_height\":720"))
+            retina.countDown();
+        if (event.contains("\"type\":\"display.extension.input\"") && event.contains("\"allow_input\":false"))
+            revoked.countDown();
+    }
+
+    private void expectRejected(long display, String command, String code) {
+        try {
+            nativeCommand(display, command);
+            throw new AssertionError("unexpected display command");
+        } catch (IllegalStateException e) {
+            if (!code.equals(e.getMessage())) throw e;
+        }
     }
 
     public void onVideoFrame(String meta, byte[] bytes) {
@@ -56,13 +73,33 @@ public final class NativeBridge {
         } catch (IllegalStateException e) {
             if (!"invalid_handle".equals(e.getMessage())) throw e;
         }
-        long display = b.nativeOpenDisplay(client, args[2], "display-1", b);
         try {
-            b.nativeCommand(display, focus);
-            throw new AssertionError("display input");
+            b.nativeOpenDisplay(client, args[2], "{\"offer\":\"display-1\",\"scale\":2.0}", b);
+            throw new AssertionError("floating point scale");
         } catch (IllegalStateException e) {
-            if (!"read_only".equals(e.getMessage())) throw e;
+            if (!"invalid_request".equals(e.getMessage())) throw e;
         }
+        String pointer = "{\"op\":\"send_pointer\",\"window_id\":1,\"x\":2000,\"y\":800,\"button\":1,\"pressed\":true}";
+        long display = b.nativeOpenDisplay(client, args[2], "display-1", b);
+        b.expectRejected(display, focus, "read_only");
+        b.expectRejected(display, pointer, "read_only");
+        b.nativeClose(display);
+
+        display = b.nativeOpenDisplay(client, args[2],
+            "{\"offer\":\"display-1\",\"width\":2560,\"height\":1600,\"scale\":2}", b);
+        if (!b.retina.await(5, TimeUnit.SECONDS)) throw new AssertionError("display snapshot");
+        for (String command : new String[] {
+            focus,
+            "{\"op\":\"send_key\",\"window_id\":1,\"keysym\":65,\"logical_key\":\"A\",\"pressed\":true}",
+            "{\"op\":\"commit_text\",\"window_id\":1,\"text\":\"test\"}",
+            "{\"op\":\"copy_clipboard\",\"window_id\":1}",
+            "{\"op\":\"paste_clipboard\",\"window_id\":1,\"text\":\"test\"}",
+            "{\"op\":\"configure_window\",\"window_id\":1,\"width\":900,\"height\":600}"
+        }) b.expectRejected(display, command, "read_only");
+        b.expectRejected(display, pointer.replace("\"window_id\":1", "\"window_id\":2"), "invalid_pointer");
+        b.nativeCommand(display, pointer);
+        if (!b.revoked.await(5, TimeUnit.SECONDS)) throw new AssertionError("display revoke");
+        b.expectRejected(display, pointer, "read_only");
         b.nativeClose(display);
         if (!b.stopped.await(5, TimeUnit.SECONDS)) throw new AssertionError("stopped callbacks");
         String nearby = b.nativeClient(client, "{\"op\":\"discover_lan\"}");
