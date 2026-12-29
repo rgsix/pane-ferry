@@ -124,6 +124,21 @@ class SystemAudioTest {
         assertTrue(warnings.last().contains("已停止"))
     }
 
+    @Test fun smallSchedulingJitterDoesNotInsertSilenceOrAccumulateWaitTime() {
+        val clock = PcmClock(100)
+        var now = 100L
+        for (arrival in listOf(112L, 120L, 131L, 143L, 151L)) {
+            assertTrue(arrival <= now + clock.waitForNext(now))
+            now = arrival
+        }
+        // Miss the next packet, then wake one millisecond late during silence.
+        val silenceAt = now + clock.waitForNext(now)
+        assertEquals(165L, silenceAt)
+        assertEquals(9L, clock.waitForNext(silenceAt + 1))
+        assertEquals(0L, clock.waitForNext(300))
+        repeat(8) { assertTrue(clock.waitForNext(300) <= 15) }
+    }
+
     @Test fun queueKeepsNewestFortyMillisecondsAndUsesSilenceForUnderruns() {
         val queue = PcmQueue()
         queue.offer(ByteArray(1919))

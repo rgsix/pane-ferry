@@ -15,6 +15,18 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
+// The track holds at least two 10 ms blocks. Allow half a block of JNI
+// scheduling jitter before inserting silence. A timeout must not shift every
+// subsequent deadline, and draining a burst must not build up a long wait.
+internal class PcmClock(startMs: Long) {
+    private var deadlineMs = startMs + 5
+
+    fun waitForNext(nowMs: Long): Long {
+        deadlineMs = (deadlineMs + 10).coerceIn(nowMs, nowMs + 15)
+        return deadlineMs - nowMs
+    }
+}
+
 /** JNI delivers complete 10 ms blocks. Never wait on a slow audio device in that callback. */
 internal class PcmQueue {
     companion object {
@@ -92,7 +104,11 @@ internal class SystemAudioPlayer(
         var handle = 0L
         try {
             if (closed) return
-            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            } catch (_: SecurityException) {
+                // Devices may restrict scheduling priority for ordinary apps.
+            }
             handle = PaneFerryClient.openAudioOnIo(app, peer, this)
             while (!closed) {
                 val generation = revision.get()
@@ -139,6 +155,7 @@ internal class SystemAudioPlayer(
             check(track.state == AudioTrack.STATE_INITIALIZED)
             track.addOnRoutingChangedListener(routing, main)
             track.play()
+            val clock = PcmClock(SystemClock.elapsedRealtime())
             var frame = first
             while (!closed && generation == revision.get()) {
                 var offset = 0
@@ -159,7 +176,7 @@ internal class SystemAudioPlayer(
                         else -> offset += count
                     }
                 }
-                if (generation == revision.get()) frame = queue.next(10)
+                if (generation == revision.get()) frame = queue.next(clock.waitForNext(SystemClock.elapsedRealtime()))
             }
         } finally {
             try {
