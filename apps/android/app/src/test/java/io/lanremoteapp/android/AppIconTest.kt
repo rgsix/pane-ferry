@@ -3,10 +3,24 @@ package io.lanremoteapp.android
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.util.Base64
 
 class AppIconTest {
+    private val png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+    @Test fun invalidPayloadsAreRejectedBeforeThePlatformDecoder() {
+        val bytes = Base64.getDecoder().decode(png)
+        fun encoded(data: ByteArray) = Base64.getEncoder().encodeToString(data)
+        assertArrayEquals(bytes, iconBytes(png))
+        assertEquals(65_536, iconBytes(encoded(bytes.copyOf(65_536)))?.size)
+        assertNull(iconBytes(encoded(bytes.copyOf(65_537))))
+        assertNull(iconBytes(encoded(bytes.copyOf(32))))
+        assertNull(iconBytes(encoded(bytes.clone().apply { this[7] = 0 })))
+        assertNull(iconBytes(png.dropLast(1)))
+        assertNull(iconBytes("!!!!"))
+    }
+
     @Test fun iconIsBoundedDisplayMetadataOnly() {
-        val png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
         val data = JSONObject().put("id", "editor").put("icon_png", png)
         val overview = Overview(JSONObject().append("apps", data).append("windows", data))
         assertEquals(png, overview.apps.single().iconPng)

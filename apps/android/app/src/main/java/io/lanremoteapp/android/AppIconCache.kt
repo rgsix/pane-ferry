@@ -20,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -30,31 +31,45 @@ import java.util.Base64
 internal fun validIconBounds(mime: String?, width: Int, height: Int) =
     mime == "image/png" && width in 1..256 && height in 1..256
 
+private val pngSignature = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 13, 10, 26, 10)
+
+internal fun iconBytes(encoded: String): ByteArray? {
+    if (encoded.length > MAX_ICON_CHARS || encoded.length % 4 != 0) return null
+    val bytes = try {
+        Base64.getDecoder().decode(encoded)
+    } catch (_: IllegalArgumentException) {
+        return null
+    }
+    return bytes.takeIf { it.size in 33..65_536 && pngSignature.indices.all { i -> it[i] == pngSignature[i] } }
+}
+
 private object AppIconCache {
-    // At most 128 icons or 8 MiB of ARGB pixels. Do not retain catalog strings or peer IDs.
+    // At most 128 images and 8 MiB of bitmap allocations. Never retain catalog strings or peer IDs.
     private val images = object : LruCache<String, ImageBitmap>(8 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: ImageBitmap) = maxOf(64 * 1024, value.width * value.height * 4)
+        override fun sizeOf(key: String, value: ImageBitmap) = maxOf(64 * 1024, value.asAndroidBitmap().allocationByteCount)
     }
 
     suspend fun load(encoded: String): ImageBitmap? = withContext(Dispatchers.Default) {
-        if (encoded.length > MAX_ICON_CHARS) return@withContext null
-        val bytes = try {
-            Base64.getDecoder().decode(encoded)
-        } catch (_: IllegalArgumentException) {
-            return@withContext null
-        }
-        if (bytes.size !in 33..65_536) return@withContext null
+        val bytes = iconBytes(encoded) ?: return@withContext null
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         val key = Base64.getEncoder().encodeToString(digest)
-        images.get(key)?.let { return@withContext it }
+        images.get(key) ?: decode(bytes)?.also { images.put(key, it) }
+    }
+
+    private fun decode(bytes: ByteArray): ImageBitmap? {
         val options = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
             inScaled = false
         }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-        if (!validIconBounds(options.outMimeType, options.outWidth, options.outHeight)) return@withContext null
-        options.inJustDecodeBounds = false
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()?.also { images.put(key, it) }
+        return try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            if (!validIconBounds(options.outMimeType, options.outWidth, options.outHeight)) return null
+            options.inJustDecodeBounds = false
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
+        } catch (_: RuntimeException) {
+            // Some platform decoders throw on corrupt data instead of returning null.
+            null
+        }
     }
 }
 
