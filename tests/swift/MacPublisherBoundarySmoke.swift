@@ -21,7 +21,7 @@ private final class IsolationDisplay: ExtensionDisplay {
     var plugged: (() -> Void)?
     let physical = WindowScreen(bounds:CGRect(x:-1280, y:0, width:1280, height:900),
                                 visible:CGRect(x:-1280, y:25, width:1280, height:875), scale:2, physical:true)
-    let virtual = WindowScreen(bounds:CGRect(x:0, y:0, width:1920, height:1080),
+    var virtual = WindowScreen(bounds:CGRect(x:0, y:0, width:1920, height:1080),
                                visible:CGRect(x:0, y:25, width:1920, height:1055), scale:1, physical:false)
     override func makeIsolation() -> ExtensionDisplay? {
         creations += 1
@@ -443,6 +443,19 @@ private final class IsolationDisplay: ExtensionDisplay {
     for _ in 0..<40 where target.frame != original { try await Task.sleep(nanoseconds:5_000_000) }
     let settled = try emptyLedger()
     precondition(settled && target.frame == original)
+
+    let full = system.virtual
+    system.virtual = WindowScreen(bounds:full.bounds, visible:CGRect(x:0, y:25, width:640, height:400),
+                                  scale:full.scale, physical:false)
+    target.afterApply = { _ in
+        target.frame.origin = original.origin // first write changed only the size
+        target.afterApply = nil
+    }
+    try await move("resize-first")
+    precondition(target.frame == system.virtual.visible)
+    owner.disconnect("resize-first", grace:false)
+    precondition(target.frame == original)
+    system.virtual = full
 
     system.plugged = { target.frame.origin.x -= 25 }
     do { try await move("drag"); fatalError("overrode a local drag") }

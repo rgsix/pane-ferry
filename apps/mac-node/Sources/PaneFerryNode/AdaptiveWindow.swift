@@ -146,11 +146,15 @@ struct WindowIdentity: Equatable, Codable {
                   AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value) == .success
             else { throw NodeError.window_unavailable }
         }
-        let before = try read()
+        var before = try read()
         guard !before.fullscreen else { throw NodeError.input_unsupported }
         // Switch Spaces before resizing, then position again using the size
         // actually accepted by the application (e.g. its terminal cell grid).
-        if before.frame.origin != frame.origin && screen != nil { try move(frame.origin) }
+        if before.frame.origin != frame.origin && screen != nil {
+            try move(frame.origin)
+            before = try read()
+            guard !before.fullscreen else { throw NodeError.input_unsupported }
+        }
         var size = frame.size
         if before.frame.size != size {
             guard let value = AXValueCreate(.cgSize, &size),

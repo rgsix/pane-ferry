@@ -121,6 +121,7 @@ enum LaunchMode: String {
         }
         try await prepareDisplay(ticket)
         var original: CGRect?
+        var resizeOnly: CGRect?
         var returnedLocally = false
         do {
             try await withWindow(key, ticket:ticket, allowed:allowed) { current in
@@ -132,7 +133,10 @@ enum LaunchMode: String {
                     return
                 }
                 if system.physicalScreen(actual.frame) != nil {
-                    guard actual.frame.matchesWindowFrame(original ?? before, tolerance:12) else {
+                    // AX may have accepted just our resize while the Space
+                    // switch is pending. Still reject an unrelated local drag.
+                    guard actual.frame.matchesWindowFrame(original ?? before, tolerance:12) ||
+                            resizeOnly.map({ actual.frame.matchesWindowFrame($0, tolerance:12) }) == true else {
                         returnedLocally = original != nil && !destination.bounds.intersects(actual.frame)
                         throw NodeError.window_unavailable
                     }
@@ -141,11 +145,13 @@ enum LaunchMode: String {
                     guard original != nil, destination.bounds.contains(CGPoint(x:actual.frame.midX, y:actual.frame.midY))
                     else { throw NodeError.window_unavailable }
                 }
+                let home = original ?? actual.frame
                 if original == nil {
-                    try windows.beginIsolation(session, identity:key, frame:actual.frame)
-                    original = actual.frame
+                    try windows.beginIsolation(session, identity:key, frame:home)
+                    original = home
                 }
-                var desired = destination.fittingVisibleArea(original ?? actual.frame)
+                var desired = destination.fittingVisibleArea(home)
+                resizeOnly = CGRect(origin:home.origin, size:desired.size)
                 desired.origin = CGPoint(x: (destination.visible.midX - desired.width / 2).rounded(),
                                          y: (destination.visible.midY - desired.height / 2).rounded())
                 let placed = try current.apply(desired, on:destination)
