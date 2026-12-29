@@ -77,6 +77,7 @@ internal data class RemoteState(
     val remoteOnly: Boolean = true,
     val concurrentWindow: Boolean = false,
     val systemAudio: Boolean = false,
+    val audioTakeover: Boolean = false,
     val launchMode: String = "desktop",
     val extension: DisplayExtensionState? = null,
     val adaptive: AdaptiveWindows = AdaptiveWindows(),
@@ -108,6 +109,7 @@ internal data class RemoteState(
         connected = true, status = null, remoteOnly = display || data.opt("clipboard_remote_only") != false,
         concurrentWindow = data.opt("concurrent_window") == true,
         systemAudio = !display && data.opt("system_audio") == true,
+        audioTakeover = !display && data.opt("system_audio") == true && data.opt("audio_takeover") == true,
         launchMode = if (display) "desktop" else data.launchMode(),
         adaptive = adaptive.connected(data),
     )

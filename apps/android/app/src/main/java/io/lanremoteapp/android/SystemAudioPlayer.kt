@@ -10,6 +10,10 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import io.lanremoteapp.android.nativebridge.NativeBridge
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -48,21 +52,49 @@ internal class PcmQueue {
 
 internal class SystemAudioPlayer(
     private val app: Application,
-    private val peer: String,
+    private val request: String,
     private val attributes: AudioAttributes,
-    private val report: (AudioPhase) -> Unit,
+    private val report: (AudioUpdate) -> Unit,
 ) : AudioStream, NativeBridge.AudioCallbacks {
     private val main = Handler(Looper.getMainLooper())
     private val queue = PcmQueue()
+    private val modes = Channel<AudioMode>(Channel.CONFLATED)
     private val revision = AtomicLong()
     @Volatile private var paused = false
     @Volatile private var closed = false
 
-    override fun start() = Thread(::run, "PaneFerry-AudioTrack").start()
+    override fun start() {
+        // One IO owner serializes open, mode changes and close. Callbacks can
+        // precede open's return, and close must not wait on the output driver.
+        CoroutineScope(Dispatchers.IO).launch {
+            var handle = 0L
+            try {
+                if (closed) return@launch
+                handle = PaneFerryClient.openAudioOnIo(app, request, this@SystemAudioPlayer)
+                if (closed) return@launch
+                Thread(::run, "PaneFerry-AudioTrack").start()
+                for (mode in modes) {
+                    if (closed) break
+                    PaneFerryClient.commandOnIo(handle, mode.command())
+                }
+            } catch (_: Exception) {
+                if (!closed) main.post { report(AudioUpdate(AudioPhase.FAILED)) }
+            } finally {
+                close()
+                if (handle != 0L) PaneFerryClient.closeOnIo(handle)
+            }
+        }
+    }
+
+    override fun setMode(mode: AudioMode) {
+        modes.trySend(mode)
+    }
 
     @Synchronized
     override fun close() {
+        if (closed) return
         closed = true
+        modes.cancel()
         invalidate()
     }
 
@@ -84,24 +116,16 @@ internal class SystemAudioPlayer(
 
     override fun onEvent(eventJson: String) {
         if (closed) return
-        val event = JSONObject(eventJson)
-        val phase = when (event.getString("state")) {
-            "connected", "reconnected" -> AudioPhase.PLAYING
-            "reconnecting" -> {
-                invalidate()
-                AudioPhase.RECONNECTING
-            }
-            "stopped" -> {
-                close()
-                if (event.optString("code") == "unsupported_capability") AudioPhase.UNSUPPORTED else AudioPhase.FAILED
-            }
-            else -> return
+        val update = audioUpdate(JSONObject(eventJson)) ?: return
+        when (update.phase) {
+            AudioPhase.RECONNECTING -> invalidate()
+            AudioPhase.FAILED, AudioPhase.UNSUPPORTED -> close()
+            else -> Unit // Mode changes preserve both the track and queued PCM.
         }
-        main.post { report(phase) }
+        main.post { report(update) }
     }
 
     private fun run() {
-        var handle = 0L
         try {
             if (closed) return
             try {
@@ -109,7 +133,6 @@ internal class SystemAudioPlayer(
             } catch (_: SecurityException) {
                 // Devices may restrict scheduling priority for ordinary apps.
             }
-            handle = PaneFerryClient.openAudioOnIo(app, peer, this)
             while (!closed) {
                 val generation = revision.get()
                 val first = queue.poll(20) ?: continue
@@ -117,10 +140,9 @@ internal class SystemAudioPlayer(
                 play(generation, first)
             }
         } catch (_: Exception) {
-            if (!closed) main.post { report(AudioPhase.FAILED) }
+            if (!closed) main.post { report(AudioUpdate(AudioPhase.FAILED)) }
         } finally {
             close()
-            if (handle != 0L) PaneFerryClient.closeOnIo(handle)
         }
     }
 

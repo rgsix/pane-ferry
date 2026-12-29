@@ -121,9 +121,12 @@ internal class RemoteWindowActivity : SessionActivity() {
                 Column(Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(8.dp).widthIn(max = 480.dp),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (id != null) key(state.current?.lifetime) { AdaptiveHint(state.adaptive.states[id], ready, change) }
-                    AudioBanners(exceptPeer = peer?.id?.takeIf { state.systemAudio })
+                    AudioBanners(Modifier.heightIn(max = 56.dp))
                 }
-                FloatingHandle(state, source, zoomed, toggle, resetZoom)
+                // Keep the draggable control clear of both audio actions at either edge.
+                Box(Modifier.fillMaxSize().padding(bottom = if (audio.isEmpty()) 0.dp else 62.dp)) {
+                    FloatingHandle(state, source, zoomed, toggle, resetZoom)
+                }
             } else {
                 val dismiss = { expanded = false }
                 ControlSheet(state, zoomed, resetZoom, dismiss,
@@ -188,7 +191,7 @@ internal class RemoteWindowActivity : SessionActivity() {
                     ControlTile(if (source == null) UiIcons.VolumeOff else UiIcons.VolumeUp,
                         "电脑声音", source?.statusLabel ?: "已关闭", active = source != null) {
                         if (source != null) application.systemAudio.stop(peer.id)
-                        else application.systemAudio.enable(peer.id, peer.name, state.systemAudio)
+                        else application.systemAudio.enable(peer.id, peer.name, state.systemAudio, state.audioTakeover)
                     }
                 }
                 if (id != null) {
@@ -203,6 +206,9 @@ internal class RemoteWindowActivity : SessionActivity() {
                     }
                 }
             }
+        }
+        if (state.systemAudio && source != null) {
+            AudioModeOptions(source) { application.systemAudio.setMode(source.id, it) }
         }
         when (group) {
             ControlGroup.Gestures -> ExpandedGroup(ControlGroup.Gestures) {

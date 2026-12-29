@@ -17,13 +17,59 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONObject
 
 internal enum class AudioPhase { CONNECTING, PLAYING, RECONNECTING, PAUSED, FAILED, UNSUPPORTED }
 
-internal data class AudioSource(val id: String, val name: String, val phase: AudioPhase) {
+internal enum class AudioMode(val wire: String) {
+    LISTEN("listen"), TAKEOVER("takeover");
+
+    fun command() = op("set_audio_mode").put("mode", wire)
+}
+
+internal data class AudioUpdate(
+    val phase: AudioPhase,
+    val mode: AudioMode = AudioMode.LISTEN,
+    val takeoverSupported: Boolean = false,
+    val notice: String? = null,
+)
+
+internal fun audioUpdate(event: JSONObject): AudioUpdate? {
+    if (event.optString("type") != "mobile.audio") return null
+    return when (event.optString("state")) {
+        "connected", "reconnected", "mode_changed" -> {
+            val reason = event.optString("reason")
+            val notice = when (reason) {
+                "local_override" -> "电脑端已恢复本机外放，已切回双端收听"
+                "reclaimed" -> "电脑端已收回扬声器，已切回双端收听"
+                "busy" -> "已有其他设备接管此电脑声音，当前为双端收听"
+                "unsupported" -> "此电脑暂不支持静音接管，当前为双端收听"
+                else -> null
+            }
+            val supported = event.opt("takeover_supported") == true && reason != "unsupported"
+            val mode = if (supported && notice == null && event.opt("mode") == AudioMode.TAKEOVER.wire)
+                AudioMode.TAKEOVER else AudioMode.LISTEN
+            AudioUpdate(AudioPhase.PLAYING, mode, supported, notice)
+        }
+        "reconnecting" -> AudioUpdate(AudioPhase.RECONNECTING)
+        "stopped" -> AudioUpdate(if (event.optString("code") == "unsupported_capability")
+            AudioPhase.UNSUPPORTED else AudioPhase.FAILED)
+        else -> null
+    }
+}
+
+internal data class AudioSource(
+    val id: String,
+    val name: String,
+    val phase: AudioPhase,
+    val mode: AudioMode = AudioMode.LISTEN,
+    val takeoverSupported: Boolean = false,
+    val notice: String? = null,
+) {
+    val canSwitch get() = takeoverSupported && (phase == AudioPhase.PLAYING || phase == AudioPhase.PAUSED)
     val label get() = when (phase) {
         AudioPhase.CONNECTING -> "正在连接 ${name} 的系统声音"
-        AudioPhase.PLAYING -> "正在接收 ${name} 的系统声音"
+        AudioPhase.PLAYING -> if (mode == AudioMode.TAKEOVER) "已接管 $name 声音" else "正在收听 $name 声音"
         AudioPhase.RECONNECTING -> "${name} 的系统声音已断开，正在重连"
         AudioPhase.PAUSED -> "${name} 的系统声音已暂停"
         else -> "${name} 的系统声音不可用"
@@ -32,6 +78,7 @@ internal data class AudioSource(val id: String, val name: String, val phase: Aud
 
 internal interface AudioStream {
     fun start()
+    fun setMode(mode: AudioMode)
     fun pause(paused: Boolean)
     fun close()
 }
@@ -45,7 +92,10 @@ internal interface MediaFocus {
 internal class SystemAudio(
     private val focus: MediaFocus,
     private val warn: (String) -> Unit,
-    private val create: (String, (AudioPhase) -> Unit) -> AudioStream,
+    private val schedule: (Long, () -> Unit) -> Unit = { delay, action ->
+        Handler(Looper.getMainLooper()).postDelayed(action, delay)
+    },
+    private val create: (String, (AudioUpdate) -> Unit) -> AudioStream,
 ) {
     private class Playing(var source: AudioSource) {
         lateinit var stream: AudioStream
@@ -56,23 +106,35 @@ internal class SystemAudio(
     val sources = current.asStateFlow()
     private var paused = false
 
-    fun enable(id: String, name: String, supported: Boolean) {
+    fun enable(id: String, name: String, supported: Boolean, takeoverSupported: Boolean = false,
+               mode: AudioMode = AudioMode.LISTEN) {
         if (!supported || id in players) return
         if (players.isEmpty() && !focus.acquire(::pause, ::stopAll)) {
             warn("无法取得音频焦点，请稍后重试")
             return
         }
-        val player = Playing(AudioSource(id, name, AudioPhase.CONNECTING))
-        player.stream = create(id) { phase ->
+        val player = Playing(AudioSource(id, name, AudioPhase.CONNECTING, takeoverSupported = takeoverSupported))
+        val requested = if (takeoverSupported) mode else AudioMode.LISTEN
+        val request = JSONObject().put("peer_id", id).put("mode", requested.wire)
+        player.stream = create(request.toString()) { update ->
             // A closing worker may report stopped after the same peer was re-enabled.
             if (players[id] === player) {
+                val phase = update.phase
                 if (phase == AudioPhase.FAILED || phase == AudioPhase.UNSUPPORTED) {
                     stop(id)
                     warn(if (phase == AudioPhase.UNSUPPORTED) "电脑暂不支持系统声音，请刷新工作台"
                         else "电脑声音已停止，请检查网络和播放设备后重试")
                 } else {
-                    player.source = player.source.copy(phase = phase)
+                    val source = AudioSource(id, name, phase, update.mode, update.takeoverSupported, update.notice)
+                    player.source = source
                     publish()
+                    if (source.notice != null) schedule(4000) {
+                        // A new event, even with the same reason, gets a fresh timeout.
+                        if (players[id]?.source === source) {
+                            player.source = source.copy(notice = null)
+                            publish()
+                        }
+                    }
                 }
             }
         }
@@ -80,6 +142,15 @@ internal class SystemAudio(
         publish()
         if (paused) player.stream.pause(true)
         player.stream.start()
+    }
+
+    fun setMode(peerId: String, mode: AudioMode) {
+        val player = players[peerId] ?: return
+        if (!player.source.canSwitch) return
+        // Only the host can confirm the mode, including a forced return to listen.
+        player.source = player.source.copy(notice = null)
+        publish()
+        player.stream.setMode(mode)
     }
 
     fun stop(id: String) {
@@ -118,7 +189,7 @@ class PaneFerryApplication : Application(), DefaultLifecycleObserver {
             .build()
         SystemAudio(AndroidMediaFocus(this, attributes),
             { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() },
-        ) { id, report -> SystemAudioPlayer(this, id, attributes, report) }
+        ) { request, report -> SystemAudioPlayer(this, request, attributes, report) }
     }
 
     override fun onCreate() {

@@ -150,6 +150,16 @@ internal fun RowScope.ControlTile(
 }
 
 @Composable
+internal fun AudioModeOptions(source: AudioSource, select: (AudioMode) -> Unit) {
+    if (source.canSwitch) {
+        ChoiceStrip(AudioMode.entries, source.mode, {
+            if (it == AudioMode.LISTEN) "收听 · 双端放" else "接管 · 电脑静音"
+        }, select)
+    }
+    source.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = PaneDark.warning) }
+}
+
+@Composable
 internal fun ExpandedGroup(group: ControlGroup, content: @Composable ColumnScope.() -> Unit) {
     val requester = remember { BringIntoViewRequester() }
     // Reveal expanded controls on short screens and above an open keyboard.

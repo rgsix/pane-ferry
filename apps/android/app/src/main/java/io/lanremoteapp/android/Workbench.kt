@@ -76,7 +76,8 @@ internal fun RowScope.WorkbenchControls(model: HomeModel, selected: Peer, compac
             }
         }
     }
-    ComputerAudioButton(selected, model.overview?.systemAudio == true, compact = compactAudio)
+    ComputerAudioButton(selected, model.overview?.systemAudio == true,
+        takeoverSupported = model.overview?.audioTakeover == true, compact = compactAudio)
     IconButton({ preferences = true }) { Icon(UiIcons.Tune, "偏好设置") }
     if (preferences) Preferences(model, selected) { preferences = false }
 }
@@ -159,13 +160,9 @@ internal fun Workbench(model: HomeModel, peer: Peer, imeVisible: Boolean, compac
         if (!compact && !imeVisible) tabs()
         LazyColumn(Modifier.fillMaxSize(), state = if (apps) appsState else windowsState,
             contentPadding = PaddingValues(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            // Keep the invitation pinned even on short displays. Other controls
-            // can scroll away so there's always room to reach a catalog row.
+            // On short displays keep room for the pinned audio controls and catalog.
             if (compact && !imeVisible) item(key = "controls") {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    AudioBanners()
-                    tabs()
-                }
+                tabs()
             }
             if (apps) {
                 item(key = "search") {

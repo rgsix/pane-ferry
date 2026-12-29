@@ -79,7 +79,8 @@ internal class DisplayExtensionActivity : SessionActivity() {
                 view.bind(state, area, locked, ::toggle)
             }
             val notice = state.notice != null || state.message != null
-            Column(Modifier.align(Alignment.TopCenter).safeDrawingPadding().widthIn(max = 360.dp)
+            // Stack a single scrollable audio row below the grab handle, never over it.
+            Column(Modifier.align(Alignment.TopCenter).safeDrawingPadding().widthIn(max = 460.dp)
                 .padding(horizontal = 8.dp).padding(top = if (notice) 56.dp else 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 if (state.canTouchDisplay && !locked) {

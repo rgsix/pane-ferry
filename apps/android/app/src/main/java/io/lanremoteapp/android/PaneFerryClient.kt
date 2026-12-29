@@ -77,8 +77,8 @@ internal object PaneFerryClient {
         query(context, op("revoke_peer").put("peer_id", peer)) { Unit }
     }
 
-    fun openAudioOnIo(context: Context, peer: String, callbacks: NativeBridge.AudioCallbacks) =
-        NativeBridge.nativeOpenAudio(handle(context), peer, callbacks)
+    fun openAudioOnIo(context: Context, request: String, callbacks: NativeBridge.AudioCallbacks) =
+        NativeBridge.nativeOpenAudio(handle(context), request, callbacks)
 
     // Called inside the session's IO job. Keep ownership in that job until nativeClose,
     // including when the Activity goes away while the blocking open is still running.

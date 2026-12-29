@@ -21,12 +21,16 @@ class SystemAudioTest {
         override fun release() { releases++ }
     }
 
-    private class Stream(val report: (AudioPhase) -> Unit) : AudioStream {
+    private class Stream(val request: JSONObject, val update: (AudioUpdate) -> Unit) : AudioStream {
         var starts = 0
         var closes = 0
         var paused = false
+        val commands = mutableListOf<JSONObject>()
 
+        fun report(phase: AudioPhase) = update(AudioUpdate(phase))
+        fun event(data: String) = update(audioUpdate(JSONObject(data).put("type", "mobile.audio"))!!)
         override fun start() { starts++ }
+        override fun setMode(mode: AudioMode) { commands.add(mode.command()) }
         override fun close() { closes++ }
         override fun pause(paused: Boolean) { this.paused = paused }
     }
@@ -34,8 +38,13 @@ class SystemAudioTest {
     private val focus = Focus()
     private val streams = mutableListOf<Stream>()
     private val warnings = mutableListOf<String>()
-    private val audio = SystemAudio(focus, warnings::add) { _, report -> Stream(report).also(streams::add) }
+    private val timers = mutableListOf<() -> Unit>()
+    private val audio = SystemAudio(focus, warnings::add, schedule = { delay, task ->
+        assertEquals(4000L, delay)
+        timers.add(task)
+    }) { request, report -> Stream(JSONObject(request), report).also(streams::add) }
     private val sources get() = audio.sources.value
+    private fun JSONObject.fields() = keys().asSequence().associateWith { get(it) }
 
     @Test fun capabilityRequiresLiteralTrueAndDiscoveryNeverStartsAudio() {
         assertTrue(Overview(JSONObject().put("system_audio", true)).systemAudio)
@@ -56,7 +65,7 @@ class SystemAudioTest {
         assertEquals(1, streams.single().starts)
         assertEquals(AudioPhase.CONNECTING, sources.single().phase)
         streams.single().report(AudioPhase.PLAYING)
-        assertEquals("正在接收 Windows 的系统声音", sources.single().label)
+        assertEquals("正在收听 Windows 声音", sources.single().label)
         assertTrue(sources.none { it.id == "b" })
         audio.enable("b", "Ubuntu", true)
         assertEquals(1, focus.requests)
@@ -71,6 +80,83 @@ class SystemAudioTest {
         assertEquals(1, streams[1].closes)
         assertEquals(1, focus.releases)
         assertTrue(sources.isEmpty())
+    }
+
+    @Test fun takeoverNeedsBothCapabilitiesAndLegacyAudioAlwaysListens() {
+        val caps = JSONObject().put("audio_takeover", true)
+        assertFalse(Overview(caps).audioTakeover)
+        assertFalse(RemoteState().onConnected(caps, false).audioTakeover)
+        caps.put("system_audio", true)
+        assertTrue(Overview(caps).audioTakeover)
+        val active = RemoteState().onConnected(caps, false)
+        assertTrue(active.audioTakeover)
+        assertFalse(active.onConnected(caps, true).audioTakeover)
+        for (value in listOf(null, false, 1, "true", JSONObject.NULL)) {
+            caps.put("audio_takeover", value)
+            assertFalse(Overview(caps).audioTakeover)
+            assertFalse(active.onConnected(caps, false).audioTakeover)
+        }
+        audio.enable("a", "Windows", true, mode = AudioMode.TAKEOVER)
+        val stream = streams.single()
+        assertEquals("listen", stream.request.getString("mode"))
+        stream.event("""{"state":"connected"}""")
+        assertEquals(AudioMode.LISTEN, sources.single().mode)
+        assertFalse(sources.single().canSwitch)
+        audio.setMode("a", AudioMode.TAKEOVER)
+        assertTrue(stream.commands.isEmpty())
+    }
+
+    @Test fun modeIsConfirmedByTheHostAndSwitchesOnTheSameStream() {
+        audio.enable("a", "Mac", true, true)
+        val stream = streams.single()
+        assertEquals(mapOf("peer_id" to "a", "mode" to "listen"), stream.request.fields())
+        stream.event("""{"state":"connected","mode":"listen","takeover_supported":true,"reason":null}""")
+        audio.setMode("a", AudioMode.TAKEOVER)
+        assertEquals(mapOf("op" to "set_audio_mode", "mode" to "takeover"), stream.commands.single().fields())
+        assertEquals(AudioMode.LISTEN, sources.single().mode)
+        stream.event("""{"state":"mode_changed","mode":"takeover","takeover_supported":true,"reason":null}""")
+        assertEquals("已接管 Mac 声音", sources.single().label)
+        assertEquals("接管中 · 电脑静音", sources.single().statusLabel)
+        audio.setMode("a", AudioMode.LISTEN)
+        assertEquals(mapOf("op" to "set_audio_mode", "mode" to "listen"), stream.commands.last().fields())
+        stream.event("""{"state":"mode_changed","mode":"listen","takeover_supported":true,"reason":null}""")
+        assertEquals(AudioMode.LISTEN, sources.single().mode)
+        assertEquals(1, stream.starts)
+        assertEquals(0, stream.closes)
+        assertNull(sources.single().notice)
+    }
+
+    @Test fun hostDowngradesExplainWhyAndNeverRetakeOrClearANewerNotice() {
+        audio.enable("a", "Mac", true, true, AudioMode.TAKEOVER)
+        val stream = streams.single()
+        assertEquals("takeover", stream.request.getString("mode"))
+        stream.event("""{"state":"connected","mode":"takeover","takeover_supported":true}""")
+        for ((reason, expected) in mapOf(
+            "local_override" to "电脑端已恢复本机外放，已切回双端收听",
+            "reclaimed" to "电脑端已收回扬声器，已切回双端收听",
+            "busy" to "已有其他设备接管此电脑声音，当前为双端收听",
+            "unsupported" to "此电脑暂不支持静音接管，当前为双端收听",
+        )) {
+            stream.event("""{"state":"mode_changed","mode":"listen","takeover_supported":true,"reason":"$reason"}""")
+            if (timers.size > 1) timers.removeAt(0)()
+            assertEquals(AudioMode.LISTEN, sources.single().mode)
+            assertEquals(expected, sources.single().notice)
+            assertEquals(reason != "unsupported", sources.single().canSwitch)
+        }
+        timers.single()()
+        assertNull(sources.single().notice)
+        assertTrue(stream.commands.isEmpty())
+        assertEquals(0, stream.closes)
+        stream.event("""{"state":"reconnecting"}""")
+        assertEquals(AudioPhase.RECONNECTING, sources.single().phase)
+        stream.event("""{"state":"reconnected","mode":"listen","takeover_supported":true,"reason":"busy"}""")
+        assertNotNull(sources.single().notice)
+        audio.setMode("a", AudioMode.TAKEOVER)
+        assertNull(sources.single().notice)
+        stream.event("""{"state":"stopped","code":null}""")
+        timers.last()()
+        assertTrue(sources.isEmpty())
+        assertEquals(1, stream.closes)
     }
 
     @Test fun reconnectionIsVisibleAndStaleCallbacksCannotStopAReplacement() {

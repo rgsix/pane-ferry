@@ -415,12 +415,18 @@ private fun Home(model: HomeModel, scan: () -> Unit, launch: (Launch) -> Unit) {
                         }
                         IconButton(model::refresh, enabled = canRefresh) { Icon(UiIcons.Refresh, "刷新") }
                     }
-                    if (!compact || !work || peer == null || model.overview == null) {
-                        AudioBanners(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                            .heightIn(max = if (compact) 56.dp else 112.dp))
-                    }
-                    if (work && peer != null) {
-                        model.overview?.let { DisplayInvite(it, peer, compact, launch) }
+                    val invitation = model.overview?.takeIf { work && it.offer != null }
+                    val banners = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        .heightIn(max = if (compact) 56.dp else 112.dp)
+                    if (compact && this@BoxWithConstraints.maxWidth >= 640.dp && invitation != null && peer != null) {
+                        // Share a row in landscape so both pinned controls leave room for the catalog.
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            AudioBanners(Modifier.weight(1f).then(banners))
+                            Box(Modifier.weight(1f)) { DisplayInvite(invitation, peer, compact, launch) }
+                        }
+                    } else {
+                        AudioBanners(banners)
+                        if (invitation != null && peer != null) DisplayInvite(invitation, peer, compact, launch)
                     }
                 }
                 PullToRefreshBox(
