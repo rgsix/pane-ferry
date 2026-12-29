@@ -1,5 +1,6 @@
 #![cfg(windows)]
 use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use paneferry_backend_windows::{CaptureRuntime, Desktop, WindowSystem};
 
 #[test]
@@ -22,11 +23,32 @@ fn installed_catalog_is_bounded_and_has_stable_unique_ids() -> Result<()> {
         ensure!(!app.name.is_empty(), "empty application name");
     }
     let again = desktop.applications()?;
-    ensure!(
-        apps == again,
-        "catalog identities changed without installation changes"
-    );
-    eprintln!("Verified {} local application entries", apps.len());
+    let count = apps.len();
+    ensure!(count == again.len(), "catalog size changed");
+    let mut icons = 0;
+    for (mut first, mut second) in apps.into_iter().zip(again) {
+        // A slow Shell provider can finish after the first listing's deadline.
+        let initial = first.icon_png.take();
+        let current = second.icon_png.take();
+        ensure!(first == second, "catalog identity changed");
+        if initial.is_some() {
+            ensure!(initial == current, "cached icon changed");
+        }
+        if let Some(value) = current {
+            let bytes = STANDARD.decode(value)?;
+            ensure!(bytes.len() <= 12 * 1024, "icon exceeds RWP budget");
+            let mut decoder = png::Decoder::new(&bytes[..]);
+            decoder.ignore_checksums(false);
+            let mut reader = decoder.read_info()?;
+            let (w, h) = reader.info().size();
+            ensure!(w <= 64 && h <= 64, "oversized catalog icon");
+            reader.next_frame(&mut vec![0; reader.output_buffer_size()])?;
+            reader.finish()?;
+            icons += 1;
+        }
+    }
+    ensure!(icons > 0, "no Windows application icons extracted");
+    eprintln!("Verified {count} local application entries with {icons} icons");
     Ok(())
 }
 

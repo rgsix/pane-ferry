@@ -71,6 +71,7 @@ impl Original {
             monitor: None,
             name: String::new(),
             auto_connectable: false,
+            icon_png: None,
         }
     }
 }

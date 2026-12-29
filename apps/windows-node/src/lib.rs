@@ -330,7 +330,7 @@ impl Client {
                 let (apps, error) = match self.system.applications() {
                     Ok(apps) => (apps.into_iter().take(512).map(|a| json!({
                         "id":a.id,"name":a.name,"description":a.description,
-                        "source":"desktop","icon_png":null,"unavailable_reason":a.unavailable_reason
+                        "source":"desktop","icon_png":a.icon_png,"unavailable_reason":a.unavailable_reason
                     })).collect::<Vec<_>>(), None),
                     Err(error) => {
                         eprintln!("PaneFerry Windows application discovery: {error:#}");
@@ -414,7 +414,7 @@ impl Client {
                 let targets = self.system.windows()?;
                 let mut windows = Vec::new();
                 let mut approved = HashMap::new();
-                for target in targets.into_iter().take(128) {
+                for mut target in targets.into_iter().take(128) {
                     let Ok(g) = self.system.geometry(&target) else {
                         continue;
                     };
@@ -426,7 +426,13 @@ impl Client {
                         .sessions
                         .iter()
                         .find(|(_, s)| s.target.id == target.id);
-                    windows.push(json!({"id":target.id,"window_id":windows.len()+1,"name":target.name,"title":g.title,"icon_png":null,"minimized":false,"controlled":existing.is_some_and(|(_,s)|s.controller.is_some()),"session_id":existing.map(|(id,_)|id),"application_key":target.application_key,"auto_connectable":target.auto_connectable}));
+                    windows.push(json!({
+                        "id":target.id,"window_id":windows.len()+1,"name":target.name,"title":g.title,
+                        "icon_png":target.icon_png.take(),"minimized":false,
+                        "controlled":existing.is_some_and(|(_,s)|s.controller.is_some()),
+                        "session_id":existing.map(|(id,_)|id),"application_key":target.application_key,
+                        "auto_connectable":target.auto_connectable
+                    }));
                     approved.insert(target.id.clone(), target);
                 }
                 self.state.lock().unwrap().approved = approved;
@@ -551,10 +557,7 @@ impl Client {
                     // Re-resolve catalog IDs locally even when a restored client
                     // skips app.list. No remote path, command or argv is accepted.
                     ensure!(
-                        self.system
-                            .applications()?
-                            .iter()
-                            .any(|a| a.id == app_id && a.unavailable_reason.is_none()),
+                        self.system.application_approved(&app_id)?,
                         "app_not_approved"
                     );
                     let start = {
@@ -1057,6 +1060,7 @@ mod race_tests {
                     name: "test".into(),
                     application_key: "exe-test".into(),
                     auto_connectable: true,
+                    icon_png: None,
                 },
                 controller: Some(current),
             },
@@ -1271,6 +1275,7 @@ mod geometry_tests {
             name: "resizing".into(),
             application_key: "exe-test".into(),
             auto_connectable: true,
+            icon_png: None,
         };
         let mut system = ResizingDesktop {
             resized: false,

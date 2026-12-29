@@ -28,6 +28,7 @@ impl Default for Desktop {
                 application_key: "exe-x".into(),
                 name: String::new(),
                 auto_connectable: false,
+                icon_png: None,
             },
             frame: ORIGINAL,
             fullscreen: false,

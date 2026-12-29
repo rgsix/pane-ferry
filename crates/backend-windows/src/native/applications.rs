@@ -1,3 +1,4 @@
+use super::icons;
 use crate::Application;
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -20,9 +21,9 @@ impl Drop for Apartment {
         }
     }
 }
-#[derive(Clone)]
 struct Entry {
     app: Application,
+    executable: String,
     shell_id: String,
 }
 
@@ -129,9 +130,11 @@ fn entry(name: String, shell_id: String, executable: String) -> Option<Entry> {
             id,
             name,
             description: "Windows 应用".into(),
+            icon_png: None,
             unavailable_reason: None,
         },
         shell_id,
+        executable,
     })
 }
 
@@ -189,7 +192,25 @@ fn shell_thread<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'st
 }
 
 pub fn list() -> Result<Vec<Application>> {
-    shell_thread(|| unsafe { Ok(enumerate()?.into_iter().map(|e| e.app).collect()) })
+    let mut entries = shell_thread(|| unsafe { enumerate() })?;
+    icons::populate(entries.iter_mut().map(|entry| {
+        let source = if entry.executable.is_empty() {
+            icons::Source::Package(std::mem::take(&mut entry.shell_id))
+        } else {
+            icons::Source::Executable(std::mem::take(&mut entry.executable))
+        };
+        (entry.app.id.clone(), source, &mut entry.app.icon_png)
+    }));
+    Ok(entries.into_iter().map(|e| e.app).collect())
+}
+
+pub fn approved(id: &str) -> Result<bool> {
+    let id = id.to_owned();
+    shell_thread(move || unsafe {
+        Ok(enumerate()?
+            .iter()
+            .any(|e| e.app.id == id && e.app.unavailable_reason.is_none()))
+    })
 }
 
 pub fn launch(id: &str) -> Result<()> {

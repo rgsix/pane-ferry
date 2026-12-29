@@ -3,6 +3,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 pub mod color;
+#[cfg(any(windows, test))]
+mod icon;
 pub mod input;
 pub mod metrics;
 mod placement;
@@ -29,6 +31,7 @@ pub struct Application {
     pub id: String,
     pub name: String,
     pub description: String,
+    pub icon_png: Option<String>,
     pub unavailable_reason: Option<String>,
 }
 
@@ -45,6 +48,8 @@ pub struct Target {
     /// Preference identity only; never used to authorize a window attachment.
     pub application_key: String,
     pub auto_connectable: bool,
+    /// Optional catalog artwork, never part of capture or authorization.
+    pub icon_png: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -115,6 +120,13 @@ pub trait WindowSystem {
     }
     fn applications(&mut self) -> Result<Vec<Application>> {
         Ok(Vec::new())
+    }
+    /// Recheck the live catalog without requiring artwork to be available.
+    fn application_approved(&mut self, id: &str) -> Result<bool> {
+        Ok(self
+            .applications()?
+            .iter()
+            .any(|a| a.id == id && a.unavailable_reason.is_none()))
     }
     /// Resolve the local catalog again; false polls/reuses without launching a
     /// second process after an interrupted request with the same request ID.

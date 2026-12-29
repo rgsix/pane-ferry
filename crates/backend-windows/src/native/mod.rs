@@ -4,6 +4,7 @@ mod blend;
 mod capture;
 mod composition;
 mod gpu;
+mod icons;
 mod monitor;
 mod scene;
 mod video;
@@ -318,9 +319,9 @@ impl Desktop {
         )
     }
     fn application_window(&mut self, id: &str) -> Result<Option<Target>> {
-        let mut windows = self
-            .windows()?
+        let mut windows = window_catalog()?
             .into_iter()
+            .map(|(target, _)| target)
             .filter(|w| w.application_key == id);
         let first = windows.next();
         ensure!(windows.next().is_none(), "application_multiple_windows");
@@ -507,8 +508,22 @@ unsafe fn application_owner(window: HWND) -> Option<HWND> {
     None
 }
 
+// Keep paths local to discovery. Neither the wire Target nor a capture
+// snapshot needs an executable path for icon fallback.
+fn window_catalog() -> Result<Vec<(Target, String)>> {
+    desktop_ready().map_err(|_| anyhow::anyhow!("desktop_locked"))?;
+    let mut result = Vec::new();
+    unsafe {
+        EnumWindows(
+            Some(collect),
+            LPARAM((&mut result as *mut Vec<(Target, String)>) as isize),
+        )?;
+    }
+    Ok(result)
+}
+
 unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> BOOL {
-    let targets = &mut *(data.0 as *mut Vec<Target>);
+    let targets = &mut *(data.0 as *mut Vec<(Target, String)>);
     if targets.len() >= 128 {
         return BOOL(1);
     }
@@ -525,13 +540,17 @@ unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> BOOL {
     if name.is_empty() {
         return BOOL(1);
     }
-    if let Some(target) = describe_window(window, name) {
+    if let Some(target) = describe_with_path(window, name) {
         targets.push(target);
     }
     BOOL(1)
 }
 
 unsafe fn describe_window(window: HWND, name: String) -> Option<Target> {
+    describe_with_path(window, name).map(|(target, _)| target)
+}
+
+unsafe fn describe_with_path(window: HWND, name: String) -> Option<(Target, String)> {
     let mut pid = 0;
     GetWindowThreadProcessId(window, Some(&mut pid));
     if pid == GetCurrentProcessId() || !paneferry_platform::process_is_current_user(pid) {
@@ -541,7 +560,7 @@ unsafe fn describe_window(window: HWND, name: String) -> Option<Target> {
         return None;
     };
     // Exclude this product's helpers by process image, never by window title.
-    let application_key =
+    let (application_key, path) =
         if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             let mut path = [0u16; 32768];
             let mut length = path.len() as u32;
@@ -556,16 +575,15 @@ unsafe fn describe_window(window: HWND, name: String) -> Option<Target> {
             if result.is_err() {
                 return None;
             }
-            let path = String::from_utf16_lossy(&path[..length as usize]).to_lowercase();
-            let filename = path.rsplit('\\').next().unwrap_or("");
+            let path = String::from_utf16_lossy(&path[..length as usize]);
+            let filename = path.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
             if filename.starts_with("paneferry") || filename == "lan-remoteapp-launcher.exe" {
                 return None;
             }
-            if let Some(key) = packaged_key {
-                key
-            } else {
-                crate::application_key(&path)
-            }
+            (
+                packaged_key.unwrap_or_else(|| crate::application_key(&path)),
+                path,
+            )
         } else {
             return None;
         };
@@ -595,6 +613,7 @@ unsafe fn describe_window(window: HWND, name: String) -> Option<Target> {
         name,
         application_key,
         auto_connectable,
+        icon_png: None,
     };
     if validate(&target).is_ok()
         && bounds(&target).is_ok_and(|r| {
@@ -602,7 +621,7 @@ unsafe fn describe_window(window: HWND, name: String) -> Option<Target> {
                 .is_ok()
         })
     {
-        return Some(target);
+        return Some((target, path));
     }
     None
 }
@@ -622,14 +641,12 @@ impl WindowSystem for Desktop {
         desktop_ready()?;
         applications::list()
     }
-    fn launch_application(&mut self, id: &str, start: bool) -> Result<Target> {
+    fn application_approved(&mut self, id: &str) -> Result<bool> {
         desktop_ready()?;
-        ensure!(
-            applications::list()?
-                .iter()
-                .any(|a| a.id == id && a.unavailable_reason.is_none()),
-            "app_not_approved"
-        );
+        applications::approved(id)
+    }
+    fn launch_application(&mut self, id: &str, start: bool) -> Result<Target> {
+        ensure!(self.application_approved(id)?, "app_not_approved");
         if let Some(target) = self.application_window(id)? {
             return Ok(target);
         }
@@ -646,15 +663,15 @@ impl WindowSystem for Desktop {
         bail!("application_window_pending")
     }
     fn windows(&mut self) -> Result<Vec<Target>> {
-        desktop_ready().map_err(|_| anyhow::anyhow!("desktop_locked"))?;
-        let mut result = Vec::new();
-        unsafe {
-            EnumWindows(
-                Some(collect),
-                LPARAM((&mut result as *mut Vec<Target>) as isize),
-            )?;
-        }
-        Ok(result)
+        let mut entries = window_catalog()?;
+        icons::populate(entries.iter_mut().map(|(target, path)| {
+            (
+                format!("window:{}", target.application_key),
+                icons::Source::Window(target.clone(), std::mem::take(path)),
+                &mut target.icon_png,
+            )
+        }));
+        Ok(entries.into_iter().map(|(target, _)| target).collect())
     }
     fn geometry(&mut self, target: &Target) -> Result<Geometry> {
         let _timing = crate::metrics::span("scene.geometry");

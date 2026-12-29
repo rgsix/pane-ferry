@@ -149,6 +149,9 @@ impl WindowSystem for PublishingDesktop {
     fn applications(&mut self) -> Result<Vec<crate::Application>> {
         self.control.applications()
     }
+    fn application_approved(&mut self, id: &str) -> Result<bool> {
+        self.control.application_approved(id)
+    }
     fn launch_application(&mut self, id: &str, start: bool) -> Result<Target> {
         self.control.launch_application(id, start)
     }

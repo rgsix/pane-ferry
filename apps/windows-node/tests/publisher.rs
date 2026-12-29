@@ -46,6 +46,9 @@ struct Fixture {
     next: usize,
     frames: Vec<Vec<u8>>,
 }
+// Distinct one-pixel PNGs exercise both catalogs through actual RWP/QUIC.
+const APP_ICON: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+const WINDOW_ICON: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==";
 fn target() -> Target {
     Target {
         monitor: None,
@@ -57,6 +60,7 @@ fn target() -> Target {
         name: "Windows fixture".into(),
         application_key: "exe-fixture".into(),
         auto_connectable: true,
+        icon_png: None,
     }
 }
 impl WindowSystem for Fixture {
@@ -82,6 +86,7 @@ impl WindowSystem for Fixture {
             id: "exe-fixture".into(),
             name: "Installed fixture".into(),
             description: "Fixture".into(),
+            icon_png: Some(APP_ICON.into()),
             unavailable_reason: None,
         }])
     }
@@ -99,7 +104,9 @@ impl WindowSystem for Fixture {
         let mut utility = target();
         utility.id = "win-utility".into();
         utility.auto_connectable = false;
-        Ok(vec![target(), utility])
+        let mut window = target();
+        window.icon_png = Some(WINDOW_ICON.into());
+        Ok(vec![window, utility])
     }
     fn geometry(&mut self, t: &Target) -> Result<Geometry> {
         ensure!(
@@ -472,6 +479,8 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
     send(&mut wr, json!({"type":"window.list"})).await;
     let list = read(&mut rd, "window.list").await;
     assert_eq!(list["windows"][0]["id"], "win-fixture");
+    assert_eq!(list["windows"][0]["icon_png"], WINDOW_ICON);
+    assert_eq!(list["windows"][1].get("icon_png"), Some(&Value::Null));
     // Exercise the same transport decoder used by the Mac takeover planner.
     let windows = paneferry_transport::desktop_windows(&paneferry_transport::Target {
         socket: route.clone(),
@@ -482,6 +491,8 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
         windows.windows[0].application_key.as_deref(),
         Some("exe-fixture")
     );
+    assert_eq!(windows.windows[0].icon_png.as_deref(), Some(WINDOW_ICON));
+    assert_eq!(windows.windows[1].icon_png, None);
     assert!(windows.windows[0].auto_connectable);
     assert_eq!(
         windows.windows[1].application_key,
@@ -497,6 +508,7 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
     .unwrap();
     assert_eq!(catalog.apps[0].id, "exe-fixture");
     assert_eq!(catalog.apps[0].source, "desktop");
+    assert_eq!(catalog.apps[0].icon_png.as_deref(), Some(APP_ICON));
     assert!(catalog.discovery_error.is_none());
     observed().lock().unwrap().pending_once = true;
     let app_launch = json!({"type":"app.launch","app_id":"exe-fixture","request_id":"installed-request","backend":"native","attach":false});

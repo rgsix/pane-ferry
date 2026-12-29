@@ -65,6 +65,7 @@ unsafe extern "system" fn collect(handle: HMONITOR, _: HDC, _: *mut RECT, data: 
                 generation: 0,
                 application_key: id,
                 auto_connectable: false,
+                icon_png: None,
             },
         ));
     }
