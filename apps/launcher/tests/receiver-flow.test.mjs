@@ -135,8 +135,8 @@ test("the display accepts raw frames, retires the decoder on reconnect and stops
   const events = [first, ipcEvent({ type: "reconnecting" }), second, new ArrayBuffer(0)];
   const buffers = [], notices = [], decoders = [];
   const status = {};
-  const canvas = { getContext: () => ({ drawImage() {} }) };
-  const root = { querySelector: selector => selector === "canvas" ? canvas : selector === "button" ? {} : status };
+  const canvas = { addEventListener() {}, getContext: () => ({ drawImage() {} }) };
+  const root = { classList: { toggle() {} }, querySelector: selector => selector === "canvas" ? canvas : selector.includes("status") ? status : {} };
   const invoke = async (name, args) => {
     if (name === "display_notice") return notices.push(args.notice.kind);
     assert.equal(name, "display_next");

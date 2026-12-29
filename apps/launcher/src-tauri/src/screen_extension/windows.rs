@@ -1,4 +1,8 @@
-use super::{slot::Slot, stream::Receiver, Service};
+use super::{
+    slot::Slot,
+    stream::{Mode, Pointer, Receiver},
+    Service,
+};
 use serde::Deserialize;
 use std::{path::PathBuf, sync::MutexGuard};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
@@ -29,7 +33,7 @@ impl Service {
         offer: &str,
         route: PathBuf,
     ) -> Result<(), String> {
-        let Some((display, driver)) = self.slot()?.reserve(peer, offer, route)? else {
+        let Some((display, mut driver)) = self.slot()?.reserve(peer, offer, route)? else {
             return Ok(());
         };
         let window = match create_window(app, &display) {
@@ -39,6 +43,15 @@ impl Service {
                 return Err(e);
             }
         };
+        if let Some(monitor) = window
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| window.primary_monitor().ok().flatten())
+        {
+            let size = monitor.size();
+            driver.requested = Mode::monitor(size.width, size.height, monitor.scale_factor());
+        }
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let stopped = driver.run().await;
@@ -144,4 +157,14 @@ pub(crate) fn display_notice(
         Notice::Exit => display.close(false),
     }
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn display_pointer(
+    window: WebviewWindow,
+    service: tauri::State<'_, Service>,
+    pointer: Pointer,
+) -> Result<(), String> {
+    let display = service.slot()?.window(window.label())?;
+    display.pointer(pointer).await
 }

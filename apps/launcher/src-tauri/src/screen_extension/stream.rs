@@ -1,8 +1,10 @@
-//! Passive RWP receiver. Only the native side knows the paired route, offer
-//! and attachment identity. The renderer can acknowledge a local ticket, but
-//! cannot construct requests, choose another stream or forward input.
+//! Device and offer are fixed by the native receiver. Only sanitized
+//! geometry, a local input epoch and picture tickets reach the WebView.
+mod control;
 use crate::local_rpc::{self, LocalMessage};
 use crate::runtime::MutexExt;
+use control::{Buttons, Grant};
+pub(super) use control::{Mode, Pointer};
 use paneferry_platform::ipc::LocalStream;
 #[cfg(test)]
 mod tests;
@@ -23,6 +25,8 @@ pub(super) struct Receiver {
     pub peer: String,
     pub offer: String,
     pub label: String,
+    grant: Mutex<Option<Grant>>,
+    pointers: mpsc::Sender<Pointer>,
     phase: Mutex<&'static str>,
     frames: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
     painted: watch::Sender<u64>,
@@ -31,6 +35,9 @@ pub(super) struct Receiver {
 
 pub(super) struct Driver {
     display: Arc<Receiver>,
+    pub requested: Mode,
+    epoch: u64,
+    pointers: mpsc::Receiver<Pointer>,
     route: PathBuf,
     frames: mpsc::Sender<Vec<u8>>,
     painted: watch::Receiver<u64>,
@@ -58,12 +65,15 @@ pub(super) struct Release {
 impl Receiver {
     pub fn new(peer: String, offer: String, route: PathBuf) -> (Arc<Self>, Driver) {
         let (frames, queue) = mpsc::channel(2);
+        let (pointers, commands) = mpsc::channel(32);
         let (paint, painted) = watch::channel(0);
         let (cancel, stop) = watch::channel(None);
         let display = Arc::new(Self {
             peer,
             offer,
             label: format!("display-{}", uuid::Uuid::new_v4()),
+            grant: Mutex::new(None),
+            pointers,
             phase: Mutex::new("connecting"),
             frames: AsyncMutex::new(queue),
             painted: paint,
@@ -71,6 +81,9 @@ impl Receiver {
         });
         let driver = Driver {
             display: display.clone(),
+            requested: Mode::monitor(1920, 1080, 1.),
+            epoch: 0,
+            pointers: commands,
             route,
             frames,
             painted,
@@ -106,6 +119,25 @@ impl Receiver {
             *last = ticket;
             true
         });
+    }
+
+    fn allows(&self, pointer: &Pointer) -> bool {
+        !self.closing()
+            && self
+                .grant
+                .lock_recover()
+                .as_ref()
+                .is_some_and(|g| g.allows(pointer))
+    }
+
+    pub async fn pointer(&self, pointer: Pointer) -> std::result::Result<(), String> {
+        if !self.allows(&pointer) {
+            return Err("副屏触控未授权或坐标无效。".into());
+        }
+        self.pointers
+            .send(pointer)
+            .await
+            .map_err(|_| "副屏已关闭。".into())
     }
 
     pub fn close(&self, failed: bool) {
@@ -176,6 +208,10 @@ struct Surface {
     revision: u64,
     width: u64,
     height: u64,
+    scale: u64,
+    touch: bool,
+    enabled: bool,
+    seq: u64,
 }
 
 struct Attachment {
@@ -184,10 +220,11 @@ struct Attachment {
     surface: Surface,
     feedback: bool,
     binary_frames: bool,
+    buttons: Buttons,
 }
 
 impl Surface {
-    fn parse(msg: &Value, offer: &str) -> Result<Self> {
+    fn parse(msg: &Value, offer: &str, touch: bool) -> Result<Self> {
         let windows = msg["windows"].as_array().ok_or(Failure::Invalid)?;
         if msg["session_id"] != offer
             || msg["type"] != "session.snapshot"
@@ -206,15 +243,57 @@ impl Surface {
         };
         let width = number("width", 4096)?;
         let height = number("height", 4096)?;
-        if width * height > 8_000_000 {
+        let scale = w
+            .get("scale")
+            .unwrap_or(&json!(1))
+            .as_u64()
+            .filter(|n| matches!(n, 1 | 2))
+            .ok_or(Failure::Invalid)?;
+        let enabled = w
+            .get("input_enabled")
+            .unwrap_or(&Value::Bool(false))
+            .as_bool()
+            .ok_or(Failure::Invalid)?;
+        for (key, size) in [("logical_width", width), ("logical_height", height)] {
+            if !size.is_multiple_of(scale)
+                || w.get(key).is_some_and(|n| n.as_u64() != Some(size / scale))
+            {
+                return Err(Failure::Invalid);
+            }
+        }
+        // Legacy passive streams used the source's display ID. Never
+        // authorize a pointer for a surface other than the v1 virtual ID.
+        let id = number("window_id", u32::MAX as u64)?;
+        if width * height > 8_000_000 || (touch && id != 1) {
             return Err(Failure::Invalid);
         }
         Ok(Self {
-            id: number("window_id", u32::MAX as u64)?,
+            id,
+            scale,
+            touch,
+            enabled: touch && enabled,
+            seq: msg
+                .get("seq")
+                .unwrap_or(&json!(0))
+                .as_u64()
+                .ok_or(Failure::Invalid)?,
             revision: number("geometry_revision", u32::MAX as u64)?,
             width,
             height,
         })
+    }
+
+    fn input_update(&mut self, msg: &Value) -> Result<()> {
+        let seq = msg["seq"]
+            .as_u64()
+            .filter(|n| *n > self.seq)
+            .ok_or(Failure::Invalid)?;
+        if !self.touch {
+            return Err(Failure::Invalid);
+        }
+        self.enabled = msg["allow_input"].as_bool().ok_or(Failure::Invalid)?;
+        self.seq = seq;
+        Ok(())
     }
 
     fn validate(&self, frame: &Value) -> Result<()> {
@@ -324,6 +403,11 @@ impl Driver {
         }
         let mut attach =
             json!({"type":"display.extension.attach","version":1,"offer":self.display.offer});
+        if supports(&greeting, "display.extension.mode.v1") {
+            attach["width"] = json!(self.requested.width);
+            attach["height"] = json!(self.requested.height);
+            attach["scale"] = json!(self.requested.scale);
+        }
         if supports(&greeting, "display.extension.resume.v1") {
             self.attempt += 1;
             attach["receiver_id"] = json!(self.receiver_id.to_string());
@@ -334,8 +418,13 @@ impl Driver {
         send(&mut out, attach).await?;
         let snapshot = receive(&mut input).await?;
         self.attached = true;
-        let surface = Surface::parse(&snapshot, &self.display.offer)?;
+        let surface = Surface::parse(
+            &snapshot,
+            &self.display.offer,
+            supports(&greeting, "display.extension.touch.v1"),
+        )?;
         Ok(Attachment {
+            buttons: Buttons::default(),
             input,
             out,
             surface,
@@ -344,31 +433,75 @@ impl Driver {
         })
     }
 
+    async fn publish_grant(&mut self, surface: &Surface) -> Result<()> {
+        self.epoch += 1;
+        *self.display.grant.lock_recover() = surface.enabled.then_some(Grant {
+            epoch: self.epoch,
+            width: surface.width,
+            height: surface.height,
+        });
+        self.deliver(LocalMessage::Json(json!({
+            "type":"display.surface", "width":surface.width, "height":surface.height,
+            "scale":surface.scale,"logical_width":surface.width / surface.scale,
+            "logical_height":surface.height / surface.scale,
+            "input_enabled":surface.enabled, "epoch":self.epoch
+        })))
+        .await
+    }
+
     async fn attach(&mut self, until: Instant) -> Result<()> {
+        let mut stop = self.stop.clone();
+        let mut connection = tokio::select! {
+            biased;
+            _ = stop.wait_for(Option::is_some) => return Ok(()),
+            value = timeout_at(until.min(Instant::now() + Duration::from_secs(8)), self.negotiate()) =>
+                value.map_err(|_| Failure::Retry)??,
+        };
+        let result = tokio::select! {
+            biased;
+            _ = stop.wait_for(Option::is_some) => Ok(()),
+            result = self.stream(until, &mut connection) => result,
+        };
+        *self.display.grant.lock_recover() = None;
+        // An explicit close can still release on this attachment. For broken
+        // transports the source also releases on disconnect/replacement.
+        if connection.surface.enabled {
+            let _ = timeout(
+                Duration::from_millis(250),
+                connection.buttons.release(&mut connection.out),
+            )
+            .await;
+        }
+        result
+    }
+
+    async fn stream(&mut self, until: Instant, connection: &mut Attachment) -> Result<()> {
         let Attachment {
-            mut input,
-            mut out,
+            input,
+            out,
             surface,
             feedback,
             binary_frames,
-        } = timeout_at(
-            until.min(Instant::now() + Duration::from_secs(8)),
-            self.negotiate(),
-        )
-        .await
-        .map_err(|_| Failure::Retry)??;
+            buttons,
+        } = connection;
+        self.publish_grant(surface).await?;
         let mut pending: VecDeque<(u64, Option<u64>)> = VecDeque::new();
         let mut active = false;
         let mut previous_stream = None;
         let mut stream_tag = 0;
         loop {
             // Do not cancel a partial record when an acknowledgement arrives.
-            let read = local_rpc::read_message(&mut input, binary_frames);
+            let read = local_rpc::read_message(input, *binary_frames);
             tokio::pin!(read);
             let mut message = loop {
                 tokio::select! {
                     value = &mut read => break value.map_err(|_| Failure::Retry)?,
                     _ = sleep_until(until), if !active => return Err(Failure::Retry),
+                    Some(pointer) = self.pointers.recv() => {
+                        // Recheck after queueing. A reconnect or a revoke and
+                        // re-grant invalidates even identical pixel coordinates.
+                        if self.display.allows(&pointer) { buttons.forward(out, pointer).await?; }
+                    }
                     _ = self.painted.changed() => {
                         let ticket = *self.painted.borrow_and_update();
                         let Some(index) = pending.iter().position(|(n, _)| *n == ticket) else { continue; };
@@ -376,12 +509,27 @@ impl Driver {
                         active = true;
                         *self.display.phase.lock_recover() = "active";
                         if let Some(id) = id {
-                            send(&mut out,json!({"version":1,"type":"video.feedback","frame_id":id})).await?;
+                            send(out,json!({"version":1,"type":"video.feedback","frame_id":id})).await?;
                         }
                     }
                 }
             };
             let msg = message.meta_mut();
+            if msg["type"] == "error"
+                && msg["version"] == 1
+                && msg["session_id"] == self.display.offer
+                && matches!(
+                    msg["code"].as_str(),
+                    Some("input_unsupported" | "accessibility_required" | "desktop_locked")
+                )
+            {
+                // An in-flight click can lose a race with local revocation.
+                surface.seq = surface.seq.max(msg["seq"].as_u64().unwrap_or(0));
+                surface.enabled = false;
+                *buttons = Buttons::default();
+                self.publish_grant(surface).await?;
+                continue;
+            }
             check_response(msg)?;
             if msg["session_id"] != self.display.offer {
                 return Err(Failure::Invalid);
@@ -389,12 +537,27 @@ impl Driver {
             if msg["type"] == "session.exited" {
                 return Ok(());
             }
+            if msg["type"] == "display.extension.input" {
+                let previous = surface.enabled;
+                surface.input_update(msg)?;
+                if surface.enabled == previous {
+                    continue;
+                }
+                // The Mac releases before broadcasting allow_input=false.
+                // Clear local held buttons without sending unauthorized ups.
+                if !surface.enabled {
+                    *buttons = Buttons::default();
+                }
+                self.publish_grant(surface).await?;
+                continue;
+            }
             surface.validate(msg)?;
+            surface.seq = surface.seq.max(msg["seq"].as_u64().unwrap_or(0));
             if pending.len() >= 64 {
                 return Err(Failure::Invalid);
             }
             self.ticket += 1;
-            let id = msg["frame_id"].as_u64().filter(|id| feedback && *id > 0);
+            let id = msg["frame_id"].as_u64().filter(|id| *feedback && *id > 0);
             pending.push_back((self.ticket, id));
             // RWP stream and frame IDs are u64. Never round them through a
             // JavaScript number, including when two IDs differ by just one.
@@ -448,18 +611,17 @@ impl Driver {
                 self.deliver(LocalMessage::Json(json!({"type":"reconnecting"})))
                     .await?;
             }
-            sleep(delay).await;
+            tokio::select! {
+                _ = self.stop.wait_for(Option::is_some) => return Ok(()),
+                _ = sleep(delay) => (),
+            }
             delay = (delay * 2).min(Duration::from_secs(1));
         }
     }
 
     pub async fn run(mut self) -> Stopped {
-        let mut stop = self.stop.clone();
-        let result = tokio::select! {
-            biased;
-            failed = stop.wait_for(Option::is_some) => Some(failed.ok().and_then(|v| *v).unwrap_or(false)),
-            result = self.receive_until_closed() => result.err().map(|_| true),
-        };
+        let result = self.receive_until_closed().await;
+        let result = (*self.stop.borrow()).or_else(|| result.err().map(|_| true));
         let release = match result {
             // The source ended the session itself.
             None => false,

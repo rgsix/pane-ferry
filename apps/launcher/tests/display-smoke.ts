@@ -15,7 +15,7 @@ function push(event: ArrayBuffer) {
   resume(event);
 }
 function picture(stream: number, ticket: number, index: number) {
-  push(ipcEvent({type:"frame", window_id:7, codec:"h264", stream_id:stream, geometry_revision:2,
+  push(ipcEvent({type:"frame", window_id:1, codec:"h264", stream_id:stream, geometry_revision:2,
     width:640, height:480, encoded_width:640, encoded_height:480, key_frame:index === 0,
     ticket}, fixture.frames[index]));
 }
@@ -64,7 +64,7 @@ async function run() {
   await import("../src/display");
   const canvas = document.querySelector("canvas")!;
   const status = document.querySelector<HTMLElement>('[role="status"]')!;
-  const button = document.querySelector("button")!;
+  const button = document.querySelector<HTMLButtonElement>("#exit")!;
   const root = document.querySelector<HTMLElement>("#app")!;
   check(getComputedStyle(root).cursor === "none", "cursor visible at rest");
   check(getComputedStyle(canvas).objectFit === "contain", "aspect ratio is not preserved");
@@ -72,7 +72,7 @@ async function run() {
   push(ipcEvent({type:"reconnecting"}));
   await until(() => !status.hidden && status.textContent!.includes("重连"), "no reconnect notice");
   localInput(canvas);
-  check(getComputedStyle(button).opacity === "1", "exit control is hidden on movement");
+  await until(() => getComputedStyle(button.parentElement!).opacity === "1", "exit control is hidden at the top edge");
   const mode = new URL(location.href).searchParams.get("mode");
   if (mode === "delta") {
     picture(next, next, 1);

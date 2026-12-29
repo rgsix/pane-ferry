@@ -16,11 +16,11 @@ const CAPS: &[&str] = &[
 
 fn snapshot() -> Value {
     json!({"version":1,"type":"session.snapshot","session_id":OFFER,"mode":"extension",
-        "windows":[{"window_id":42,"role":"desktop","geometry_revision":3,"width":640,"height":480}]})
+        "windows":[{"window_id":1,"role":"desktop","geometry_revision":3,"width":640,"height":480}]})
 }
 
 fn frame(stream: u64) -> Value {
-    json!({"version":1,"type":"frame","session_id":OFFER,"window_id":42,"geometry_revision":3,
+    json!({"version":1,"type":"frame","session_id":OFFER,"window_id":1,"geometry_revision":3,
         "width":640,"height":480,"encoded_width":640,"encoded_height":480,"stream_id":stream,
         "codec":"h264","key_frame":true,"frame_id":u64::MAX,"data":"AA=="})
 }
@@ -118,6 +118,10 @@ async fn anonymous_platform_reconnects_after_lost_snapshot_and_picture_then_rele
         assert_eq!(again["receiver_id"], identity);
         assert_eq!(again["attempt"], attempt);
         source.write(snapshot()).await;
+        let actual = next(&display, &[]).await;
+        assert_eq!(actual["type"], "display.surface");
+        assert_eq!(actual["scale"], 1);
+        assert_eq!(actual["input_enabled"], false);
         source.write(frame(u64::MAX)).await;
         let first = next(&display, &[0]).await;
         let ticket = first["ticket"].as_u64().unwrap();
@@ -182,6 +186,10 @@ async fn consecutive_h264_frames_keep_one_stream_and_ack_the_original_frame_ids(
         .await;
     source.attach(true).await;
     source.write(snapshot()).await;
+    let actual = next(&display, &[]).await;
+    assert_eq!(actual["type"], "display.surface");
+    assert_eq!(actual["scale"], 1);
+    assert_eq!(actual["input_enabled"], false);
 
     // Push a whole GOP without waiting for the renderer between writes.
     let first_id = u64::MAX - (frames.len() - 1) as u64;
@@ -229,6 +237,10 @@ async fn legacy_source_has_no_resume_or_extension_feedback_fields_and_can_end_th
         json!({"version":1,"type":"display.extension.attach","offer":OFFER})
     );
     source.write(snapshot()).await;
+    let actual = next(&display, &[]).await;
+    assert_eq!(actual["type"], "display.surface");
+    assert_eq!(actual["scale"], 1);
+    assert_eq!(actual["input_enabled"], false);
     source.write(frame(7)).await;
     display.painted(next(&display, &[0]).await["ticket"].as_u64().unwrap());
     assert!(timeout(
@@ -318,7 +330,7 @@ fn reject_application_snapshots_other_sessions_invalid_sizes_and_unrelated_frame
         .as_array_mut()
         .unwrap()
         .push(snapshot()["windows"][0].clone());
-    assert!(Surface::parse(&two, OFFER).is_err());
+    assert!(Surface::parse(&two, OFFER, false).is_err());
     for (path, change) in [
         ("/mode", json!("desktop")),
         ("/session_id", json!("other")),
@@ -329,11 +341,11 @@ fn reject_application_snapshots_other_sessions_invalid_sizes_and_unrelated_frame
     ] {
         let mut msg = snapshot();
         *msg.pointer_mut(path).unwrap() = change;
-        assert!(Surface::parse(&msg, OFFER).is_err(), "{path}");
+        assert!(Surface::parse(&msg, OFFER, false).is_err(), "{path}");
     }
-    let surface = Surface::parse(&snapshot(), OFFER).unwrap();
+    let surface = Surface::parse(&snapshot(), OFFER, false).unwrap();
     for (key, change) in [
-        ("window_id", json!(1)),
+        ("window_id", json!(2)),
         ("geometry_revision", json!(4)),
         ("width", json!(641)),
         ("type", json!("window.created")),
@@ -449,6 +461,10 @@ async fn offline_exit_frees_window_but_retries_the_same_attachment_and_filters_o
     let mut source = Source::accept(&listener, CAPS).await;
     let attach = source.attach(true).await;
     source.write(snapshot()).await;
+    let actual = next(&display, &[]).await;
+    assert_eq!(actual["type"], "display.surface");
+    assert_eq!(actual["scale"], 1);
+    assert_eq!(actual["input_enabled"], false);
     source.write(frame(1)).await;
     display.painted(next(&display, &[0]).await["ticket"].as_u64().unwrap());
     assert_eq!(source.read().await["type"], "video.feedback");
@@ -527,5 +543,151 @@ async fn forgetting_or_replacing_a_peer_cancels_outstanding_release() {
             .await
             .unwrap()
             .unwrap();
+    }
+}
+
+const TOUCH: &str = "display.extension.touch.v1";
+const MODE: &str = "display.extension.mode.v1";
+
+#[test]
+fn requested_mode_fits_source_budget_and_preserves_monitor_aspect() {
+    for (width, height, density, expected) in [
+        (1920, 1080, 1., (1920, 1080, 1)),
+        (2561, 1601, 2., (2560, 1600, 2)),
+        (1080, 2400, 2., (972, 2160, 2)),
+        (7680, 4320, 2., (3770, 2120, 2)),
+        (5760, 1440, 1.25, (3840, 960, 1)),
+        (540, 960, 2., (720, 1280, 2)),
+    ] {
+        let m = Mode::monitor(width, height, density);
+        assert_eq!((m.width, m.height, m.scale), expected);
+        assert!(m.width * m.height <= 8_000_000);
+    }
+}
+
+#[test]
+fn snapshot_grant_requires_touch_and_consistent_physical_and_logical_dimensions() {
+    let mut msg = snapshot();
+    msg["windows"][0]["input_enabled"] = json!(true);
+    assert!(!Surface::parse(&msg, OFFER, false).unwrap().enabled);
+    let mut legacy = msg.clone();
+    legacy["windows"][0]["window_id"] = json!(42);
+    let passive = Surface::parse(&legacy, OFFER, false).unwrap();
+    assert_eq!(passive.id, 42);
+    assert!(!passive.enabled);
+    for (key, bad) in [
+        ("window_id", json!(2)),
+        ("scale", json!(3)),
+        ("scale", json!(1.5)),
+        ("logical_width", json!(1)),
+        ("logical_height", Value::Null),
+        ("input_enabled", json!(1)),
+    ] {
+        let mut invalid = msg.clone();
+        invalid["windows"][0][key] = bad;
+        assert!(Surface::parse(&invalid, OFFER, true).is_err(), "{key}");
+    }
+    let mut surface = Surface::parse(&msg, OFFER, true).unwrap();
+    surface.seq = 12;
+    for bad in [
+        json!({"seq":12,"allow_input":false}),
+        json!({"seq":13,"allow_input":1}),
+        json!({"allow_input":false}),
+        json!({"seq":11,"allow_input":true}),
+    ] {
+        assert_eq!(surface.input_update(&bad), Err(Failure::Invalid));
+    }
+}
+
+#[tokio::test]
+async fn touch_tracks_actual_snapshot_revoke_regrant_and_local_exit() {
+    let (_dir, listener, display, mut driver) = setup();
+    driver.requested = Mode::monitor(2560, 1440, 2.);
+    let task = tokio::spawn(driver.run());
+    let mut source = Source::accept(&listener, &[SOURCE, MODE, TOUCH]).await;
+    assert_eq!(
+        source.attach(false).await,
+        json!({"version":1,"type":"display.extension.attach",
+        "offer":OFFER,"width":2560,"height":1440,"scale":2})
+    );
+    let mut msg = snapshot();
+    msg["seq"] = json!(4);
+    msg["windows"][0]["scale"] = json!(2);
+    msg["windows"][0]["logical_width"] = json!(320);
+    msg["windows"][0]["logical_height"] = json!(240);
+    source.write(msg).await;
+    let actual = next(&display, &[]).await;
+    assert_eq!(
+        actual,
+        json!({"type":"display.surface","epoch":1,"width":640,"height":480,
+        "logical_width":320,"logical_height":240,"scale":2,"input_enabled":false})
+    );
+    let mut down = Pointer {
+        epoch: 1,
+        x: 639,
+        y: 479,
+        button: 3,
+        pressed: true,
+    };
+    assert!(display.pointer(down).await.is_err());
+    let change = |seq, enabled| {
+        json!({"version":1,"type":"display.extension.input","session_id":OFFER,
+        "seq":seq,"allow_input":enabled})
+    };
+    source.write(change(5, true)).await;
+    assert_eq!(next(&display, &[]).await["input_enabled"], true);
+    down.epoch = 2;
+    for invalid in [
+        Pointer { x: 640, ..down },
+        Pointer { y: 480, ..down },
+        Pointer { button: 8, ..down },
+        Pointer { epoch: 1, ..down },
+    ] {
+        assert!(display.pointer(invalid).await.is_err());
+    }
+    display.pointer(down).await.unwrap();
+    let packet = json!({"version":1,"type":"input.pointer","window_id":1,"x":639,"y":479,"button":3,"pressed":true});
+    assert_eq!(source.read().await, packet);
+    source.write(change(6, false)).await;
+    assert_eq!(next(&display, &[]).await["input_enabled"], false);
+    assert!(display.pointer(down).await.is_err());
+    // Revocation already lifted button 3 at the source. Never replay it on
+    // reauthorization or send an up to a different connection.
+    source.write(change(7, true)).await;
+    let grant = next(&display, &[]).await;
+    assert!(display.pointer(down).await.is_err());
+    down.epoch = grant["epoch"].as_u64().unwrap();
+    down.button = 1;
+    display.pointer(down).await.unwrap();
+    let mut expected = packet;
+    expected["button"] = json!(1);
+    assert_eq!(source.read().await, expected);
+    display.close(false);
+    expected["pressed"] = json!(false);
+    assert_eq!(source.read().await, expected);
+    assert!(!task.await.unwrap().failed);
+    assert!(display.pointer(down).await.is_err());
+}
+
+#[tokio::test]
+async fn standard_mode_is_explicit_and_invalid_live_grant_fails_closed() {
+    for (id, seq) in [(OFFER, 6), ("other", 8)] {
+        let (_dir, listener, display, driver) = setup();
+        let task = tokio::spawn(driver.run());
+        let mut source = Source::accept(&listener, &[SOURCE, MODE, TOUCH]).await;
+        assert_eq!(
+            source.attach(false).await,
+            json!({"type":"display.extension.attach","version":1,
+            "offer":OFFER,"width":1920,"height":1080,"scale":1})
+        );
+        source.write(snapshot()).await;
+        next(&display, &[]).await;
+        let mut f = frame(1);
+        f["seq"] = json!(6);
+        source.write(f).await;
+        next(&display, &[0]).await;
+        source.write(json!({"version":1,"type":"display.extension.input","session_id":id,"seq":seq,"allow_input":true})).await;
+        assert!(task.await.unwrap().failed);
+        assert!(display.grant.lock_recover().is_none());
     }
 }

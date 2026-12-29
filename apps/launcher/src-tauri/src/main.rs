@@ -842,13 +842,14 @@ fn main() {
             {
                 return false;
             }
-            // Passive display windows have no application, input, clipboard,
+            // Display windows have no application, keyboard, clipboard,
             // network management or invitation commands.
             #[cfg(windows)]
             if invoke.message.webview_ref().label().starts_with("display-") {
                 let display: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
                     screen_extension::windows::display_next,
-                    screen_extension::windows::display_notice
+                    screen_extension::windows::display_notice,
+                    screen_extension::windows::display_pointer
                 ];
                 return display(invoke);
             }
