@@ -4,7 +4,8 @@ use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use paneferry_audio::{MAX_PACKET, RATE, SAMPLES};
 use paneferry_mobile::{
-    AudioCallback, LaunchMode, MobileClient, OpenWindowRequest, SessionCallback, WindowTarget,
+    AudioCallback, AudioMode, LaunchMode, MobileClient, OpenWindowRequest, SessionCallback,
+    WindowTarget,
 };
 use paneferry_network::{
     framing::{self, LocalMessage},
@@ -35,6 +36,7 @@ const IDR: &[u8] = &[
 const P: &[u8] = &[0, 0, 0, 1, 0x41, 0x9a, 0x38, 0x13, 0xe5, 0x80];
 const FULL: &[&str] = &[
     "audio.system.opus.v1",
+    "audio.takeover.v1",
     "native.h264",
     "app.launch_mode",
     "session.resume",
@@ -69,6 +71,27 @@ impl Publisher {
         self.events.send(LocalMessage::Json(value)).unwrap();
     }
     fn audio_ready(&self) {
+        self.audio_format("listen", "listen");
+    }
+    fn audio_format(&self, requested: &str, granted: &str) {
+        assert_eq!(
+            self.attach,
+            json!({"type":"audio.subscribe","version":1,"mode":requested})
+        );
+        self.audio(json!({"type":"audio.format","codec":"opus","sample_rate":48000,"channels":2,"frame_samples":480,
+            "mode":granted,"takeover_supported":true}));
+        self.audio(json!({"type":"audio.heartbeat"}));
+    }
+    fn audio_mode(&self, mode: &str) {
+        assert_eq!(
+            self.expect("audio.mode"),
+            json!({"type":"audio.mode","version":1,"mode":mode})
+        );
+    }
+    fn audio_state(&self, mode: &str, reason: Option<&str>) {
+        self.audio(json!({"type":"audio.state","mode":mode,"reason":reason}));
+    }
+    fn legacy_audio_ready(&self) {
         assert_eq!(self.attach, json!({"type":"audio.subscribe","version":1}));
         self.audio(json!({"type":"audio.format","codec":"opus","sample_rate":48000,"channels":2,"frame_samples":480}));
         self.audio(json!({"type":"audio.heartbeat"}));
@@ -406,6 +429,7 @@ fn desktop_queries_receive_only_phone_over_the_paired_quic_connection() -> Resul
                     json!({"version":1,"type":"node.info","device_id":id,"name":phone.name,
                     "platform":"android","publishing_supported":false,"receiving_supported":true,
                     "sharing_enabled":false,"display_extension_source":false,
+                    "audio_takeover_active":false,"audio_takeover_supported":false,
                     "display_extension_receive":true,"session_count":0}),
                 ),
                 (
@@ -539,7 +563,7 @@ fn missing_capabilities_degrade_and_unlisted_launch_is_rejected() -> Result<()> 
     let overview = f.client.list_remote_overview(f.peer())?;
     assert_eq!(overview.apps.len(), 1);
     assert!(!overview.concurrent_window);
-    assert!(!overview.system_audio);
+    assert!(!overview.system_audio && !overview.audio_takeover);
     assert!(overview.apps[0].get("launch_modes").is_none());
     assert!(
         overview.sessions.is_empty()
@@ -1200,7 +1224,8 @@ fn tone() -> Result<Vec<Vec<u8>>> {
 #[test]
 fn system_audio_is_opt_in_and_reconnects_on_an_independent_quic_stream() -> Result<()> {
     let f = Fixture::new(FULL)?;
-    assert!(f.client.list_remote_overview(f.peer())?.system_audio);
+    let overview = f.client.list_remote_overview(f.peer())?;
+    assert!(overview.system_audio && overview.audio_takeover);
     assert!(f.publisher.try_recv().is_err());
     let (video, out) = callbacks();
     let window = f.client.open_window_session(
@@ -1210,7 +1235,9 @@ fn system_audio_is_opt_in_and_reconnects_on_an_independent_quic_stream() -> Resu
         video,
     )?;
     let view = f.attach();
-    assert_eq!(out.connected("connected")["system_audio"], true);
+    let connected = out.connected("connected");
+    assert_eq!(connected["system_audio"], true);
+    assert_eq!(connected["audio_takeover"], true);
 
     let (sink, states, frames) = audio_sink();
     let handle = f.client.open_audio(f.peer(), sink)?;
@@ -1255,6 +1282,163 @@ fn system_audio_is_opt_in_and_reconnects_on_an_independent_quic_stream() -> Resu
     out.frame(1, IDR);
     window.detach()?;
     view.expect("session.detach");
+    Ok(())
+}
+
+#[test]
+fn takeover_switches_on_one_quic_stream_and_yields_across_reconnect() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    let (sink, states, frames) = audio_sink();
+    let request = json!({"peer_id":f.peer(), "mode":"takeover"});
+    let handle = f.client.open_audio(request.to_string(), sink)?;
+    let source = f.attach();
+    source.audio_format("takeover", "takeover");
+    let event = |state: &str, mode: &str, reason: Option<&str>| -> Result<()> {
+        assert_eq!(
+            states.recv_timeout(WAIT)?,
+            json!({"type":"mobile.audio","state":state,
+            "mode":mode,"takeover_supported":reason != Some("unsupported"),"reason":reason})
+        );
+        Ok(())
+    };
+    event("connected", "takeover", None)?;
+    let packets = tone()?;
+    source.audio_packet(1, &packets[0]);
+    handle.set_audio_mode(AudioMode::Listen)?;
+    source.audio_mode("listen");
+    source.audio_state("listen", None);
+    event("mode_changed", "listen", None)?;
+    source.audio_packet(2, &packets[1]);
+    handle.set_audio_mode(AudioMode::Takeover)?;
+    source.audio_mode("takeover");
+    source.audio_state("takeover", None);
+    event("mode_changed", "takeover", None)?;
+    source.audio_packet(3, &packets[2]);
+    // Compare the continuous decoder output across both transitions, including
+    // any frames still queued when the state event was processed.
+    let mut decoder = paneferry_audio::Decoder::new()?;
+    let mut reference = Vec::new();
+    for (i, packet) in packets.iter().take(3).enumerate() {
+        decoder.decode(i as u64 + 1, packet, false, &mut reference)?;
+        let pcm = frames.recv_timeout(WAIT)?;
+        assert_eq!(pcm.len(), 1920);
+        for (sample, bytes) in reference.iter().zip(pcm.chunks_exact(2)) {
+            assert_eq!(
+                i16::from_le_bytes([bytes[0], bytes[1]]),
+                (sample * 32768.0).round() as i16
+            );
+        }
+    }
+    // A late confirmation of the first tap must not overwrite the second
+    // intent if the connection then drops.
+    handle.set_audio_mode(AudioMode::Listen)?;
+    source.audio_mode("listen");
+    handle.set_audio_mode(AudioMode::Takeover)?;
+    source.audio_mode("takeover");
+    source.audio_state("listen", None);
+    source.audio_state("takeover", None);
+    event("mode_changed", "listen", None)?;
+    event("mode_changed", "takeover", None)?;
+    drop(source);
+    assert_eq!(states.recv_timeout(WAIT)?["state"], "reconnecting");
+    let source = f.attach();
+    source.audio_format("takeover", "takeover");
+    event("reconnected", "takeover", None)?;
+    source.audio_state("listen", Some("local_override"));
+    event("mode_changed", "listen", Some("local_override"))?;
+    drop(source);
+    assert_eq!(states.recv_timeout(WAIT)?["state"], "reconnecting");
+    let source = f.attach();
+    source.audio_ready();
+    event("reconnected", "listen", None)?;
+    for reason in ["busy", "reclaimed", "unsupported"] {
+        handle.set_audio_mode(AudioMode::Takeover)?;
+        source.audio_mode("takeover");
+        if reason == "reclaimed" {
+            source.audio_state("takeover", None);
+            event("mode_changed", "takeover", None)?;
+        }
+        source.audio_state("listen", Some(reason));
+        event("mode_changed", "listen", Some(reason))?;
+    }
+    source.audio_packet(1, &packets[0]);
+    assert_eq!(frames.recv_timeout(WAIT)?.len(), 1920);
+    handle.close();
+    source.disconnected();
+    assert!(handle.set_audio_mode(AudioMode::Listen).is_err());
+    Ok(())
+}
+
+#[test]
+fn legacy_audio_never_receives_mode_fields_or_commands() -> Result<()> {
+    let f = Fixture::new(&["audio.system.opus.v1"])?;
+    let overview = f.client.list_remote_overview(f.peer())?;
+    assert!(overview.system_audio && !overview.audio_takeover);
+    for legacy in [true, false] {
+        let (sink, states, frames) = audio_sink();
+        let request = if legacy {
+            f.peer()
+        } else {
+            json!({"peer_id":f.peer(), "mode":"takeover"}).to_string()
+        };
+        let handle = f.client.open_audio(request, sink)?;
+        let source = f.attach();
+        source.legacy_audio_ready();
+        let event = states.recv_timeout(WAIT)?;
+        assert_eq!(event["mode"], "listen");
+        assert_eq!(event["takeover_supported"], false);
+        assert_eq!(
+            event["reason"],
+            if legacy {
+                Value::Null
+            } else {
+                json!("unsupported")
+            }
+        );
+        handle.set_audio_mode(AudioMode::Takeover)?;
+        let denied = states.recv_timeout(WAIT)?;
+        assert_eq!(denied["state"], "mode_changed");
+        assert_eq!(denied["reason"], "unsupported");
+        assert_eq!(denied["mode"], "listen");
+        source.audio_packet(1, &tone()?[0]);
+        assert_eq!(frames.recv_timeout(WAIT)?.len(), 1920);
+        handle.close();
+        source.disconnected();
+    }
+    Ok(())
+}
+
+#[test]
+fn denied_subscribe_keeps_playing_and_malformed_state_fails_closed() -> Result<()> {
+    let f = Fixture::new(FULL)?;
+    let (sink, states, frames) = audio_sink();
+    for invalid in [
+        json!({"peer_id":f.peer(),"mode":"unknown"}),
+        json!({"peer_id":f.peer(),"mode":null}),
+        json!({"peer_id":f.peer(),"mode":"listen","extra":true}),
+    ] {
+        assert!(f
+            .client
+            .open_audio(invalid.to_string(), sink.clone())
+            .is_err());
+    }
+    let handle = f.client.open_audio(
+        json!({"peer_id":f.peer(),"mode":"takeover"}).to_string(),
+        sink,
+    )?;
+    let source = f.attach();
+    source.audio_format("takeover", "listen");
+    source.audio_state("listen", Some("busy"));
+    assert_eq!(states.recv_timeout(WAIT)?["mode"], "listen");
+    assert_eq!(states.recv_timeout(WAIT)?["reason"], "busy");
+    source.audio_packet(1, &tone()?[0]);
+    assert_eq!(frames.recv_timeout(WAIT)?.len(), 1920);
+    source.audio_state("listen", Some("untrusted host message"));
+    let stopped = states.recv_timeout(WAIT)?;
+    assert_eq!(stopped["code"], "invalid_audio");
+    assert!(stopped.get("reason").is_none());
+    handle.close();
+    source.disconnected();
     Ok(())
 }
 
@@ -1381,7 +1565,12 @@ fn jvm_calls_every_export_over_quic() -> Result<()> {
         process::{Command, Stdio},
     };
     let f = Fixture::new(FULL)?;
-    let legacy = Fixture::new(&["native.h264", "window.list", "session.resume"])?;
+    let legacy = Fixture::new(&[
+        "native.h264",
+        "window.list",
+        "session.resume",
+        "audio.system.opus.v1",
+    ])?;
     let lib = host_jni_library()?;
     let mut java = Command::new("java")
         .arg("-Xcheck:jni")
@@ -1399,9 +1588,25 @@ fn jvm_calls_every_export_over_quic() -> Result<()> {
         writeln!(input, "{pair}")?;
     }
     drop(input);
+    let packets = tone()?;
+    let old_audio = legacy.attach();
+    old_audio.legacy_audio_ready();
+    old_audio.audio_packet(1, &packets[0]);
+    old_audio.disconnected();
     let audio = f.attach();
-    audio.audio_ready();
-    audio.audio_packet(1, &tone()?[0]);
+    audio.audio_format("takeover", "takeover");
+    audio.audio_packet(1, &packets[0]);
+    audio.audio_mode("listen");
+    audio.audio_state("listen", None);
+    audio.audio_mode("takeover");
+    audio.audio_state("takeover", None);
+    audio.audio_packet(2, &packets[1]);
+    audio.audio_state("listen", Some("local_override"));
+    audio.audio_mode("takeover");
+    audio.audio_state("listen", Some("busy"));
+    audio.audio_mode("takeover");
+    audio.audio_state("takeover", None);
+    audio.audio_state("listen", Some("reclaimed"));
     let publisher = f.attach();
     audio.audio(json!({"type":"error","code":"audio_unavailable"}));
     audio.disconnected();

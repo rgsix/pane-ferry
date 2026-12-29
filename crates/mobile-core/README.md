@@ -52,7 +52,7 @@ object NativeBridge {
 | `pair` | 必填 `invitation`，可选 `address` 和 `addresses` | 单个已配对设备 |
 | `update_peer_address` | `peer_id, address` | 保存新地址，保留原证书绑定 |
 | `revoke_peer` | `peer_id` | 撤销信任并断开现有连接 |
-| `list_remote_overview`（兼容 `list_remote`） | `peer_id` | `apps[], system_audio, windows[], concurrent_window, desktops[], sessions[], extension` |
+| `list_remote_overview`（兼容 `list_remote`） | `peer_id` | `apps[], system_audio, audio_takeover, windows[], concurrent_window, desktops[], sessions[], extension` |
 
 已配对设备条目含 `device_id, name, address, fingerprint, connected`，其中 `fingerprint` 是完整证书的 SHA-256 十六进制指纹。每项只读目录查询分别握手。缺失的目录返回空数组。目录保留 UI 文本、ID 和必要属性，省略图标、可执行路径与参数。副屏不支持时 `extension` 为 null，支持时含可空的 `offer`、`pending_ms` 和布尔值 `allow_input`。无邀请或旧源端省略授权时按 false 处理。邀请状态仅用于提示，只在用户确认接受后用该设备的邀请打开副屏。
 
@@ -75,13 +75,49 @@ object NativeBridge {
 
 ## 电脑系统声音
 
-`system_audio` 来自应用清单握手中的 `audio.system.opus.v1`，旧端为 false。窗口连接与恢复时的 `mobile.state` 也报告本次握手的 `system_audio`。只有用户显式打开「电脑声音」后才调用 `nativeOpenAudio`，每台设备共用一份订阅，与窗口句柄相互独立。请始终提供可见的停止入口。
+### Stage 2 界面接入约定
 
-打开方法立即返回可取消句柄。独立线程在已配对 QUIC 连接上重新检查能力，订阅并验证格式。音频回调可能早于打开方法返回。
+沿用上面 7 个 JNI 导出及其签名。以下 `<device_id>` 均替换为已配对设备的规范 UUID。每台设备只开一个音频句柄，独立于窗口。用户明确打开「电脑声音」后才订阅，并始终提供停止入口。
 
-- `onEvent` 只交付 `mobile.audio` 状态。格式确认后为 `connected`，断线后为 `reconnecting`，恢复为 `reconnected`。五秒无帧或心跳会重连，重试间隔从 300 毫秒递增到三秒。终止时发 `stopped` 和可空的 `code`，例如 `invalid_audio`、`unsupported_capability` 或 `unpaired_device`。
-- `onAudioFrame` 交付 1920 字节的原始 PCM（48 kHz、左右声道交错、16 位有符号小端、每声道 480 个样本）。立即移交给有界播放队列，禁止记录声音数据。音频确认由核心发送，声音句柄不接受 `nativeCommand`。
-- 关闭开关、撤销配对、退出或收到终止状态后，在 IO 线程调用 `nativeClose`。关闭会中断握手、重试和接收，等待音频线程释放回调引用。不要在回调中等待关闭。
+1. 调用 `nativeClient(client, requestJson)`，请求 `{"op":"list_remote_overview","peer_id":"<device_id>"}` 或 `{"op":"list_remote","peer_id":"<device_id>"}`。返回的 `system_audio` 和 `audio_takeover` 均为布尔值。前者来自 `audio.system.opus.v1`，后者还要求 `audio.takeover.v1`。窗口的 `mobile.state` 在 `connected`、`reconnected` 时也给出这两个字段。旧端缺字段按 false 处理。仅 `system_audio` 为 true 时提供收听，仅两项均为 true 时提供接管。
+2. 调用 `nativeOpenAudio(client, peerId, callbacks)`，第二个字符串可为原始 UUID（默认只收听），也可为以下任一 JSON 文本。立即返回可取消的音频句柄。回调可能早于方法返回。
+
+```jsonl
+{"peer_id":"<device_id>","mode":"listen"}
+{"peer_id":"<device_id>","mode":"takeover"}
+```
+
+3. 用 `nativeCommand(audioHandle, requestJson)` 在同一条流切换。只接受以下两种请求，模式必填。成功返回 `{}` 表示已提交意图。快速连续切换可合并为最新选择，实际模式以回调为准。保留现有 AudioTrack 和 PCM 队列。
+
+```jsonl
+{"op":"set_audio_mode","mode":"takeover"}
+{"op":"set_audio_mode","mode":"listen"}
+```
+
+4. `onEvent(eventJson)` 交付以下形状的 `mobile.audio` 事件。只在 `connected`、`reconnected`、`mode_changed` 中读取实际 `mode`、`takeover_supported`、`reason`。格式确认后才进入连接状态。
+
+```jsonl
+{"type":"mobile.audio","state":"connected","mode":"listen","takeover_supported":true,"reason":null}
+{"type":"mobile.audio","state":"mode_changed","mode":"takeover","takeover_supported":true,"reason":null}
+{"type":"mobile.audio","state":"mode_changed","mode":"listen","takeover_supported":true,"reason":"local_override"}
+{"type":"mobile.audio","state":"reconnecting"}
+{"type":"mobile.audio","state":"reconnected","mode":"listen","takeover_supported":true,"reason":null}
+{"type":"mobile.audio","state":"stopped","code":null}
+```
+
+| reason | 界面行为 |
+| --- | --- |
+| `null` | 显示主机确认的 `listen`（只收听）或 `takeover`（接管） |
+| `busy` | 其他设备正在接管，继续收听，可手动重试 |
+| `local_override` | 电脑用户调整了输出，继续收听 |
+| `reclaimed` | 电脑已收回接管，继续收听 |
+| `unsupported` | 当前输出或旧主机不支持接管，继续收听，不显示可用的接管开关 |
+
+首次未获准时可先收到 `connected`（实际模式 `listen`），再收到带原因的 `mode_changed`。旧主机只收到无参数订阅，向旧主机请求接管时由核心报告 `listen`、`takeover_supported:false` 和 `unsupported`。正常只收听旧主机时 `reason` 为 null。未知模式、额外字段返回 `invalid_request`。声音句柄不接受窗口命令，也没有远程收回命令。
+
+- 前台短暂断网或五秒无帧和心跳时，重试间隔从 300 毫秒递增到三秒。核心会在重连时重新协商，仍请求接管时尝试恢复。主机拒绝、让出或收回后，重连时只收听，界面不得自动重发接管。终止事件的 `code` 可为空，也可能是 `invalid_audio`、`unsupported_capability` 或 `unpaired_device` 等。
+- `onAudioFrame` 交付 1920 字节 PCM（48 kHz、左右交错、16 位有符号小端、每声道 480 个样本）。立即移交给有界播放队列，禁止记录声音。核心负责确认音频帧。
+- 停止、应用转入后台、撤销配对、退出或收到终止事件后，在 IO 线程调用 `nativeClose(audioHandle)`。关闭会中断握手、重试和接收，断开音频流并等待音频线程释放回调。不要在回调中等待关闭。切到 `listen` 仍在播放，只有关闭才停止。
 
 ## 会话和回调
 

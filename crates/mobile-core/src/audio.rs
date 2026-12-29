@@ -1,10 +1,11 @@
 //! A device subscription has its own authenticated RWP stream and playout
 //! clock. Neither Opus nor a Java callback runs on a video/QUIC worker.
-use crate::{wire, MobileClient};
+use crate::{wire, AudioMode, MobileClient};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use paneferry_audio::{Decoder, MAX_PACKET, RATE, SAMPLES};
 use paneferry_network::{framing::LocalMessage, service::Service};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
@@ -13,7 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::oneshot,
+    sync::{oneshot, watch},
     time::{sleep, sleep_until, timeout, timeout_at, Instant},
 };
 
@@ -30,7 +31,32 @@ pub trait AudioCallback: Send + Sync + 'static {
     fn on_audio_frame(&self, pcm: &[u8]);
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenAudio {
+    peer_id: String,
+    mode: AudioMode,
+}
+
+impl OpenAudio {
+    fn parse(input: String) -> Result<Self> {
+        let request = if input.trim_start().starts_with('{') {
+            serde_json::from_str(&input)
+                .ok()
+                .context("invalid_request")?
+        } else {
+            Self {
+                peer_id: input,
+                mode: AudioMode::Listen,
+            }
+        };
+        crate::check_peer(&request.peer_id)?;
+        Ok(request)
+    }
+}
+
 struct Worker {
+    mode: watch::Sender<AudioMode>,
     stop: oneshot::Sender<()>,
     thread: thread::JoinHandle<()>,
 }
@@ -38,6 +64,17 @@ struct Worker {
 pub struct AudioSession(Mutex<Option<Worker>>);
 
 impl AudioSession {
+    /// Enqueue the latest intent. The host, via mobile.audio, decides the actual mode.
+    pub fn set_audio_mode(&self, mode: AudioMode) -> Result<()> {
+        let worker = self.0.lock().unwrap();
+        worker
+            .as_ref()
+            .context("session_inactive")?
+            .mode
+            .send(mode)
+            .map_err(|_| anyhow::anyhow!("session_inactive"))
+    }
+
     pub fn close(&self) {
         let worker = self.0.lock().unwrap().take();
         if let Some(worker) = worker {
@@ -62,7 +99,8 @@ impl MobileClient {
         peer: String,
         callbacks: Arc<dyn AudioCallback>,
     ) -> Result<Arc<AudioSession>> {
-        crate::check_peer(&peer)?;
+        let request = OpenAudio::parse(peer)?;
+        let (mode, changes) = watch::channel(request.mode);
         let runtime = self.runtime.clone();
         let service = self.service.clone();
         let (stop, stopped) = oneshot::channel();
@@ -73,7 +111,7 @@ impl MobileClient {
                     let code = tokio::select! {
                         biased;
                         _ = stopped => None,
-                        code = drive(&service, &peer, &*callbacks) => Some(code),
+                        code = drive(&service, &request.peer_id, &*callbacks, changes) => Some(code),
                     };
                     callbacks
                         .on_event(&json!({"type":"mobile.audio","state":"stopped","code":code}));
@@ -82,19 +120,85 @@ impl MobileClient {
             .context("audio_unavailable")?;
         Ok(Arc::new(AudioSession(Mutex::new(Some(Worker {
             stop,
+            mode,
             thread,
         })))))
     }
 }
 
-async fn subscribe(service: &Arc<Service>, peer: &str) -> Result<wire::Link> {
+struct Subscription {
+    link: wire::Link,
+    mode: AudioMode,
+    supported: bool,
+}
+
+fn mode_field(value: &Value) -> Result<AudioMode> {
+    serde_json::from_value(value.clone())
+        .ok()
+        .context("invalid_audio")
+}
+
+async fn subscribe(
+    service: &Arc<Service>,
+    peer: &str,
+    requested: AudioMode,
+) -> Result<Subscription> {
     let link = wire::Link::hello(service, peer).await?;
     ensure!(link.caps.system_audio(), "unsupported_capability");
-    let format = link
-        .rpc(json!({"type":"audio.subscribe"}), "audio.format")
-        .await?;
+    let mut request = json!({"type":"audio.subscribe"});
+    // Legacy publishers reject unknown fields, including an explicit listen.
+    if link.caps.audio_takeover() {
+        request["mode"] = json!(requested);
+    }
+    let format = link.rpc(request, "audio.format").await?;
     validate_format(&format)?;
-    Ok(link)
+    let mode = format
+        .get("mode")
+        .map(mode_field)
+        .transpose()?
+        .unwrap_or_default();
+    let supported = match format.get("takeover_supported") {
+        Some(value) => value.as_bool().context("invalid_audio")? && link.caps.audio_takeover(),
+        None => false,
+    };
+    ensure!(
+        mode == AudioMode::Listen || (supported && requested == mode),
+        "invalid_audio"
+    );
+    Ok(Subscription {
+        link,
+        mode,
+        supported,
+    })
+}
+
+fn notify(
+    sink: &dyn AudioCallback,
+    state: &str,
+    mode: AudioMode,
+    supported: bool,
+    reason: Option<&str>,
+) {
+    sink.on_event(&json!({"type":"mobile.audio","state":state,"mode":mode,
+                          "takeover_supported":supported,"reason":reason}));
+}
+
+fn parse_state(value: &Value) -> Result<(AudioMode, Option<&str>)> {
+    let mode = mode_field(&value["mode"])?;
+    let reason = match value.get("reason") {
+        Some(Value::Null) => None,
+        Some(Value::String(s))
+            if mode == AudioMode::Listen
+                && matches!(
+                    s.as_str(),
+                    "busy" | "unsupported" | "local_override" | "reclaimed"
+                ) =>
+        {
+            Some(s.as_str())
+        }
+        _ => bail!("invalid_audio"),
+    };
+    Ok((mode, reason))
 }
 
 fn validate_format(format: &Value) -> Result<()> {
@@ -108,17 +212,35 @@ fn validate_format(format: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn drive(service: &Arc<Service>, peer: &str, sink: &dyn AudioCallback) -> String {
+async fn drive(
+    service: &Arc<Service>,
+    peer: &str,
+    sink: &dyn AudioCallback,
+    mut changes: watch::Receiver<AudioMode>,
+) -> String {
+    let mut desired = *changes.borrow_and_update();
     let mut retrying = false;
     let mut delay = Duration::from_millis(300);
     loop {
-        let result = match timeout(IDLE, subscribe(service, peer)).await {
-            Ok(Ok(link)) => {
+        if changes.has_changed().unwrap_or(false) {
+            desired = *changes.borrow_and_update();
+        }
+        let result = match timeout(IDLE, subscribe(service, peer, desired)).await {
+            Ok(Ok(subscription)) => {
                 let state = if retrying { "reconnected" } else { "connected" };
-                sink.on_event(&json!({"type":"mobile.audio","state":state}));
+                let legacy_denied =
+                    desired == AudioMode::Takeover && !subscription.link.caps.audio_takeover();
+                desired = subscription.mode;
+                notify(
+                    sink,
+                    state,
+                    desired,
+                    subscription.supported,
+                    legacy_denied.then_some("unsupported"),
+                );
                 retrying = false;
                 delay = Duration::from_millis(300);
-                receive(link, sink).await
+                receive(subscription, sink, &mut changes, &mut desired).await
             }
             Ok(Err(error)) => Err(error),
             Err(_) => Err(anyhow::anyhow!("connection_failed")),
@@ -138,7 +260,17 @@ async fn drive(service: &Arc<Service>, peer: &str, sink: &dyn AudioCallback) -> 
     }
 }
 
-async fn receive(link: wire::Link, sink: &dyn AudioCallback) -> Result<()> {
+async fn receive(
+    subscription: Subscription,
+    sink: &dyn AudioCallback,
+    changes: &mut watch::Receiver<AudioMode>,
+    desired: &mut AudioMode,
+) -> Result<()> {
+    let Subscription {
+        link,
+        mut supported,
+        ..
+    } = subscription;
     let mut stream = Playout::new()?;
     let mut deadline = Instant::now() + IDLE;
     loop {
@@ -147,6 +279,20 @@ async fn receive(link: wire::Link, sink: &dyn AudioCallback) -> Result<()> {
             _ = sleep_until(stream.next), if !stream.queue.is_empty() => {
                 if let Some(pcm) = stream.pop(Instant::now()) {
                     sink.on_audio_frame(&pcm);
+                }
+                continue;
+            }
+            changed = changes.changed() => {
+                changed.context("session_inactive")?;
+                let mode = *changes.borrow_and_update();
+                if link.caps.audio_takeover() {
+                    *desired = mode;
+                    let command = json!({"version":1, "type":"audio.mode", "mode":mode});
+                    timeout(Duration::from_millis(500), link.channel.send(&command)).await??;
+                } else {
+                    *desired = AudioMode::Listen;
+                    notify(sink, "mode_changed", *desired, false,
+                           (mode == AudioMode::Takeover).then_some("unsupported"));
                 }
                 continue;
             }
@@ -160,6 +306,20 @@ async fn receive(link: wire::Link, sink: &dyn AudioCallback) -> Result<()> {
         match value["type"].as_str() {
             Some("audio.heartbeat") => continue,
             Some("error") => bail!("{}", wire::code(&value)),
+            Some("audio.state") if link.caps.audio_takeover() => {
+                let (mode, reason) = parse_state(&value)?;
+                // Only forced downgrades cancel intent. A successful response can
+                // belong to a previous tap while a newer request is in flight.
+                if reason.is_some() {
+                    *desired = AudioMode::Listen;
+                }
+                if mode == AudioMode::Takeover {
+                    supported = true;
+                } else if reason == Some("unsupported") {
+                    supported = false;
+                }
+                notify(sink, "mode_changed", mode, supported, reason);
+            }
             Some("audio.frame") => {
                 let sequence = stream.push(&value, Instant::now())?;
                 // Return credit even for late frames. Never wait for playback.

@@ -4,6 +4,7 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.LinkedBlockingQueue;
 
 // Run only via the host-jni loopback test. The invitation is read from an
 // anonymous pipe, never from the process arguments or the environment.
@@ -18,12 +19,24 @@ public final class NativeBridge {
 
     static final class AudioSink {
         final CountDownLatch pcm = new CountDownLatch(1);
+        final CountDownLatch continuous = new CountDownLatch(2);
+        final LinkedBlockingQueue<String> modes = new LinkedBlockingQueue<>();
+
+        void expect(String state, String mode, boolean supported, String reason) throws Exception {
+            String event = modes.poll(5, TimeUnit.SECONDS);
+            if (event == null || !event.contains("\"state\":\"" + state + "\"")
+                    || !event.contains("\"mode\":\"" + mode + "\"")
+                    || !event.contains("\"takeover_supported\":" + supported)
+                    || !event.contains("\"reason\":" + (reason == null ? "null" : "\"" + reason + "\"")))
+                throw new AssertionError("unexpected audio mode " + event);
+        }
         final CountDownLatch recovered = new CountDownLatch(1);
         final CountDownLatch closed = new CountDownLatch(1);
         boolean connected, interrupted;
 
         public void onEvent(String event) {
             if (!event.contains("\"type\":\"mobile.audio\"")) return;
+            if (event.contains("\"mode\":")) modes.add(event);
             if (event.contains("\"state\":\"connected\"")) connected = true;
             if (event.contains("\"state\":\"reconnecting\"")) interrupted = true;
             if (interrupted && event.contains("\"state\":\"reconnected\"")) recovered.countDown();
@@ -36,6 +49,7 @@ public final class NativeBridge {
                 short value = (short)((samples[i] & 255) | (samples[i + 1] << 8));
                 if (Math.abs(value) > 1024) {
                     pcm.countDown();
+                    continuous.countDown();
                     return;
                 }
             }
@@ -45,6 +59,7 @@ public final class NativeBridge {
     private volatile long session;
     private final CountDownLatch frames = new CountDownLatch(64);
     private final CountDownLatch stopped = new CountDownLatch(3);
+    private final CountDownLatch takeover = new CountDownLatch(1);
     private final CountDownLatch adaptive = new CountDownLatch(1);
     private final CountDownLatch paused = new CountDownLatch(1);
     private final CountDownLatch retina = new CountDownLatch(1);
@@ -54,6 +69,8 @@ public final class NativeBridge {
 
     public void onEvent(String event) {
         if (event.contains("\"state\":\"stopped\"")) stopped.countDown();
+        if (event.contains("\"type\":\"mobile.state\"") && event.contains("\"audio_takeover\":true"))
+            takeover.countDown();
         if (event.contains("\"state\":\"connected\"") && event.contains("\"concurrent_window\":true")
                 && event.contains("\"launch_mode\":\"isolated\"")) isolated.countDown();
         if (event.contains("\"state\":\"stopped\"") && event.contains("\"code\":\"session_exited\""))
@@ -105,18 +122,47 @@ public final class NativeBridge {
         if (!b.nativeClient(client, catalog).contains("\"concurrent_window\":true"))
             throw new AssertionError("concurrent window catalog");
         String audioCatalog = catalog.replace("list_remote_overview", "list_remote");
-        if (!b.nativeClient(client, audioCatalog).contains("\"system_audio\":true") ||
-                !b.nativeClient(client, audioCatalog.replace(args[2], args[3])).contains("\"system_audio\":false"))
+        String modern = b.nativeClient(client, audioCatalog);
+        String old = b.nativeClient(client, audioCatalog.replace(args[2], args[3]));
+        if (!modern.contains("\"system_audio\":true") || !modern.contains("\"audio_takeover\":true")
+                || !old.contains("\"system_audio\":true") || !old.contains("\"audio_takeover\":false"))
             throw new AssertionError("audio capability");
+        String take = "{\"op\":\"set_audio_mode\",\"mode\":\"takeover\"}";
+        String listen = take.replace("takeover", "listen");
+        AudioSink oldSound = new AudioSink();
+        long oldAudio = b.nativeOpenAudio(client, args[3], oldSound);
+        oldSound.expect("connected", "listen", false, null);
+        if (!oldSound.pcm.await(5, TimeUnit.SECONDS)) throw new AssertionError("legacy PCM");
+        b.nativeCommand(oldAudio, take);
+        oldSound.expect("mode_changed", "listen", false, "unsupported");
+        b.nativeClose(oldAudio);
+
         AudioSink sound = new AudioSink();
-        long audio = b.nativeOpenAudio(client, args[2], sound);
+        String options = "{\"peer_id\":\"" + args[2] + "\",\"mode\":\"takeover\"}";
+        long audio = b.nativeOpenAudio(client, options, sound);
+        sound.expect("connected", "takeover", true, null);
         if (!sound.pcm.await(5, TimeUnit.SECONDS)) throw new AssertionError("PCM callback");
+        b.expectRejected(audio, take.replace("takeover", "unknown"), "invalid_request");
+        if (!"{}".equals(b.nativeCommand(audio, listen))) throw new AssertionError("listen command");
+        sound.expect("mode_changed", "listen", true, null);
+        b.nativeCommand(audio, take);
+        sound.expect("mode_changed", "takeover", true, null);
+        if (!sound.continuous.await(5, TimeUnit.SECONDS)) throw new AssertionError("PCM after switch");
+        sound.expect("mode_changed", "listen", true, "local_override");
+        b.nativeCommand(audio, take);
+        sound.expect("mode_changed", "listen", true, "busy");
+        b.nativeCommand(audio, take);
+        sound.expect("mode_changed", "takeover", true, null);
+        sound.expect("mode_changed", "listen", true, "reclaimed");
         String open = "{\"peer_id\":\"" + args[2]
             + "\",\"target\":{\"type\":\"resume_session\",\"session_id\":\"existing\"}}";
         b.session = b.nativeOpenWindow(client, open, b);
         String focus = "{\"op\":\"focus_window\",\"window_id\":1}";
         b.expectRejected(audio, focus, "invalid_handle");
         if (!sound.recovered.await(5, TimeUnit.SECONDS)) throw new AssertionError("audio recovery");
+        sound.expect("reconnected", "listen", true, null);
+        if (!b.takeover.await(5, TimeUnit.SECONDS)) throw new AssertionError("mobile.state takeover");
+        b.expectRejected(b.session, take, "invalid_handle");
         b.nativeClose(audio);
         b.nativeClose(audio);
         if (sound.closed.getCount() != 0) throw new AssertionError("audio still running");

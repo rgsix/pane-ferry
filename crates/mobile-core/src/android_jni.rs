@@ -206,6 +206,9 @@ enum ClientRequest {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    SetAudioMode {
+        mode: crate::AudioMode,
+    },
     SendPointer {
         window_id: u32,
         x: i32,
@@ -265,6 +268,13 @@ fn explicit_window_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<
 fn command(key: jlong, request: Command) -> Result<Value> {
     use Command::*;
     let session = resource(key)?;
+    if let Resource::Audio(audio) = session {
+        let SetAudioMode { mode } = request else {
+            anyhow::bail!("invalid_handle");
+        };
+        audio.set_audio_mode(mode)?;
+        return Ok(json!({}));
+    }
     if let Resource::Display(display) = session {
         match request {
             AckFrame { frame_id } => display.ack_frame(frame_id)?,
@@ -283,6 +293,7 @@ fn command(key: jlong, request: Command) -> Result<Value> {
         anyhow::bail!("invalid_handle")
     };
     match request {
+        SetAudioMode { .. } => anyhow::bail!("invalid_handle"),
         SendPointer {
             window_id,
             x,

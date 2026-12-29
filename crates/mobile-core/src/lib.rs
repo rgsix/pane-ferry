@@ -20,7 +20,7 @@ use tokio::runtime::{Builder, Handle, Runtime};
 pub use audio::{AudioCallback, AudioSession};
 pub use control::{DisplayExtensionSession, WindowSession};
 pub use paneferry_network::discovery::DiscoveredPeer;
-pub use paneferry_protocol::LaunchMode;
+pub use paneferry_protocol::{AudioMode, LaunchMode};
 pub use session::SessionCallback as DisplayCallback;
 pub use session::{OpenWindowRequest, SessionCallback, WindowTarget};
 pub use wire::{ExtensionStatus, RemoteOverview};

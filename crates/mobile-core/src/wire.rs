@@ -21,6 +21,7 @@ pub(crate) fn receiver_reply(query: ReceiverQuery, id: &str, name: &str) -> Valu
         ReceiverQuery::NodeInfo => json!({
             "version":1, "type":"node.info", "device_id":id, "name":name, "platform":"android",
             "publishing_supported":false, "receiving_supported":true, "sharing_enabled":false,
+            "audio_takeover_active":false, "audio_takeover_supported":false,
             "display_extension_source":false, "display_extension_receive":true, "session_count":0
         }),
         ReceiverQuery::DisplayExtension => json!({
@@ -33,6 +34,7 @@ pub(crate) fn receiver_reply(query: ReceiverQuery, id: &str, name: &str) -> Valu
 pub struct RemoteOverview {
     pub apps: Vec<Value>,
     pub system_audio: bool,
+    pub audio_takeover: bool,
     pub windows: Vec<Value>,
     pub concurrent_window: bool,
     pub desktops: Vec<Value>,
@@ -81,6 +83,10 @@ impl Capabilities {
 
     pub fn system_audio(&self) -> bool {
         self.has(paneferry_audio::CAPABILITY)
+    }
+
+    pub fn audio_takeover(&self) -> bool {
+        self.system_audio() && self.has(paneferry_audio::TAKEOVER_CAPABILITY)
     }
 
     fn supports(&self, request: &str) -> bool {
@@ -246,6 +252,7 @@ pub(crate) struct Listing {
     pub items: Vec<Value>,
     pub concurrent_window: bool,
     pub system_audio: bool,
+    pub audio_takeover: bool,
 }
 
 impl Listing {
@@ -261,6 +268,7 @@ pub(crate) async fn list(service: &Arc<Service>, peer: &str, request: &str) -> R
             items: Vec::new(),
             concurrent_window: link.caps.concurrent_window(),
             system_audio: link.caps.system_audio(),
+            audio_takeover: link.caps.audio_takeover(),
         });
     };
     sanitize_list(reply, request, &link.caps)
@@ -349,6 +357,7 @@ fn sanitize_list(mut reply: Value, request: &str, caps: &Capabilities) -> Result
         items: std::mem::take(items),
         concurrent_window,
         system_audio,
+        audio_takeover: caps.audio_takeover(),
     })
 }
 
@@ -380,6 +389,7 @@ pub(crate) async fn overview(service: &Arc<Service>, peer: &str) -> Result<Remot
     Ok(RemoteOverview {
         apps: apps.items,
         system_audio: apps.system_audio,
+        audio_takeover: apps.audio_takeover,
         windows: windows.items,
         concurrent_window: windows.concurrent_window,
         desktops: desktops.items,
