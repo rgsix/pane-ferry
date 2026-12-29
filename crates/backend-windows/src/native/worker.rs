@@ -162,6 +162,12 @@ impl WindowSystem for PublishingDesktop {
         }
         self.control.geometry(target)
     }
+    fn placement(&mut self, target: &Target) -> Result<crate::Placement> {
+        self.control.placement(target)
+    }
+    fn place(&mut self, target: &Target, rect: crate::Rect) -> Result<()> {
+        self.control.place(target, rect)
+    }
     fn attach(&mut self, target: &Target, fps: u32) -> Result<()> {
         self.detach();
         self.worker = Some(Worker::new(target, fps, self.color)?);

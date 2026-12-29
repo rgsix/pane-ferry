@@ -71,6 +71,15 @@ pub enum Request {
         window_id: u32,
         width: u32,
         height: u32,
+        #[serde(default)]
+        adaptive: bool,
+        #[serde(default)]
+        force: bool,
+    },
+    #[serde(rename = "window.restore")]
+    Restore {
+        #[serde(default, deserialize_with = "present_window")]
+        window_id: Option<u32>,
     },
     #[serde(rename = "input.pointer")]
     Pointer {
@@ -95,6 +104,10 @@ pub enum Request {
     #[serde(rename = "input.text.commit")]
     Text { window_id: u32, text: String },
 }
+fn present_window<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(de).map(Some)
+}
+
 fn fps() -> u32 {
     30
 }
@@ -132,6 +145,18 @@ pub fn parse(mut value: Value) -> Result<Request> {
         ensure!(fields.len() == 1, "invalid_request");
     }
     let request = serde_json::from_value(value).map_err(|_| anyhow::anyhow!("invalid_request"))?;
+    if let Request::Resize {
+        width,
+        height,
+        adaptive,
+        force,
+        ..
+    } = &request
+    {
+        ensure!(!force || *adaptive, "invalid_request");
+        paneferry_protocol::dimensions(*width, *height)
+            .map_err(|_| anyhow::anyhow!("invalid_request"))?;
+    }
     // The native GPU atlas shader currently publishes v1/v2 only. Do not
     // accept a newly parsed protocol enum without the corresponding shader.
     if let Request::Video { color, .. } = &request {
@@ -154,15 +179,6 @@ impl Request {
         Ok(match self {
             Self::Focus { window_id } => (window_id, Input::Focus),
             Self::Close { window_id } => (window_id, Input::Close),
-            Self::Resize {
-                window_id,
-                width,
-                height,
-            } => {
-                paneferry_protocol::dimensions(width, height)
-                    .map_err(|_| anyhow::anyhow!("invalid_request"))?;
-                (window_id, Input::Resize { width, height })
-            }
             Self::Pointer {
                 window_id,
                 x,
@@ -219,6 +235,40 @@ impl Request {
 mod tests {
     use super::*;
     use paneferry_backend_windows::color::ColorMode;
+    #[test]
+    fn adaptive_extensions_are_strict_and_do_not_broaden_null_to_all() {
+        use serde_json::json;
+        let resize =
+            json!({"type":"window.configure","version":1,"window_id":1,"width":640,"height":480});
+        assert!(matches!(
+            parse(resize.clone()).unwrap(),
+            Request::Resize {
+                adaptive: false,
+                force: false,
+                ..
+            }
+        ));
+        for key in ["adaptive", "force", "other"] {
+            for value in [json!(1), json!("true"), Value::Null] {
+                let mut bad = resize.clone();
+                bad[key] = value;
+                assert!(parse(bad).is_err());
+            }
+        }
+        let mut bad = resize;
+        bad["force"] = json!(true);
+        assert!(parse(bad).is_err());
+        for value in [
+            Value::Null,
+            json!(-1),
+            json!(1.0),
+            json!(true),
+            json!(4294967296_u64),
+        ] {
+            assert!(parse(json!({"version":1,"type":"window.restore","window_id":value})).is_err());
+        }
+        assert!(parse(json!({"version":1,"type":"window.restore","extra":true})).is_err());
+    }
     #[test]
     fn binary_enable_requires_the_exact_local_handshake() {
         let enable = serde_json::json!({"version":1,"type":"local.binary_frame.enable"});

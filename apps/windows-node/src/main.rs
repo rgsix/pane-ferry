@@ -85,7 +85,9 @@ async fn run() -> Result<()> {
                 let device = paneferry_core::node::device_id(&node)?;
                 let publisher = ipc::bind(&node.join("node.sock"))?;
                 let management = ipc::bind(&node.join("management.sock"))?;
-                let state = paneferry_windows::State::new(device.clone(), share);
+                let mut recovery = paneferry_backend_windows::PublishingDesktop::new()?;
+                let state =
+                    paneferry_windows::State::open(device.clone(), share, &node, &mut recovery)?;
                 let service = Service::new(Config {
                     state: network,
                     publisher: node.join("node.sock"),
@@ -101,16 +103,26 @@ async fn run() -> Result<()> {
                     ))
                 }
                 println!("PaneFerry Windows publisher running; sharing {}. Ctrl+C stops sharing and keeps applications open.",if share{"enabled"}else{"disabled"});
-                tokio::select! {
-                    result=service.run()=>result?,
-                    result=paneferry_windows::serve(publisher,state.clone(),false,factory,slots.clone())=>result?,
-                    result=paneferry_windows::serve(management,state.clone(),true,factory,slots.clone())=>result?,
-                    _=tokio::signal::ctrl_c()=>{
-                        state.lock().unwrap().stop();
-                        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), slots.clone().acquire_many_owned(16)).await;
-
-                    },
-                }
+                let result = tokio::select! {
+                    result=service.run()=>result,
+                    result=paneferry_windows::serve(publisher,state.clone(),false,factory,slots.clone())=>result,
+                    result=paneferry_windows::serve(management,state.clone(),true,factory,slots.clone())=>result,
+                    _=async {
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            paneferry_windows::State::recover(&state, &mut recovery, false);
+                        }
+                    }=>unreachable!(),
+                    _=tokio::signal::ctrl_c()=> Ok(()),
+                };
+                state.lock().unwrap().stop();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    slots.clone().acquire_many_owned(16),
+                )
+                .await;
+                paneferry_windows::State::recover(&state, &mut recovery, true);
+                result?;
                 // Services own no application process. Runtime shutdown cannot kill published apps.
                 drop(lock);
                 std::process::exit(0);

@@ -1,3 +1,4 @@
+mod adaptive;
 mod audio;
 mod request;
 mod video_flow;
@@ -14,7 +15,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncWrite, BufReader},
@@ -30,12 +31,29 @@ pub struct State {
     device_id: String,
     sharing: bool,
     stopping: watch::Sender<bool>,
+    adaptive: Arc<Mutex<adaptive::Windows>>,
     approved: HashMap<String, Target>,
     sessions: HashMap<String, Session>,
     requests: HashMap<String, (String, String)>,
     launch_attempts: HashMap<String, String>,
 }
 impl State {
+    pub fn open(
+        device_id: String,
+        sharing: bool,
+        directory: &std::path::Path,
+        system: &mut dyn WindowSystem,
+    ) -> Result<Arc<Mutex<Self>>> {
+        let mut windows = adaptive::Windows::open(directory)?;
+        windows.recover(system, Instant::now(), true);
+        let state = Self::new(device_id, sharing);
+        state.lock().unwrap().adaptive = Arc::new(Mutex::new(windows));
+        Ok(state)
+    }
+    pub fn recover(state: &Mutex<Self>, system: &mut dyn WindowSystem, all: bool) {
+        let windows = state.lock().unwrap().adaptive.clone();
+        windows.lock().unwrap().recover(system, Instant::now(), all);
+    }
     pub fn stop(&mut self) {
         self.sharing = false;
         self.stopping.send_replace(true);
@@ -45,6 +63,7 @@ impl State {
             device_id,
             sharing,
             stopping: watch::channel(false).0,
+            adaptive: Arc::default(),
             approved: HashMap::new(),
             sessions: HashMap::new(),
             requests: HashMap::new(),
@@ -115,20 +134,63 @@ struct Client {
     geometry: Option<Geometry>,
     revision: u64,
     video_epoch: u64,
+    adaptive_requested: bool,
+    detached: bool,
 }
 impl Drop for Client {
     fn drop(&mut self) {
         self.system.detach();
-        if let Some((id, _)) = &self.session {
-            if let Some(s) = self.state.lock().unwrap().sessions.get_mut(id) {
-                if s.controller == Some(self.id) {
-                    s.controller = None;
-                }
+        if let Some((id, target)) = &self.session {
+            let (windows, immediate) = {
+                let state = self.state.lock().unwrap();
+                let exited = !state.sessions.contains_key(id);
+                (
+                    state.adaptive.clone(),
+                    self.detached || exited || !state.sharing,
+                )
+            };
+            // Schedule before releasing the owner. A successful resume cancels
+            // the old deadline, and never inherits this connection's opt-in.
+            let now = Instant::now();
+            let mut windows = windows.lock().unwrap();
+            windows.disconnect(target, now, immediate);
+            if immediate {
+                windows.recover(self.system.as_mut(), now, false);
             }
+            drop(windows);
+            release_controller(&mut self.state.lock().unwrap(), id, self.id, false);
         }
     }
 }
 impl Client {
+    fn windows(&self) -> Arc<Mutex<adaptive::Windows>> {
+        self.state.lock().unwrap().adaptive.clone()
+    }
+
+    async fn adaptive_event<W: AsyncWrite + Unpin>(
+        &mut self,
+        write: &mut W,
+        status: adaptive::Status,
+    ) -> Result<()> {
+        if self.adaptive_requested {
+            self.send(
+                write,
+                json!({"type":"window.adaptive.state","window_id":1,"state":status}),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    fn app_target(&self) -> Result<Target> {
+        self.shared()?;
+        let (_, target) = self
+            .session
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("window_unavailable"))?;
+        ensure!(target.monitor.is_none(), "input_unsupported");
+        Ok(target.clone())
+    }
     fn shared(&self) -> Result<()> {
         ensure!(self.state.lock().unwrap().sharing, "sharing_disabled");
         Ok(())
@@ -235,6 +297,7 @@ impl Client {
             self.system.detach();
             bail!("session_expired");
         }
+        self.windows().lock().unwrap().resume(&target);
         self.session = Some((id.into(), target));
         self.revision = 1;
         Ok(())
@@ -256,6 +319,9 @@ impl Client {
             Request::Sharing { enabled } => {
                 ensure!(local, "invalid_request");
                 self.state.lock().unwrap().sharing = enabled;
+                if !enabled {
+                    State::recover(&self.state, self.system.as_mut(), true);
+                }
                 self.send(write, json!({"type":"sharing.changed","enabled":enabled}))
                     .await?;
             }
@@ -575,7 +641,59 @@ impl Client {
                 )
                 .await?;
             }
-            Request::Detach => return Ok(true),
+            Request::Resize {
+                window_id,
+                width,
+                height,
+                adaptive,
+                force,
+            } => {
+                let target = self.app_target()?;
+                ensure!(window_id == 1, "window_unavailable");
+                if adaptive {
+                    self.adaptive_requested = true;
+                    let status = self.windows().lock().unwrap().configure(
+                        self.system.as_mut(),
+                        &target,
+                        width,
+                        height,
+                        force,
+                    )?;
+                    self.adaptive_event(write, status).await?;
+                } else {
+                    self.system.input(
+                        &target,
+                        paneferry_backend_windows::Input::Resize { width, height },
+                    )?;
+                }
+            }
+            Request::Restore { window_id } => {
+                let target = self.app_target()?;
+                if window_id.is_none_or(|id| id == 1) {
+                    let status = self
+                        .windows()
+                        .lock()
+                        .unwrap()
+                        .restore(self.system.as_mut(), &target)?;
+                    if let Some(status) = status {
+                        self.adaptive_event(write, status).await?;
+                        if status == adaptive::Status::Restored {
+                            let geometry = self.system.geometry(&target)?;
+                            let revision = self.revision;
+                            self.publish_geometry(write, geometry).await?;
+                            if self.revision == revision {
+                                let mut value = self.metadata();
+                                value["type"] = json!("window.metadata");
+                                self.send(write, value).await?;
+                            }
+                        }
+                    }
+                }
+            }
+            Request::Detach => {
+                self.detached = true;
+                return Ok(true);
+            }
             other => {
                 self.shared()?;
                 let (window, input) = other.input()?;
@@ -722,6 +840,8 @@ fn public_error(error: &anyhow::Error) -> &'static str {
         "application_multiple_windows" => "application_multiple_windows",
         "invalid_request" => "invalid_request",
         "window_unavailable" => "window_unavailable",
+        "window_resize_failed" => "window_resize_failed",
+        "unsupported_fullscreen" => "unsupported_fullscreen",
         "input_unsupported" => "input_unsupported",
         "input_unavailable" => "input_unavailable",
         "input_focus_required" => "input_focus_required",
@@ -770,11 +890,13 @@ pub async fn client(
         geometry: None,
         revision: 0,
         video_epoch: 0,
+        adaptive_requested: false,
+        detached: false,
     };
     client.send(&mut write, json!({
         "type":"hello",
         "capabilities":[
-            LOCAL_BINARY_FRAME_CAPABILITY,"audio.system.opus.v1","native.h264",
+            LOCAL_BINARY_FRAME_CAPABILITY,paneferry_protocol::ADAPTIVE_WINDOW,"audio.system.opus.v1","native.h264",
             "video.color.444-atlas-v1","video.color.444-atlas-v2","video.keyframe",
             "video.qos","video.feedback.timing.v1","platform.windows","display.extension.receive.v1",
             "desktop.list","desktop.start","node.info","input.key.logical","input.text.commit",
@@ -805,6 +927,8 @@ pub async fn client(
     let mut input_burst = 0;
     let mut capture: Option<paneferry_backend_windows::FrameTask> = None;
     let mut capture_epoch = 0;
+    let mut maintenance = tokio::time::interval(Duration::from_millis(100));
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
@@ -828,6 +952,11 @@ pub async fn client(
                     Ok(request)=>client.handle(request,&mut write,local).await,Err(error)=>Err(error)
                 };
                 match result{Ok(true)=>return Ok(()),Ok(false)=>{},Err(error)=>{client.send(&mut write,json!({"type":"error","code":public_error(&error)})).await?;}}
+            },
+            _ = maintenance.tick(), if client.adaptive_requested => {
+                let target = client.app_target()?;
+                let change = client.windows().lock().unwrap().maintain(client.system.as_mut(), &target);
+                if let Some(status) = change { client.adaptive_event(&mut write, status).await?; }
             },
             result = async { capture.as_mut().unwrap().await }, if capture.is_some() => {
                 capture = None;
@@ -975,6 +1104,8 @@ mod geometry_tests {
             geometry: Some(geometry),
             revision: 1,
             video_epoch: 0,
+            adaptive_requested: false,
+            detached: false,
         };
         let mut streams = std::collections::HashSet::new();
         let mut layouts = std::collections::HashSet::new();
@@ -1162,6 +1293,8 @@ mod geometry_tests {
             geometry: Some(geometry),
             revision: 1,
             video_epoch: 0,
+            adaptive_requested: false,
+            detached: false,
         };
         (client, keyframes)
     }

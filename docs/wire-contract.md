@@ -50,11 +50,11 @@ display 为本地 X11 显示号，允许 0；原生 Wayland 使用 0 占位，�
 
 window.configure {window_id,width,height}；window.focus {window_id}；window.close.request {window_id}。
 
-Mac 和 Linux 发布端可在 hello 中声明 `window.adaptive.v1`。仅分窗口应用会话可用，固定画布、整桌面和副屏不适用。整桌面拒绝窗口调整和还原，返回 `input_unsupported`。未声明能力时，控制端只发送原有的 `window.configure`，省略扩展字段，不发送还原请求。GNOME 原生 Wayland 的自适应操作需要运行中的 v18 或更新桥接，旧桥接返回 `wayland_bridge_outdated`，保留原有普通调整。
+Mac、Linux 和 Windows 发布端可在 hello 中声明 `window.adaptive.v1`。仅分窗口应用会话可用，固定画布、整桌面和副屏不适用。整桌面拒绝窗口调整和还原，返回 `input_unsupported`。未声明能力时，控制端只发送原有的 `window.configure`，省略扩展字段，不发送还原请求。GNOME 原生 Wayland 的自适应操作需要运行中的 v18 或更新桥接，旧桥接返回 `wayland_bridge_outdated`，保留原有普通调整。
 
 - `{"version":1,"type":"window.configure","window_id":7,"width":900,"height":1440,"adaptive":true,"force":false}` 请求按渲染像素就地调整。两个新增字段均为可选布尔值，默认 false，拒绝未知字段。仅用户主动选择“重新适配”时，控制端才能随 `adaptive:true` 发送 `force:true`。普通调整不建立还原记录。
 - 首次自适应前，发布端先在本机保存原始位置、尺寸与进程和窗口身份，后续调整保留最初记录。以应用实际接受的几何为基准，本机移动或缩放超出容差时立即暂停，后续自动调整不得覆盖，直到主动重新适配或还原。原生全屏期间不调整窗口，即使带 force 也不退出全屏。
-- `{"version":1,"type":"window.restore","window_id":7}` 还原当前会话指定窗口，省略 window_id 还原本会话所有已适配窗口。显式 null 或非 u32 均无效。未适配过的窗口幂等成功。回读确认还原后移除记录，推送 `window.metadata`。Mac 主动断开和 Linux 控制租约释放时自动还原，Mac 意外断线保留 20 秒重连宽限。发布端重启只恢复身份仍匹配的窗口。还原不关闭应用。
+- `{"version":1,"type":"window.restore","window_id":7}` 还原当前会话指定窗口，省略 window_id 还原本会话所有已适配窗口。显式 null 或非 u32 均无效。未适配过的窗口幂等成功。回读确认还原后移除记录，推送 `window.metadata`。Mac、Windows 主动断开和 Linux 控制租约释放时自动还原，Mac、Windows 意外断线保留 20 秒重连宽限。发布端重启只恢复身份仍匹配的窗口。还原不关闭应用。
 - 仅在当前控制连接对当前会话发过 `adaptive:true` 后，发布端才可发送 `{"version":1,"type":"window.adaptive.state","session_id":"s","seq":9,"window_id":7,"state":"active"}`。state 仅取 `active`、`restored`、`paused_local`、`unsupported_fullscreen`。事件走有序控制流，seq 递增，几何与帧版本仍以窗口元数据为准。重连不继承上一控制连接的通知订阅。
 
 已下线的 `window.page-scale` 按未知请求处理。

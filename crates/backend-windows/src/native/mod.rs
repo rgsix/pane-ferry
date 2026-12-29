@@ -1,3 +1,4 @@
+mod adaptive;
 mod applications;
 mod blend;
 mod capture;
@@ -650,6 +651,12 @@ impl WindowSystem for Desktop {
             return scene.geometry();
         }
         window_geometry(target)
+    }
+    fn placement(&mut self, target: &Target) -> Result<crate::Placement> {
+        adaptive::placement(target)
+    }
+    fn place(&mut self, target: &Target, rect: crate::Rect) -> Result<()> {
+        adaptive::place(target, rect)
     }
     fn attach(&mut self, target: &Target, fps: u32) -> Result<()> {
         validate(target)?;

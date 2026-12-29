@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 pub mod color;
 pub mod input;
 pub mod metrics;
+mod placement;
+pub use placement::{Placement, Rect};
 #[cfg(windows)]
 mod native;
 #[cfg(any(windows, test))]
@@ -116,6 +118,14 @@ pub trait WindowSystem {
     }
     fn windows(&mut self) -> Result<Vec<Target>>;
     fn geometry(&mut self, target: &Target) -> Result<Geometry>;
+    /// Both methods must revalidate the local window and its process, even
+    /// during crash recovery without an attached capture worker.
+    fn placement(&mut self, _target: &Target) -> Result<Placement> {
+        anyhow::bail!("input_unsupported")
+    }
+    fn place(&mut self, _target: &Target, _rect: Rect) -> Result<()> {
+        anyhow::bail!("input_unsupported")
+    }
     fn attach(&mut self, target: &Target, fps: u32) -> Result<()>;
     fn set_video_color(&mut self, mode: color::ColorMode) -> Result<()> {
         anyhow::ensure!(

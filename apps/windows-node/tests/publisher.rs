@@ -1,7 +1,9 @@
 //! Actual QUIC and RWP state machine, with a synthetic desktop (no OS capture claim).
 use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use paneferry_backend_windows::{Application, Geometry, Input, Target, VideoFrame, WindowSystem};
+use paneferry_backend_windows::{
+    Application, Geometry, Input, Placement, Rect, Target, VideoFrame, WindowSystem,
+};
 use paneferry_network::{
     framing,
     service::{Config, Service},
@@ -26,6 +28,8 @@ struct Observed {
     attached: usize,
     detached: usize,
     dead: bool,
+    rect: Option<Rect>,
+    fullscreen: bool,
     fps: u32,
     launches: Vec<bool>,
     pending_once: bool,
@@ -109,6 +113,37 @@ impl WindowSystem for Fixture {
             height: 480,
             visible: true,
         })
+    }
+    fn placement(&mut self, t: &Target) -> Result<Placement> {
+        self.geometry(t)?;
+        let observed = self.observed.lock().unwrap();
+        let work = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        Ok(Placement {
+            outer: observed.rect.unwrap_or(Rect {
+                x: 40,
+                y: 60,
+                width: 1000,
+                height: 760,
+            }),
+            work,
+            monitor: Rect {
+                height: 1080,
+                ..work
+            },
+            scale: 1.,
+            border: (0, 0),
+            fullscreen: observed.fullscreen,
+        })
+    }
+    fn place(&mut self, t: &Target, rect: Rect) -> Result<()> {
+        self.geometry(t)?;
+        self.observed.lock().unwrap().rect = Some(rect);
+        Ok(())
     }
     fn attach(&mut self, t: &Target, fps: u32) -> Result<()> {
         self.geometry(t)?;
@@ -231,6 +266,7 @@ async fn handshake(
     assert_eq!(hello["seq"], 1);
     let caps = hello["capabilities"].as_array().unwrap();
     assert!(caps.contains(&json!("input.key.logical")));
+    assert!(caps.contains(&json!("window.adaptive.v1")));
     assert_eq!(
         caps.iter()
             .filter(|cap| **cap == LOCAL_BINARY_FRAME_CAPABILITY)
@@ -704,7 +740,12 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
     .await;
     assert_eq!(
         read(&mut desktop_read, "error").await["code"],
-        "desktop_geometry_fixed"
+        "input_unsupported"
+    );
+    send(&mut desktop_write, json!({"type":"window.restore"})).await;
+    assert_eq!(
+        read(&mut desktop_read, "error").await["code"],
+        "input_unsupported"
     );
     send(&mut desktop_write, json!({"type":"session.list"})).await;
     let sessions = read(&mut desktop_read, "session.list").await;
@@ -742,4 +783,104 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
     worker.abort();
     source_task.abort();
     receiver_task.abort();
+}
+
+#[tokio::test]
+async fn adaptive_notifications_are_opt_in_per_pipe_and_restore_is_session_scoped() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("adaptive.sock");
+    let listener = ipc::bind(&path).unwrap();
+    let state = paneferry_windows::State::new("fixture".into(), true);
+    let observed = Arc::new(Mutex::new(Observed::default()));
+    let mut session = Value::Null;
+    for first in [true, false] {
+        let (viewer, publisher) = tokio::join!(LocalStream::connect(&path), listener.accept());
+        let system = Box::new(Fixture {
+            observed: observed.clone(),
+            attached: false,
+            next: 0,
+            frames: vec![],
+        });
+        let publish = paneferry_windows::client(publisher.unwrap().0, state.clone(), false, system);
+        let receive = async {
+            let (mut rd, mut wr) = handshake(viewer.unwrap()).await;
+            send(&mut wr, json!({"type":"video.enable","codec":"h264"})).await;
+            read(&mut rd, "video.ready").await;
+            if first {
+                send(&mut wr, json!({"type":"window.list"})).await;
+                let id = read(&mut rd, "window.list").await["windows"][0]["id"].clone();
+                send(&mut wr,json!({"type":"app.launch","app_id":id,"request_id":"adaptive-test","backend":"native"})).await;
+                session = read(&mut rd, "session.started").await["session_id"].clone();
+                read(&mut rd, "window.created").await;
+            } else {
+                send(
+                    &mut wr,
+                    json!({"type":"session.resume","session_id":session}),
+                )
+                .await;
+                read(&mut rd, "session.snapshot").await;
+                // This connection never opted in. The first reply must be
+                // ordinary metadata even if the old controller was subscribed.
+                send(&mut wr, json!({"type":"window.restore"})).await;
+                assert_eq!(read_value(&mut rd).await["type"], "window.metadata");
+                send(
+                    &mut wr,
+                    json!({"type":"window.configure","window_id":1,"width":600,"height":800}),
+                )
+                .await;
+                send(&mut wr, json!({"type":"window.restore"})).await;
+                send(&mut wr, json!({"type":"session.list"})).await;
+                assert_eq!(read_value(&mut rd).await["type"], "session.list");
+                send(&mut wr, json!({"type":"session.detach"})).await;
+                return Some((rd, wr));
+            }
+            let mut configure = json!({"type":"window.configure","window_id":1,"width":600,"height":800,"adaptive":true});
+            observed.lock().unwrap().fullscreen = true;
+            send(&mut wr, configure.clone()).await;
+            assert_eq!(read_value(&mut rd).await["state"], "unsupported_fullscreen");
+            observed.lock().unwrap().fullscreen = false;
+            send(&mut wr, configure.clone()).await;
+            let active = read_value(&mut rd).await;
+            assert_eq!(active["type"], "window.adaptive.state");
+            assert_eq!(active["session_id"], session);
+            assert_eq!(active["window_id"], 1);
+            assert_eq!(active["state"], "active");
+            observed.lock().unwrap().rect.as_mut().unwrap().x += 60;
+            let paused = read_value(&mut rd).await;
+            assert_eq!(paused["state"], "paused_local");
+            assert!(paused["seq"].as_u64() > active["seq"].as_u64());
+            send(&mut wr, configure.clone()).await;
+            assert_eq!(read_value(&mut rd).await["state"], "paused_local");
+            configure["force"] = json!(true);
+            send(&mut wr, configure.clone()).await;
+            assert_eq!(read_value(&mut rd).await["state"], "active");
+            for request in [
+                json!({"type":"window.restore","window_id":1}),
+                json!({"type":"window.restore"}),
+            ] {
+                send(&mut wr, request).await;
+                assert_eq!(read_value(&mut rd).await["state"], "restored");
+                assert_eq!(read_value(&mut rd).await["type"], "window.metadata");
+                assert_eq!(observed.lock().unwrap().rect.unwrap().width, 1000);
+                send(&mut wr, configure.clone()).await;
+                assert_eq!(read_value(&mut rd).await["state"], "active");
+            }
+            None // abrupt disconnect leaves the geometry in place for resume
+        };
+        let (result, _viewer) = timeout_pair(publish, receive).await;
+        assert_eq!(result.is_err(), first);
+        assert_eq!(
+            observed.lock().unwrap().rect.unwrap().width,
+            if first { 600 } else { 1000 }
+        );
+    }
+}
+
+async fn timeout_pair<A: std::future::Future, B: std::future::Future>(
+    a: A,
+    b: B,
+) -> (A::Output, B::Output) {
+    tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(a, b) })
+        .await
+        .unwrap()
 }
