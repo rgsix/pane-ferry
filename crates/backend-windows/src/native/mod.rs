@@ -6,6 +6,7 @@ mod composition;
 mod extension_display;
 mod gpu;
 mod icons;
+mod isolation;
 mod monitor;
 mod scene;
 mod video;
@@ -908,7 +909,7 @@ impl WindowSystem for Desktop {
         } else {
             (target.clone(), input)
         };
-        self.input_one(&routed.0, routed.1)
+        self.input_one(&routed.0, routed.1, true)
     }
     fn detach(&mut self) {
         self.timer = None;
@@ -980,7 +981,7 @@ fn mouse_button(button: u8, pressed: bool) -> Result<()> {
 }
 
 impl Desktop {
-    fn input_one(&mut self, target: &Target, input: Input) -> Result<()> {
+    fn input_one(&mut self, target: &Target, input: Input, may_activate: bool) -> Result<()> {
         validate(target)?;
         if target.monitor.is_some() {
             ensure!(!matches!(input, Input::Close), "desktop_close_unavailable");
@@ -998,7 +999,11 @@ impl Desktop {
         if matches!(input, Input::Focus) {
             // Focusing the receiver prepares its source for a subsequent click.
             // A denied programmatic activation is not a failed user click/key.
-            return self.prepare_focus(target);
+            return if may_activate {
+                self.prepare_focus(target)
+            } else {
+                Ok(())
+            };
         }
         // Key/button release must not steal focus; all new input must target this window.
         let releasing = matches!(
@@ -1012,7 +1017,9 @@ impl Desktop {
         );
         if !releasing && !matches!(input, Input::Resize { .. } | Input::Close) {
             ensure!(window_geometry(target)?.visible, "window_unavailable");
-            if matches!(
+            if !may_activate {
+                ensure!(self.input_foreground(target), "input_focus_required");
+            } else if matches!(
                 input,
                 Input::Pointer {
                     button: 1..=3,
@@ -1130,6 +1137,10 @@ impl Desktop {
                         )));
                         }
                     }
+                    ensure!(
+                        may_activate || self.input_foreground(target),
+                        "input_focus_required"
+                    );
                     SetCursorPos(rect.left + x, rect.top + y)?;
                 }
                 if button != 0 {

@@ -183,3 +183,69 @@ fn click_activates_background_fixture_then_accepts_unicode_text() -> Result<()> 
     desktop.detach(); // Also release a down button if an earlier assertion failed.
     input_result
 }
+
+#[test]
+#[ignore = "run windows-input.ps1 in the background with PANEFERRY_INPUT_FIXTURE_PID and PANEFERRY_INPUT_FIXTURE_RESULT"]
+fn isolated_input_preserves_foreground_and_cursor() -> Result<()> {
+    let pid: u32 = std::env::var("PANEFERRY_INPUT_FIXTURE_PID")?.parse()?;
+    let result_path = std::env::var("PANEFERRY_INPUT_FIXTURE_RESULT")?;
+    let _runtime = CaptureRuntime::new()?;
+    let mut desktop = paneferry_backend_windows::PublishingDesktop::new()?;
+    let target = desktop
+        .windows()?
+        .into_iter()
+        .find(|w| w.pid == pid && w.name == "PaneFerry input verification")
+        .context("dedicated fixture missing")?;
+    desktop.attach(&target, 30)?;
+    let window = HWND(target.handle as *mut _);
+    let mut before = POINT::default();
+    let mut child = RECT::default();
+    let mut frame = RECT::default();
+    let foreground = unsafe {
+        GetCursorPos(&mut before)?;
+        GetWindowRect(GetWindow(window, GW_CHILD)?, &mut child)?;
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut frame as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )?;
+        GetForegroundWindow()
+    };
+    ensure!(foreground != window, "fixture must be in background");
+    desktop.isolated_input(&target, Input::Focus, false)?;
+    for pressed in [true, false] {
+        desktop.isolated_input(
+            &target,
+            Input::Pointer {
+                x: (child.left + child.right) / 2 - frame.left,
+                y: (child.top + child.bottom) / 2 - frame.top,
+                button: 1,
+                pressed,
+            },
+            false,
+        )?;
+    }
+    desktop.isolated_input(&target, Input::Text("隔离输入".into()), false)?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !std::fs::read_to_string(&result_path)
+        .unwrap_or_default()
+        .contains("隔离输入")
+    {
+        ensure!(
+            Instant::now() < deadline,
+            "background text was not delivered"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let mut after = POINT::default();
+    unsafe {
+        GetCursorPos(&mut after)?;
+        ensure!(
+            GetForegroundWindow() == foreground && after == before,
+            "background input disturbed local user"
+        );
+    }
+    desktop.detach();
+    Ok(())
+}

@@ -167,6 +167,14 @@ pub trait WindowSystem {
     fn place(&mut self, _target: &Target, _rect: Rect) -> Result<()> {
         anyhow::bail!("input_unsupported")
     }
+    /// Cross-monitor moves are reserved for a server-selected isolation or recovery output.
+    fn move_to(&mut self, target: &Target, output: &extension::Output, rect: Rect) -> Result<()> {
+        self.place(target, rect.bounded(output.work))
+    }
+    fn isolated_input(&mut self, _target: &Target, _input: Input, _activate: bool) -> Result<()> {
+        anyhow::bail!("input_unsupported")
+    }
+    fn yield_if_unfocused(&mut self) {}
     fn attach(&mut self, target: &Target, fps: u32) -> Result<()>;
     fn set_video_color(&mut self, mode: color::ColorMode) -> Result<()> {
         anyhow::ensure!(
