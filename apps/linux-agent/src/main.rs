@@ -76,6 +76,7 @@ fn triggers_fast_scan(request: &Request) -> bool {
     matches!(
         request,
         Request::Configure { .. }
+            | Request::Restore { .. }
             | Request::Focus { .. }
             | Request::Close { .. }
             | Request::Pointer {
@@ -127,6 +128,7 @@ fn visible_capture_pending(backend: &dyn backend::WindowBackend) -> bool {
             .values()
             .any(|window| window.visible && backend.capture_needed(window.window_id))
 }
+mod adaptive;
 mod audio;
 mod backend;
 mod desktop;
@@ -142,6 +144,7 @@ mod video;
 mod video_qos;
 mod wayland;
 struct Session {
+    adaptive: Option<adaptive::Windows>,
     scene: Option<paneferry_protocol::SceneSize>,
     id: String,
     app_id: String,
@@ -160,7 +163,7 @@ struct Session {
     desktop_monitor: Option<String>,
     window_lifetime: session_lifecycle::WindowLifetime,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ProcessIdentity {
     pid: u32,
     started: u64,
@@ -200,6 +203,11 @@ fn existing_unavailable_reason(app: &App) -> Option<&'static str> {
     None
 }
 impl Session {
+    fn restore_windows(&mut self) {
+        if let (Some(windows), Some(backend)) = (&mut self.adaptive, &self.backend) {
+            windows.release(backend.as_ref());
+        }
+    }
     fn scan_windows(&mut self) -> Result<Vec<Window>> {
         let Some(backend) = self.backend.as_mut() else {
             return Ok(vec![]);
@@ -347,6 +355,7 @@ fn stop_child(child: &mut Child) {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        self.restore_windows();
         if let Some(backend) = &self.backend {
             backend.release_all();
         }
@@ -594,6 +603,7 @@ fn serve() -> Result<()> {
     let apps = catalog()?;
     let listener = UnixListener::bind(&sock)?;
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
+    adaptive::recover(&dir, &desktop, &apps)?;
     let (stop, wake) = UnixStream::pair()?;
     signal_hook::low_level::pipe::register(signal_hook::consts::SIGINT, wake.try_clone()?)?;
     signal_hook::low_level::pipe::register(signal_hook::consts::SIGTERM, wake)?;
@@ -653,6 +663,7 @@ fn serve() -> Result<()> {
         let mut st = state.lock().unwrap();
         for session in st.sessions.values() {
             let mut s = session.lock().unwrap();
+            s.restore_windows();
             for mut c in s.children.drain(..).rev() {
                 stop_child(&mut c);
             }
@@ -737,6 +748,7 @@ fn start_desktop(st: &mut State, monitor_id: &str, req: &str) -> Result<Arc<Mute
     let backend = desktop::Backend::connect(monitor, st.desktop_input.lease(), &desktop)?;
     let id = random_id()?;
     let session = Arc::new(Mutex::new(Session {
+        adaptive: None,
         scene: None,
         window_lifetime: Default::default(),
         last_existing_window_check: None,
@@ -1014,6 +1026,9 @@ fn launch(
         )?;
         let id = random_id()?;
         let session = Arc::new(Mutex::new(Session {
+            adaptive: scene
+                .is_none()
+                .then(|| adaptive::Windows::new(&st.runtime, adaptive::Source::Wayland)),
             scene,
             window_lifetime: Default::default(),
             last_existing_window_check: None,
@@ -1134,6 +1149,10 @@ fn launch(
         let backend = backend::LogicalX11::new(backend)?;
         let id = random_id()?;
         let session = Arc::new(Mutex::new(Session {
+            adaptive: Some(adaptive::Windows::new(
+                &st.runtime,
+                adaptive::Source::Desktop(existing.display),
+            )),
             scene: None,
             window_lifetime: Default::default(),
             last_existing_window_check: None,
@@ -1173,6 +1192,10 @@ fn launch(
         .context("no display available")?;
     let id = random_id()?;
     let mut s = Session {
+        adaptive: Some(adaptive::Windows::new(
+            &st.runtime,
+            adaptive::Source::Isolated(display),
+        )),
         scene: None,
         window_lifetime: Default::default(),
         last_existing_window_check: None,
@@ -1394,6 +1417,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         if let Ok(mut s) = self.0.lock() {
             s.controller = false;
+            s.restore_windows();
             if let Some(b) = &mut s.backend {
                 b.cancel_text();
             }
@@ -1536,6 +1560,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
     }
     let mut capabilities = vec![
         LOCAL_BINARY_FRAME_CAPABILITY,
+        paneferry_protocol::ADAPTIVE_WINDOW,
         "application.scene",
         "catalog",
         "app.launch_mode",
@@ -1587,6 +1612,8 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
     // A dropped controller must also drop its uncommitted resizes. Only the
     // latest size per window can be retried on a subsequent live scan.
     let mut pending_sizes = VecDeque::new();
+    let mut adaptive_requested = false;
+    let mut restored_metadata = HashSet::new();
     let mut pending_request = None;
     let mut video_activity = VideoActivity::Foreground;
     let mut video_color = paneferry_protocol::ColorMode::Compatible;
@@ -1756,6 +1783,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                 last_window_action = Instant::now();
             }
             let request_window = match &req {
+                Request::Restore { window_id } => *window_id,
                 Request::KeyFrame { window_id }
                 | Request::Configure { window_id, .. }
                 | Request::Text { window_id, .. } => Some(*window_id),
@@ -2142,10 +2170,57 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                         if s.has_exited()? {
                             bail!("session exited")
                         }
-                        let b = s.backend.as_mut().context("native backend unavailable")?;
+                        let Session {
+                            id: sid,
+                            backend,
+                            adaptive,
+                            ..
+                        } = &mut *s;
+                        let b = backend.as_mut().context("native backend unavailable")?;
                         match request {
-                            Request::Configure { adaptive: true, .. } | Request::Restore { .. } => {
-                                bail!("input_unsupported")
+                            Request::Configure {
+                                adaptive: true,
+                                window_id,
+                                width,
+                                height,
+                                force,
+                            } => {
+                                let windows = adaptive.as_mut().context("input_unsupported")?;
+                                anyhow::ensure!(
+                                    b.windows().get(&window_id).is_some_and(|w| w.visible),
+                                    "unknown window"
+                                );
+                                adaptive_requested = true;
+                                pending_sizes.retain(|(id, _, _)| *id != window_id);
+                                let state =
+                                    windows.resize(b.as_ref(), window_id, width, height, force)?;
+                                send(&mut out, state.event(window_id), sid)?;
+                            }
+                            Request::Restore { window_id } => {
+                                let windows = adaptive.as_mut().context("input_unsupported")?;
+                                let ids = window_id
+                                    .map(|id| vec![id])
+                                    .unwrap_or_else(|| windows.ids());
+                                let mut failure = None;
+                                for id in ids {
+                                    pending_sizes.retain(|(pending, _, _)| *pending != id);
+                                    match windows.restore(b.as_ref(), id) {
+                                        Ok(Some(state)) => {
+                                            if state == adaptive::State::Restored {
+                                                restored_metadata.insert(id);
+                                                b.refresh_window(id);
+                                            }
+                                            if adaptive_requested {
+                                                send(&mut out, state.event(id), sid)?;
+                                            }
+                                        }
+                                        Ok(None) => (),
+                                        Err(error) => failure = Some(error),
+                                    }
+                                }
+                                if let Some(error) = failure {
+                                    return Err(error);
+                                }
                             }
                             Request::Configure {
                                 adaptive: false,
@@ -2310,6 +2385,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
             };
             if s.has_exited()? {
                 if !exit_notified {
+                    s.restore_windows();
                     for mut c in s.children.drain(..).rev() {
                         stop_child(&mut c);
                     }
@@ -2320,8 +2396,18 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
             }
             let existing = s.existing.is_some();
             let desktop_mode = s.desktop_monitor.is_some();
-            if let Some(b) = s.backend.as_mut() {
+            let Session {
+                backend, adaptive, ..
+            } = &mut *s;
+            if let Some(b) = backend.as_mut() {
                 if scan_due {
+                    if let Some(adaptive) = adaptive {
+                        for (id, state) in adaptive.maintain(b.as_ref()) {
+                            if adaptive_requested {
+                                send(&mut out, state.event(id), &sid)?;
+                            }
+                        }
+                    }
                     if let Some((id, width, height)) = pending_sizes.pop_front() {
                         if let Err(error) =
                             configure_window(b.as_ref(), &mut pending_sizes, id, width, height)
@@ -2366,6 +2452,10 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                 // first admission attempt ahead of a previously skipped snapshot.
                 prioritize_recaptures(&mut windows, &retry_windows);
                 for id in known.keys().filter(|id| !b.windows().contains_key(id)) {
+                    restored_metadata.remove(id);
+                    if let Some(ref mut adjustments) = adaptive {
+                        adjustments.forget(*id)?;
+                    }
                     send(
                         &mut out,
                         json!({"type":"window.destroyed","window_id":id}),
@@ -2375,7 +2465,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                 let mut attempted_capture = false;
                 for w in &windows {
                     let old = known.get(&w.window_id);
-                    if old != Some(w) {
+                    if (scan_due && restored_metadata.remove(&w.window_id)) || old != Some(w) {
                         send(
                             &mut out,
                             win_value(
@@ -2640,6 +2730,10 @@ mod tests {
         assert!(hello["capabilities"]
             .as_array()
             .unwrap()
+            .contains(&json!(paneferry_protocol::ADAPTIVE_WINDOW)));
+        assert!(hello["capabilities"]
+            .as_array()
+            .unwrap()
             .contains(&json!(LOCAL_BINARY_FRAME_CAPABILITY)));
         for _ in 0..2 {
             assert_eq!(
@@ -2697,6 +2791,7 @@ mod tests {
             .spawn()
             .unwrap();
         let session = Arc::new(Mutex::new(Session {
+            adaptive: None,
             scene: None,
             window_lifetime: Default::default(),
             last_existing_window_check: None,

@@ -251,6 +251,7 @@ impl Backend {
         result.and(released)
     }
 }
+impl crate::adaptive::Geometry for Backend {}
 impl WindowBackend for Backend {
     fn set_video_color(&mut self, color: paneferry_protocol::ColorMode) -> Result<()> {
         if self.color != color {
@@ -373,7 +374,7 @@ impl WindowBackend for Backend {
         Ok(Arc::clone(image))
     }
     fn configure(&self, _id: u32, _width: u32, _height: u32) -> Result<()> {
-        bail!("desktop_geometry_fixed")
+        bail!("input_unsupported")
     }
     fn focus(&self, id: u32) -> Result<()> {
         self.known(id)

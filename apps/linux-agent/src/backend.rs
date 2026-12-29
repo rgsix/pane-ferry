@@ -14,7 +14,7 @@ pub struct ClickResult {
     pub text: Option<String>,
 }
 
-pub trait WindowBackend: Send {
+pub trait WindowBackend: Send + crate::adaptive::Geometry {
     fn set_video_color(&mut self, _color: paneferry_protocol::ColorMode) -> Result<()> {
         Ok(())
     }

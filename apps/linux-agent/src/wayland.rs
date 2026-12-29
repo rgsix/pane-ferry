@@ -194,6 +194,7 @@ fn bridge_error(code: &str) -> &'static str {
         "session_controlled" => "session already controlled",
         "session_limit" => "active session limit reached",
         "desktop_locked" => "desktop_locked",
+        "unsupported_fullscreen" => "unsupported_fullscreen",
         "local_input_active" => "local_input_active",
         "capture_pending" => "capture_pending",
         "resolution_limited" => "resolution_limited",
@@ -630,6 +631,107 @@ impl Backend {
         result.and(released)
     }
 }
+fn placement_request(
+    id: u32,
+    owner: &crate::adaptive::Owner,
+    frame: crate::adaptive::Frame,
+    restore: bool,
+) -> Value {
+    json!({"op":"adaptive_place","window_id":id,"id":owner.compositor_id,"pid":owner.process.pid,
+        "x":frame.x,"y":frame.y,"width":frame.width,"height":frame.height,"restore":restore})
+}
+
+pub fn restore_existing(
+    id: u32,
+    owner: &crate::adaptive::Owner,
+    frame: crate::adaptive::Frame,
+) -> Result<()> {
+    let mut rpc = Rpc::new()?;
+    let list = rpc.call(json!({"op":"list"}))?;
+    let Some(window) = list
+        .as_array()
+        .context("wayland_bridge_failed")?
+        .iter()
+        .find(|w| {
+            w["window_id"] == id
+                && w["pid"] == owner.process.pid
+                && w["native"] == true
+                && w["id"]
+                    .as_str()
+                    .is_some_and(|s| Some(s) == owner.compositor_id.as_deref())
+        })
+    else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        window["bridge_version"].as_u64().unwrap_or(0) >= 18,
+        "wayland_bridge_outdated"
+    );
+    // A deferred, in-place lease must not start capture, activate the window
+    // or allocate an output just to recover a previous logical frame.
+    let acquired = rpc.call(
+        json!({"op":"acquire", "id":owner.compositor_id,"pid":owner.process.pid,
+        "in_place":true,"scale":1,"defer_capture":true}),
+    )?;
+    if acquired["window"]["window_id"] == id
+        && process_identity(owner.process.pid)? == owner.process
+    {
+        rpc.call(placement_request(id, owner, frame, true))?;
+        frame.confirm(|| {
+            let value = rpc.call(json!({"op":"adaptive_geometry","id":owner.compositor_id,
+                "pid":owner.process.pid,"window_id":id}))?;
+            anyhow::ensure!(value["fullscreen"] == false, "window_resize_failed");
+            serde_json::from_value(value).context("wayland_bridge_failed")
+        })?;
+    }
+    Ok(())
+}
+
+impl crate::adaptive::Geometry for Backend {
+    fn geometry(&self, id: u32) -> Result<crate::adaptive::Live> {
+        let info = self.known(id)?;
+        anyhow::ensure!(
+            self.scene.is_none() && !info.is_popup() && info.native,
+            "input_unsupported"
+        );
+        anyhow::ensure!(info.bridge_version >= 18, "wayland_bridge_outdated");
+        let value = self.rpc.borrow_mut().call(json!({
+            "op":"adaptive_geometry","window_id":id,"pid":info.pid,"id":info.id
+        }))?;
+        Ok(crate::adaptive::Live {
+            owner: crate::adaptive::Owner {
+                process: process_identity(info.pid)?,
+                compositor_id: Some(info.id.clone()),
+            },
+            fullscreen: value["fullscreen"]
+                .as_bool()
+                .context("wayland_bridge_failed")?,
+            frame: serde_json::from_value(value).context("wayland_bridge_failed")?,
+        })
+    }
+    fn target_size(&self, id: u32, width: u32, height: u32) -> Result<(u32, u32)> {
+        let scale = self.known(id)?.scale;
+        let logical = |pixels| (f64::from(pixels) / scale).round().max(1.0) as u32;
+        Ok((logical(width), logical(height)))
+    }
+    fn place_frame(
+        &self,
+        id: u32,
+        owner: &crate::adaptive::Owner,
+        frame: crate::adaptive::Frame,
+        restore: bool,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            process_identity(owner.process.pid)? == owner.process,
+            "unknown window"
+        );
+        let mut rpc = self.rpc.borrow_mut();
+        rpc.call(placement_request(id, owner, frame, restore))?;
+        rpc.invalidate_snapshot();
+        Ok(())
+    }
+}
+
 impl WindowBackend for Backend {
     fn set_video_color(&mut self, color: paneferry_protocol::ColorMode) -> Result<()> {
         if self.color != color {

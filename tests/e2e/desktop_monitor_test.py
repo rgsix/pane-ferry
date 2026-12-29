@@ -134,7 +134,11 @@ def verify(peer, sock, env, state, app, wait, Peer, Bridge, monitor_layout, phys
         # Whole desktop deliberately includes unrelated windows. Application
         # scene tests separately verify their exclusion from scoped sessions.
         peer.send(type='window.configure', window_id=1, width=640, height=480)
-        assert peer.until('error')['code'] == 'desktop_geometry_fixed'
+        assert peer.until('error')['code'] == 'input_unsupported'
+        peer.send(type='window.configure', window_id=1, width=640, height=480, adaptive=True)
+        assert peer.until('error')['code'] == 'input_unsupported'
+        peer.send(type='window.restore')
+        assert peer.until('error')['code'] == 'input_unsupported'
         peer.send(type='window.close.request', window_id=1)
         assert peer.until('error')['code'] == 'desktop_close_unavailable'
         assert monitor_layout() == baseline and app.poll() is None

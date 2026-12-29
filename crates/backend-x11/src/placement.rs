@@ -92,7 +92,24 @@ impl Backend {
         ensure!(current.pid == pid, "unknown window");
         ensure!(!current.fullscreen, "unsupported_fullscreen");
         paneferry_protocol::dimensions(frame.width, frame.height)?;
-        source.configure_managed(id, frame.width, frame.height, Some((frame.x, frame.y)))
+        if current.frame == frame {
+            return Ok(());
+        }
+        source.configure_managed(id, frame.width, frame.height, Some((frame.x, frame.y)))?;
+        // SendEvent success only means the X server accepted the message.
+        // Keep the crash record if the WM ignores or rejects the restore.
+        for _ in 0..12 {
+            let observed = source.raw_placement(id)?;
+            ensure!(
+                observed.pid == pid && !observed.fullscreen,
+                "window_resize_failed"
+            );
+            if observed.frame == frame {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        bail!("window_resize_failed")
     }
 
     pub(super) fn configure_managed(

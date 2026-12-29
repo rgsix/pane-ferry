@@ -50,6 +50,24 @@ impl LogicalX11 {
     }
 }
 
+impl crate::adaptive::Geometry for LogicalX11 {
+    fn geometry(&self, id: u32) -> Result<crate::adaptive::Live> {
+        self.source.geometry(id)
+    }
+    fn target_size(&self, id: u32, width: u32, height: u32) -> Result<(u32, u32)> {
+        self.native_size(id, width, height)
+    }
+    fn place_frame(
+        &self,
+        id: u32,
+        owner: &crate::adaptive::Owner,
+        frame: crate::adaptive::Frame,
+        restore: bool,
+    ) -> Result<()> {
+        self.source.place_frame(id, owner, frame, restore)
+    }
+}
+
 impl WindowBackend for LogicalX11 {
     fn windows(&self) -> &HashMap<u32, Window> {
         &self.windows
