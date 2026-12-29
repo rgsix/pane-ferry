@@ -31,7 +31,7 @@ async fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "help".into());
     if command == "help" || command == "--help" {
-        println!("PaneFerry Windows publisher\n  serve --share [--state DIRECTORY] [--listen IP:42424]\n  status | invite | pair | revoke | address [--state DIRECTORY]\n  sharing on|off [--state DIRECTORY]\nPair/revoke/address read a JSON object from stdin. Sharing is disabled unless --share is supplied.\nThe first version exposes existing single windows in the logged-in desktop only.");
+        println!("PaneFerry Windows publisher\n  serve --share [--state DIRECTORY] [--listen IP:42424]\n  status | invite | pair | revoke | address [--state DIRECTORY]\n  sharing on|off [--state DIRECTORY]\nPair/revoke/address read a JSON object from stdin. Sharing is disabled unless --share is supplied.\nUse the local launcher to offer an extended display or enable concurrent window isolation.");
         return Ok(());
     }
     let mut state = None;

@@ -4,6 +4,30 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LaunchMode {
+    #[default]
+    Desktop,
+    Isolated,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Launch {
+    pub app_id: String,
+    pub request_id: String,
+    pub backend: String,
+    #[serde(default = "yes")]
+    pub attach: bool,
+    #[serde(default = "scale")]
+    pub scale_factor: u8,
+    #[serde(default)]
+    pub launch_mode: LaunchMode,
+    #[serde(skip)]
+    pub window_only: bool,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum Request {
@@ -15,6 +39,10 @@ pub enum Request {
     Audio,
     #[serde(rename = "node.info")]
     Info,
+    #[serde(rename = "isolation.set")]
+    Isolation { enabled: bool },
+    #[serde(rename = "isolation.reclaim")]
+    Reclaim {},
     #[serde(rename = "sharing.set")]
     Sharing { enabled: bool },
     #[serde(rename = "app.list")]
@@ -51,21 +79,26 @@ pub enum Request {
     #[serde(rename = "video.keyframe")]
     KeyFrame { window_id: u32 },
     #[serde(rename = "app.launch")]
-    Launch {
-        app_id: String,
+    Launch(Launch),
+    #[serde(rename = "window.attach")]
+    AttachWindow {
+        id: String,
         request_id: String,
-        backend: String,
+        #[serde(default)]
+        isolated: bool,
         #[serde(default = "yes")]
         attach: bool,
-        #[serde(default = "scale")]
-        scale_factor: u8,
     },
     #[serde(rename = "session.resume")]
     Resume { session_id: String },
     #[serde(rename = "session.detach")]
     Detach,
     #[serde(rename = "window.focus")]
-    Focus { window_id: u32 },
+    Focus {
+        window_id: u32,
+        #[serde(default)]
+        activate: bool,
+    },
     #[serde(rename = "window.close.request")]
     Close { window_id: u32 },
     #[serde(rename = "window.configure")]
@@ -157,6 +190,27 @@ pub fn parse(mut value: Value) -> Result<Request> {
         ensure!(fields.len() == 1, "invalid_request");
     }
     let request = serde_json::from_value(value).map_err(|_| anyhow::anyhow!("invalid_request"))?;
+    if let Request::AttachWindow {
+        id,
+        request_id,
+        isolated,
+        attach,
+    } = request
+    {
+        return Ok(Request::Launch(Launch {
+            app_id: id,
+            request_id,
+            backend: "native".into(),
+            attach,
+            scale_factor: 1,
+            launch_mode: if isolated {
+                LaunchMode::Isolated
+            } else {
+                LaunchMode::Desktop
+            },
+            window_only: true,
+        }));
+    }
     if let Request::Resize {
         width,
         height,
@@ -189,7 +243,7 @@ pub fn parse(mut value: Value) -> Result<Request> {
 impl Request {
     pub fn input(self) -> Result<(u32, Input)> {
         Ok(match self {
-            Self::Focus { window_id } => (window_id, Input::Focus),
+            Self::Focus { window_id, .. } => (window_id, Input::Focus),
             Self::Close { window_id } => (window_id, Input::Close),
             Self::Pointer {
                 window_id,
@@ -247,6 +301,23 @@ impl Request {
 mod tests {
     use super::*;
     use paneferry_backend_windows::color::ColorMode;
+    #[test]
+    fn isolation_controls_and_mode_are_strict() {
+        use serde_json::json;
+        for value in [
+            json!({"type":"window.attach","id":"win","request_id":"r","isolated":null}),
+            json!({"type":"window.attach","id":"win","request_id":"r","attach":0}),
+            json!({"type":"window.attach","id":"win","request_id":"r","pid":17}),
+            json!({"type":"app.launch","app_id":"win","request_id":"r","backend":"native","launch_mode":"auto"}),
+            json!({"type":"app.launch","app_id":"win","request_id":"r","backend":"native","window_only":true}),
+            json!({"type":"window.focus","window_id":1,"activate":1}),
+            json!({"type":"isolation.reclaim","target":"all"}),
+        ] {
+            let mut bad = value;
+            bad["version"] = json!(1);
+            assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
+    }
     #[test]
     fn adaptive_extensions_are_strict_and_do_not_broaden_null_to_all() {
         use serde_json::json;

@@ -232,9 +232,14 @@ impl Offer {
 
 impl State {
     pub(super) fn reserved(&self, monitor: &str) -> bool {
-        self.extension
+        self.isolation
+            .output
             .as_ref()
-            .is_some_and(|o| o.selected.target.id == monitor)
+            .is_some_and(|d| d.target.id == monitor)
+            || self
+                .extension
+                .as_ref()
+                .is_some_and(|o| o.selected.target.id == monitor)
     }
     pub(super) fn spare<'a>(&self, outputs: &'a [Output]) -> Option<&'a Output> {
         select(outputs, |d| {

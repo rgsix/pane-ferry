@@ -3,6 +3,8 @@ use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 #[path = "publisher/displays.rs"]
 mod displays;
+#[path = "publisher/isolation.rs"]
+mod isolation;
 use paneferry_backend_windows::extension::{Backend, Display, Mode, Output};
 use paneferry_backend_windows::{
     Application, Geometry, Input, Placement, Rect, Target, VideoFrame, WindowSystem,
@@ -30,6 +32,7 @@ struct Observed {
     input: Vec<Input>,
     attached: usize,
     spare: bool,
+    isolated: Vec<(Input, bool)>,
     modes: Vec<Mode>,
     restored: usize,
     detached: usize,
@@ -96,8 +99,8 @@ impl WindowSystem for Fixture {
                 let bounds = Rect {
                     x: if m.primary { 0 } else { -640 },
                     y: 0,
-                    width: m.width,
-                    height: m.height,
+                    width: if m.primary { 1920 } else { m.width },
+                    height: if m.primary { 1080 } else { m.height },
                 };
                 Ok(Output {
                     identity: m.id.clone(),
@@ -183,6 +186,22 @@ impl WindowSystem for Fixture {
     fn placement(&mut self, t: &Target) -> Result<Placement> {
         self.geometry(t)?;
         let observed = self.observed.lock().unwrap();
+        if let Some(outer) = observed.rect.filter(|r| r.x < 0 && observed.spare) {
+            let work = Rect {
+                x: -640,
+                y: 0,
+                width: 640,
+                height: 480,
+            };
+            return Ok(Placement {
+                outer,
+                monitor: work,
+                work,
+                scale: 1.,
+                border: (0, 0),
+                fullscreen: observed.fullscreen,
+            });
+        }
         let work = Rect {
             x: 0,
             y: 0,
@@ -255,6 +274,15 @@ impl WindowSystem for Fixture {
             }
             result
         }))
+    }
+    fn isolated_input(&mut self, t: &Target, input: Input, activate: bool) -> Result<()> {
+        ensure!(self.placement(t)?.outer.x < 0, "escaped isolation display");
+        self.observed
+            .lock()
+            .unwrap()
+            .isolated
+            .push((input, activate));
+        Ok(())
     }
     fn input(&mut self, t: &Target, input: Input) -> Result<()> {
         self.geometry(t)?;
