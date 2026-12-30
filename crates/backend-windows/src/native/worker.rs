@@ -220,8 +220,9 @@ impl WindowSystem for PublishingDesktop {
         target: &Target,
         output: &crate::extension::Output,
         rect: crate::Rect,
+        mode: crate::MoveMode,
     ) -> Result<()> {
-        adaptive::move_to(target, output, rect)
+        adaptive::move_to(target, output, rect, mode)
     }
     fn isolated_input(&mut self, target: &Target, input: Input, activate: bool) -> Result<()> {
         let worker = self

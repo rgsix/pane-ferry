@@ -9,7 +9,7 @@ mod icon;
 pub mod input;
 pub mod metrics;
 mod placement;
-pub use placement::{Placement, Rect};
+pub use placement::{MoveMode, Placement, Rect};
 #[cfg(windows)]
 mod native;
 #[cfg(all(test, not(windows)))]
@@ -190,7 +190,14 @@ pub trait WindowSystem {
         anyhow::bail!("input_unsupported")
     }
     /// Cross-monitor moves are reserved for a server-selected isolation or recovery output.
-    fn move_to(&mut self, target: &Target, output: &extension::Output, rect: Rect) -> Result<()> {
+    fn move_to(
+        &mut self,
+        target: &Target,
+        output: &extension::Output,
+        rect: Rect,
+        mode: MoveMode,
+    ) -> Result<()> {
+        anyhow::ensure!(mode == MoveMode::MoveOnly, "input_unsupported");
         self.place(target, rect.bounded(output.work))
     }
     fn isolated_input(&mut self, _target: &Target, _input: Input, _activate: bool) -> Result<()> {

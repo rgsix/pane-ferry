@@ -64,6 +64,8 @@ impl WindowSystem for Desktop {
             scale: 1.5,
             border: (16, 8),
             fullscreen: self.fullscreen,
+            minimized: false,
+            restore_maximized: false,
         })
     }
     fn place(&mut self, t: &Target, rect: Rect) -> Result<()> {

@@ -2,7 +2,9 @@
 //! Persist its native identity before moving it. Never persist a title,
 //! client-supplied handle, input grant or subscription.
 use anyhow::{ensure, Result};
-use paneferry_backend_windows::{extension::Output, Placement, Rect, Target, WindowSystem};
+use paneferry_backend_windows::{
+    extension::Output, MoveMode, Placement, Rect, Target, WindowSystem,
+};
 use paneferry_platform::storage;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -24,17 +26,37 @@ fn isolated_bounds(
     mut live: Placement,
 ) -> Result<Placement> {
     ensure!(live.monitor == monitor, "session_exited");
+    ensure!(!live.minimized, "window_unavailable");
     let bounded = live.outer.bounded(live.work);
     if !live.fullscreen && bounded != live.outer {
         system.place(target, bounded)?;
         live = system.placement(target)?;
         ensure!(live.monitor == monitor, "session_exited");
         ensure!(
-            live.outer.near(live.outer.bounded(live.work), TOLERANCE),
+            !live.minimized && live.outer.near(live.outer.bounded(live.work), TOLERANCE),
             "window_resize_failed"
         );
     }
     Ok(live)
+}
+
+pub(super) fn move_to_isolation(
+    system: &mut dyn WindowSystem,
+    target: &Target,
+    destination: &Output,
+    wanted: Rect,
+    live: Placement,
+) -> Result<Placement> {
+    let mode = if live.minimized {
+        MoveMode::RestoreNoActivate
+    } else {
+        MoveMode::MoveOnly
+    };
+    system.move_to(target, destination, wanted, mode)?;
+    let after = system.placement(target)?;
+    let after = isolated_bounds(system, target, destination.bounds, after)?;
+    ensure!(!after.fullscreen, "window_resize_failed");
+    Ok(after)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -65,6 +87,10 @@ struct Original {
     generation: usize,
     application_key: String,
     original_rect: Rect,
+    #[serde(default)]
+    was_minimized: bool,
+    #[serde(default)]
+    restore_maximized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home: Option<Home>,
 }
@@ -79,6 +105,8 @@ impl Original {
             generation: t.generation,
             application_key: t.application_key.clone(),
             original_rect,
+            was_minimized: false,
+            restore_maximized: false,
             home: None,
         }
     }
@@ -135,6 +163,9 @@ impl Entry {
     }
 
     fn observe(&mut self, live: Placement, now: Instant) -> Option<Status> {
+        if live.minimized {
+            return None;
+        }
         let was_fullscreen = std::mem::replace(&mut self.fullscreen, live.fullscreen);
         if live.fullscreen {
             return (!was_fullscreen).then_some(Status::UnsupportedFullscreen);
@@ -231,13 +262,16 @@ impl Windows {
         ensure!(!live.fullscreen, "unsupported_fullscreen");
         let home = outputs
             .iter()
-            .find(|d| d.bounds == live.monitor)
+            .find(|d| d.bounds == live.monitor && !(live.minimized && d.same_device(destination)))
+            .or_else(|| outputs.iter().find(|d| live.minimized && d.primary))
             .ok_or_else(|| anyhow::anyhow!("window_unavailable"))?;
         let mut original = Original::new(t, live.outer);
+        original.was_minimized = live.minimized;
+        original.restore_maximized = live.restore_maximized;
         original.home = Some(Home {
             device: home.target.id.clone(),
             identity: home.identity.clone(),
-            monitor: home.bounds,
+            monitor: live.monitor,
             isolation: destination.bounds,
             destination: destination.target.id.clone(),
             destination_identity: destination.identity.clone(),
@@ -259,14 +293,14 @@ impl Windows {
             .saturating_add_unsigned((area.height - wanted.height) / 2);
         let moved = (|| {
             system.check_output(destination)?;
+            let current = system.placement(t)?;
             ensure!(
-                system.placement(t)?.outer.near(live.outer, TOLERANCE),
+                current.monitor == live.monitor
+                    && current.minimized == live.minimized
+                    && current.outer.near(live.outer, TOLERANCE),
                 "window_unavailable"
             );
-            system.move_to(t, destination, wanted)?;
-            let after = system.placement(t)?;
-            let after = isolated_bounds(system, t, destination.bounds, after)?;
-            ensure!(!after.fullscreen, "window_resize_failed");
+            let after = move_to_isolation(system, t, destination, wanted, live)?;
             let entry = self.entries.get_mut(&t.id).unwrap();
             entry.expected = after.outer;
             entry.deadline = None;
@@ -282,6 +316,14 @@ impl Windows {
         self.entries
             .get(&t.id)
             .is_some_and(|e| e.original.home.is_some())
+    }
+
+    pub(super) fn pending_on(&self, output: &Output) -> bool {
+        self.entries.values().any(|entry| {
+            entry.original.home.as_ref().is_some_and(|home| {
+                home.destination == output.target.id && home.destination_identity == output.identity
+            })
+        })
     }
 
     // A client restore only undoes adaptive sizing. Lifecycle recovery always
@@ -304,7 +346,7 @@ impl Windows {
             self.forget(&t.id)?;
             return Ok(Some(Status::Restored));
         }
-        if live.fullscreen {
+        if live.fullscreen && !entry.original.was_minimized {
             return Ok(Some(Status::UnsupportedFullscreen));
         }
         let output = outputs
@@ -322,12 +364,29 @@ impl Windows {
             .y
             .saturating_add(goal.y.saturating_sub(home.monitor.y));
         let goal = goal.bounded(output.work);
-        if goal != live.outer {
-            system.move_to(t, output, goal)?;
+        let minimize = entry.original.was_minimized || live.minimized;
+        if minimize {
+            // Keep a locally minimized window minimized too, even if it was
+            // originally visible. Its normal rectangle must survive unplug.
+            let restore_maximized = if entry.original.was_minimized {
+                entry.original.restore_maximized
+            } else {
+                live.restore_maximized
+            };
+            system.move_to(
+                t,
+                output,
+                goal,
+                MoveMode::MinimizeNoActivate { restore_maximized },
+            )?;
+        } else if goal != live.outer {
+            system.move_to(t, output, goal, MoveMode::MoveOnly)?;
         }
         let actual = system.placement(t)?;
         ensure!(
-            actual.monitor == output.bounds && actual.outer.near(goal, TOLERANCE),
+            actual.minimized == minimize
+                && actual.monitor == output.bounds
+                && actual.outer.near(goal, TOLERANCE),
             "window_resize_failed"
         );
         self.forget(&t.id)?;
@@ -344,6 +403,7 @@ impl Windows {
     ) -> Result<Status> {
         ensure!(t.monitor.is_none(), "input_unsupported");
         let live = system.placement(t)?;
+        ensure!(!live.minimized, "window_unavailable");
         if let Some(entry) = self.entries.get_mut(&t.id) {
             ensure!(entry.original.matches(t), "window_unavailable");
             if let Some(home) = &entry.original.home {
@@ -420,6 +480,7 @@ impl Windows {
         };
         ensure!(entry.original.matches(t), "window_unavailable");
         let live = system.placement(t)?;
+        ensure!(!live.minimized, "window_unavailable");
         if live.fullscreen {
             return Ok(Some(Status::UnsupportedFullscreen));
         }

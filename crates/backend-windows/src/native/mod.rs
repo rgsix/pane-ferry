@@ -281,7 +281,10 @@ fn window_placement(window: HWND) -> Result<WINDOWPLACEMENT> {
     };
     unsafe { GetWindowPlacement(window, &mut placement) }.context("window_unavailable")?;
     let r = placement.rcNormalPosition;
-    ensure!(r.right > r.left && r.bottom > r.top, "window_unavailable");
+    ensure!(
+        r.right > r.left && r.bottom > r.top && (r.left, r.top) != (-32000, -32000),
+        "window_unavailable"
+    );
     Ok(placement)
 }
 

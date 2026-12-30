@@ -3,6 +3,7 @@
 use super::*;
 use anyhow::Context;
 use paneferry_backend_windows::extension::{select, Display, Output};
+use paneferry_backend_windows::Placement;
 use paneferry_platform::storage;
 use std::path::{Path, PathBuf};
 
@@ -136,10 +137,20 @@ impl State {
                 windows.disconnect(&session.target, now, true);
                 windows.recover(system, now, false);
             }
-            if self.isolation.leases.is_empty() {
-                // Attempt recovery before removing the last window's monitor.
-                self.isolation.display = None;
-            }
+            self.release_recovered_display();
+        }
+    }
+
+    pub(super) fn release_recovered_display(&mut self) {
+        // A failed placement readback is retried by maintenance. Keep the
+        // monitor until the last normal rectangle is safely back on home.
+        if self.isolation.leases.is_empty()
+            && self
+                .isolation
+                .output()
+                .is_some_and(|output| !self.adaptive.lock().unwrap().pending_on(output))
+        {
+            self.isolation.display = None;
         }
     }
 
@@ -175,10 +186,14 @@ impl State {
             None => self.spare(&outputs),
         }
         .context("display_extension_unavailable")?;
-        self.adaptive
-            .lock()
-            .unwrap()
-            .isolate(system, target, &outputs, destination)?;
+        let mut windows = self.adaptive.lock().unwrap();
+        if let Err(error) = windows.isolate(system, target, &outputs, destination) {
+            if pending.is_some() && windows.pending_on(destination) {
+                self.isolation.display = pending;
+            }
+            return Err(error);
+        }
+        drop(windows);
         if let Some(display) = &mut self.isolation.display {
             display.output = destination.clone();
         } else {
@@ -201,22 +216,25 @@ impl State {
         id: &str,
         system: &mut dyn WindowSystem,
         now: Instant,
-    ) -> Result<()> {
+    ) -> Result<Placement> {
         let lease = self.isolation.leases.get(id).context("session_exited")?;
         let session = self.sessions.get(id).context("session_exited")?;
         let output = self.isolation.output().context("session_exited")?;
-        if !self.sharing
-            || !self.isolation.enabled
-            || lease.deadline.is_some_and(|d| d <= now)
-            || system.check_output(output).is_err()
-            || !system
-                .placement(&session.target)
-                .is_ok_and(|p| p.monitor == output.bounds)
+        if self.sharing
+            && self.isolation.enabled
+            && lease.deadline.is_none_or(|d| d > now)
+            && system.check_output(output).is_ok()
         {
-            self.retire(id, system);
-            bail!("session_exited")
+            if let Some(live) = system
+                .placement(&session.target)
+                .ok()
+                .filter(|p| p.monitor == output.bounds)
+            {
+                return Ok(live);
+            }
         }
-        Ok(())
+        self.retire(id, system);
+        bail!("session_exited")
     }
 
     pub(super) fn maintain_isolation(&mut self, system: &mut dyn WindowSystem, now: Instant) {

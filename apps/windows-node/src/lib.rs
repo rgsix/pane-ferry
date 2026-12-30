@@ -87,6 +87,7 @@ impl State {
             state.adaptive.clone()
         };
         windows.lock().unwrap().recover(system, Instant::now(), all);
+        state.lock().unwrap().release_recovered_display();
     }
     pub fn stop(&mut self) {
         self.sharing = false;
@@ -357,24 +358,33 @@ impl Client {
         let (target, isolated) = {
             let mut state = self.state.lock().unwrap();
             ensure!(state.sharing, "sharing_disabled");
-            let isolated = state.isolation.contains(id);
-            if isolated {
-                state.check_lease(id, self.system.as_mut(), Instant::now())?;
-            }
-            if let Some(monitor) = state
-                .sessions
-                .get(id)
-                .and_then(|s| s.target.monitor.as_deref())
-            {
-                ensure!(!state.reserved(monitor), "desktop_monitor_unavailable");
-            }
             let session = state
                 .sessions
-                .get_mut(id)
+                .get(id)
                 .ok_or_else(|| anyhow::anyhow!("session_expired"))?;
             ensure!(session.controller.is_none(), "session_controlled");
-            session.controller = Some(self.id);
-            (session.target.clone(), isolated)
+            let target = session.target.clone();
+            let isolated = state.isolation.contains(id);
+            if isolated {
+                let live = state.check_lease(id, self.system.as_mut(), Instant::now())?;
+                // A pre-created or disconnected session can be minimized again.
+                // Serialize its no-activate restore with reclaim and hot-unplug.
+                if live.minimized {
+                    let output = state.isolation.output().unwrap();
+                    adaptive::move_to_isolation(
+                        self.system.as_mut(),
+                        &target,
+                        output,
+                        live.outer,
+                        live,
+                    )?;
+                }
+            }
+            if let Some(monitor) = target.monitor.as_deref() {
+                ensure!(!state.reserved(monitor), "desktop_monitor_unavailable");
+            }
+            state.sessions.get_mut(id).unwrap().controller = Some(self.id);
+            (target, isolated)
         };
         let result = (|| {
             if !isolated && target.monitor.is_none() && self.system.geometry(&target)?.minimized {
@@ -762,6 +772,7 @@ impl Client {
                     }
                     if windows.pending_isolation(&target) {
                         let live = system.placement(&target)?;
+                        ensure!(!live.minimized, "window_unavailable");
                         ensure!(!live.fullscreen, "unsupported_fullscreen");
                         system.place(&target, live.fit(width, height))?;
                     } else {

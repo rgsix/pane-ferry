@@ -11,7 +11,7 @@ mod isolation;
 mod minimized;
 use paneferry_backend_windows::extension::{Backend, Display, Mode, Output};
 use paneferry_backend_windows::{
-    Application, Geometry, Input, Placement, Rect, Target, VideoFrame, WindowSystem,
+    Application, Geometry, Input, MoveMode, Placement, Rect, Target, VideoFrame, WindowSystem,
 };
 use paneferry_network::{
     framing,
@@ -51,6 +51,10 @@ struct Observed {
     detached: usize,
     dead: bool,
     minimized: bool,
+    restore_maximized: bool,
+    moves: Vec<(String, Rect, MoveMode)>,
+    skip_home_move_once: bool,
+    placement_at_unplug: Option<(Rect, bool)>,
     hide_utility: bool,
     desktop_restores: usize,
     rect: Option<Rect>,
@@ -124,6 +128,9 @@ impl WindowSystem for Fixture {
             output,
             Some(Box::new(move || {
                 let mut host = observed.lock().unwrap();
+                if id == "dynamic-isolation" {
+                    host.placement_at_unplug = host.rect.map(|r| (r, host.minimized));
+                }
                 host.plugged.remove(id);
                 host.unplugged.push(id);
             })),
@@ -266,8 +273,16 @@ impl WindowSystem for Fixture {
         Ok(Geometry {
             content_revision: 0,
             title: "Windows fixture".into(),
-            width: if minimized { 1000 } else { 640 },
-            height: if minimized { 760 } else { 480 },
+            width: if minimized {
+                host.rect.map_or(1000, |r| r.width)
+            } else {
+                640
+            },
+            height: if minimized {
+                host.rect.map_or(760, |r| r.height)
+            } else {
+                480
+            },
             visible: !minimized && !hidden,
             minimized,
         })
@@ -280,7 +295,7 @@ impl WindowSystem for Fixture {
         Ok(())
     }
     fn placement(&mut self, t: &Target) -> Result<Placement> {
-        self.geometry(t)?;
+        let geometry = self.geometry(t)?;
         let observed = self.observed.lock().unwrap();
         let rect = if t.id == "win-utility" {
             observed.utility_rect
@@ -303,6 +318,8 @@ impl WindowSystem for Fixture {
                 scale: 1.,
                 border: (0, 0),
                 fullscreen: observed.fullscreen,
+                minimized: geometry.minimized,
+                restore_maximized: geometry.minimized && observed.restore_maximized,
             });
         }
         let work = Rect {
@@ -326,10 +343,40 @@ impl WindowSystem for Fixture {
             scale: 1.,
             border: (0, 0),
             fullscreen: observed.fullscreen,
+            minimized: geometry.minimized,
+            restore_maximized: geometry.minimized && observed.restore_maximized,
         })
     }
+    fn move_to(&mut self, t: &Target, output: &Output, rect: Rect, mode: MoveMode) -> Result<()> {
+        let rect = rect.bounded(output.work);
+        let live = self.placement(t)?;
+        {
+            let mut host = self.observed.lock().unwrap();
+            host.moves.push((output.target.id.clone(), rect, mode));
+            match mode {
+                MoveMode::MoveOnly => ensure!(!live.minimized, "moving an icon"),
+                MoveMode::RestoreNoActivate => {
+                    ensure!(
+                        live.minimized && output.backend == Backend::Virtual && !output.primary,
+                        "unsafe restore"
+                    );
+                    host.minimized = false;
+                    host.restore_maximized = false;
+                }
+                MoveMode::MinimizeNoActivate { restore_maximized } => {
+                    host.minimized = true;
+                    host.restore_maximized = restore_maximized;
+                    if !std::mem::take(&mut host.skip_home_move_once) {
+                        host.rect = Some(rect);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        self.place(t, rect)
+    }
     fn place(&mut self, t: &Target, mut rect: Rect) -> Result<()> {
-        self.geometry(t)?;
+        ensure!(!self.geometry(t)?.minimized, "moving an icon");
         let mut observed = self.observed.lock().unwrap();
         if std::mem::take(&mut observed.dpi_resize_once) {
             rect.width += 120;

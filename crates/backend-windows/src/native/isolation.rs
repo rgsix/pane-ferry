@@ -195,6 +195,12 @@ impl InputState {
                 _ => {}
             }
         }
+        // A stale layout must not deliver background messages to a minimized
+        // window. The releases above still go to their original destinations.
+        ensure!(
+            !unsafe { IsIconic(hwnd(&scene.anchor)).as_bool() },
+            "window_unavailable"
+        );
         let (target, input) = scene.route(input)?;
         validate(&target)?;
         ensure!(
