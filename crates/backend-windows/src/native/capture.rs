@@ -174,8 +174,15 @@ impl Capture {
             frame.Close()?;
             drop(frame);
             // Recreate alone can leave WGC silent after fullscreen/restore,
-            // especially for a static surface. Start a fresh capture session on
-            // the same validated item/device so the new size gets an initial frame.
+            // especially for a static surface. Close the previous session and
+            // pool BEFORE creating and starting the replacement on the same
+            // GraphicsCaptureItem: on Windows 10 (19045), closing the old
+            // session after StartCapture() on the replacement tears down DWM
+            // capture delivery and silences bordered windows indefinitely
+            // (where item.Size() is GetWindowRect and ContentSize() is DWM).
+            let _ = self.session.Close();
+            let _ = self.pool.RemoveFrameArrived(self.frame_event);
+            let _ = self.pool.Close();
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &self.runtime_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -190,9 +197,6 @@ impl Capture {
             let _ =
                 session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 40_000 });
             session.StartCapture()?;
-            self.session.Close()?;
-            self.pool.RemoveFrameArrived(self.frame_event)?;
-            self.pool.Close()?;
             self.session = session;
             self.pool = pool;
             self.frame_event = frame_event;
