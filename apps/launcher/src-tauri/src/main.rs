@@ -20,6 +20,7 @@ mod local_node;
 mod network;
 mod screen_extension;
 mod settings;
+mod updater;
 use network::Device;
 mod auto_connect;
 #[cfg(not(windows))]
@@ -844,6 +845,7 @@ async fn start_desktop(
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
+            app.manage(updater::Service::new(app.path().app_cache_dir().ok()));
             app.manage(screen_extension::Service::default());
             #[cfg(target_os = "linux")]
             if let Ok(home) = app.path().home_dir() {
@@ -893,7 +895,16 @@ fn main() {
         .invoke_handler(|invoke| {
             if matches!(
                 invoke.message.command(),
-                "reclaim_audio" | "set_device_audio" | "set_audio_mode"
+                "reclaim_audio"
+                    | "set_device_audio"
+                    | "set_audio_mode"
+                    | "app_version"
+                    | "check_for_updates"
+                    | "download_update"
+                    | "update_download_status"
+                    | "cancel_update_download"
+                    | "open_downloaded_update"
+                    | "open_release_page"
             ) && invoke.message.webview_ref().label() != "main"
             {
                 return false;
@@ -929,6 +940,13 @@ fn main() {
                 return display(invoke);
             }
             let launcher: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
+                updater::app_version,
+                updater::check_for_updates,
+                updater::download_update,
+                updater::update_download_status,
+                updater::cancel_update_download,
+                updater::open_downloaded_update,
+                updater::open_release_page,
                 screen_extension::display_extension_status,
                 screen_extension::display_extension_action,
                 audio::device_audio_status,
@@ -971,6 +989,7 @@ fn main() {
         .expect("launcher startup failed")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                tauri::async_runtime::block_on(app.state::<updater::Service>().cancel());
                 app.state::<audio::Service>().stop();
                 #[cfg(any(target_os = "linux", windows))]
                 app.state::<screen_extension::Service>().shutdown();
