@@ -11,6 +11,7 @@ import type { Connection } from "./connections";
 import type { AppCatalog, AppInfo, DesktopMonitor, DesktopMonitors, DesktopWindow, DesktopWindows, Endpoint, LaunchMode, LaunchTarget, SessionInfo } from "./launcher-types";
 import AppIcon from "./AppIcon.vue";
 import ScreenExtension from "./ScreenExtension.vue";
+import UpdateDialog from "./UpdateDialog.vue";
 import { retireLegacyPreferences } from "./connection-preferences";
 import { SavedConnections } from "./saved-connections";
 import { pairingQr, validPairingAddress } from "./pairing-qr";
@@ -1141,7 +1142,7 @@ onUnmounted(() => {
       </nav>
       <div class="aside-bottom">
         <span class="network-note"><span class="status-dot" />设备间加密连接</span>
-        <small>正式版 0.2.0</small>
+        <UpdateDialog />
       </div>
     </aside>
     <main>

@@ -22,6 +22,7 @@ const script = (setup.content + "\n" + template.code)
   .replace(/import \{ invoke \} from "@tauri-apps\/api\/core";/, "const invoke = (...args) => globalThis.launcherTestInvoke(...args);")
   .replace(/import AppIcon from "\.\/AppIcon.vue";/, "const AppIcon = {};")
   .replace(/import ScreenExtension from "\.\/ScreenExtension.vue";/, "const ScreenExtension = {};")
+  .replace(/import UpdateDialog from "\.\/UpdateDialog.vue";/, "const UpdateDialog = {};")
   .replace(/from ["']vue["']/g, `from ${JSON.stringify(import.meta.resolve("vue"))}`)
   .replace(/from "(\.\/[^".]+(?:-[^".]+)*)"/g, (_, relative) => `from ${JSON.stringify(new URL(`${relative}.ts`, source).href)}`);
 const scratch = await mkdtemp(join(tmpdir(), "paneferry-launcher-flow-"));
