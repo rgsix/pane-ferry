@@ -163,34 +163,47 @@ struct Session {
     desktop_monitor: Option<String>,
     window_lifetime: session_lifecycle::WindowLifetime,
 }
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct ProcessIdentity {
     pid: u32,
     started: u64,
     executable: PathBuf,
 }
-fn process_start_time(stat: &str) -> Result<u64> {
+fn process_parent_and_start(stat: &str) -> Result<(u32, u64)> {
     // comm may contain spaces and closing parentheses. Fields after its last
-    // closing parenthesis start with field 3 (state); starttime is field 22.
-    Ok(stat
+    // closing parenthesis start with field 3 (state); ppid is 4, starttime 22.
+    let mut fields = stat
         .rsplit_once(')')
         .context("invalid process stat")?
         .1
-        .split_whitespace()
-        .nth(19)
+        .split_whitespace();
+    let parent = fields.nth(1).context("missing process parent")?.parse()?;
+    let started = fields
+        .nth(17)
         .context("missing process start time")?
-        .parse()?)
+        .parse()?;
+    Ok((parent, started))
 }
 fn process_identity(pid: u32) -> Result<ProcessIdentity> {
-    let root = PathBuf::from(format!("/proc/{pid}"));
-    if fs::metadata(&root)?.uid() != unsafe { libc::geteuid() } {
+    Ok(process_with_parent(pid)?.0)
+}
+fn process_with_parent(pid: u32) -> Result<(ProcessIdentity, u32)> {
+    read_process(std::path::Path::new("/proc"), pid, unsafe {
+        libc::geteuid()
+    })
+}
+fn read_process(proc: &std::path::Path, pid: u32, uid: u32) -> Result<(ProcessIdentity, u32)> {
+    let root = proc.join(pid.to_string());
+    if fs::metadata(&root)?.uid() != uid {
         bail!("existing process belongs to another user")
     }
-    Ok(ProcessIdentity {
+    let (parent, started) = process_parent_and_start(&fs::read_to_string(root.join("stat"))?)?;
+    let identity = ProcessIdentity {
         pid,
-        started: process_start_time(&fs::read_to_string(root.join("stat"))?)?,
+        started,
         executable: fs::read_link(root.join("exe"))?,
-    })
+    };
+    Ok((identity, parent))
 }
 fn existing_unavailable_reason(app: &App) -> Option<&'static str> {
     let existing = app.existing.as_ref()?;
@@ -3042,15 +3055,16 @@ mod tests {
     }
     #[test]
     fn process_identity_parses_commands_with_spaces_and_parentheses() {
-        let tail = std::iter::once("S")
-            .chain(std::iter::repeat_n("0", 18))
+        let tail = ["S", "42"]
+            .into_iter()
+            .chain(std::iter::repeat_n("0", 17))
             .chain(std::iter::once("12345"))
             .collect::<Vec<_>>()
             .join(" ");
         assert_eq!(
-            process_start_time(&format!("123 (App with ) spaces) {tail} 0 0")).unwrap(),
-            12345
+            process_parent_and_start(&format!("123 (App with ) spaces) {tail} 0 0")).unwrap(),
+            (42, 12345)
         );
-        assert!(process_start_time("123 (App) S 0").is_err());
+        assert!(process_parent_and_start("123 (App) S 0").is_err());
     }
 }

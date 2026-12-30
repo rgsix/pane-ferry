@@ -1,5 +1,7 @@
-use crate::{process_identity, ProcessIdentity};
+mod attribution;
+use crate::ProcessIdentity;
 use anyhow::{bail, Context, Result};
+pub(crate) use attribution::attribute_windows;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use paneferry_core::{App, SessionBus};
 use paneferry_protocol::LaunchMode;
@@ -36,9 +38,6 @@ pub struct DesktopApp {
     pub unavailable_reason: Option<String>,
 }
 impl DesktopApp {
-    pub fn matches_desktop_id(&self, id: &str) -> bool {
-        self.desktop_id == id
-    }
     pub fn scale_argument(&self, scale: u8) -> Option<String> {
         // Installed Feishu forwards argv to its Chromium-based libframe.
         // GTK/Qt environment variables do not configure that renderer. Only
@@ -316,28 +315,9 @@ pub fn running(
             continue;
         };
         connected = true;
-        for window in windows {
-            let Ok(identity) = process_identity(window.process_id) else {
-                continue;
-            };
-            if is_receiver(&identity) {
-                continue;
-            }
-            let matching = apps
-                .iter()
-                .find(|app| {
-                    !window.class.is_empty()
-                        && (app.startup_class.eq_ignore_ascii_case(&window.class)
-                            || app
-                                .desktop_id
-                                .trim_end_matches(".desktop")
-                                .eq_ignore_ascii_case(&window.class))
-                })
-                .or_else(|| {
-                    apps.iter().find(|app| {
-                        Path::new(&app.executable).file_name() == identity.executable.file_name()
-                    })
-                });
+        for (window, identity, matching) in
+            attribute_windows(apps, windows, |w| (w.process_id, &w.class))
+        {
             // Stable across refresh or a transient discovery failure, but PID
             // reuse changes starttime and cannot retarget a stale launch ID.
             let id = format!(

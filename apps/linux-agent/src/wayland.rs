@@ -289,18 +289,14 @@ fn list_windows(rpc: &mut Rpc, apps: &[crate::discovery::DesktopApp]) -> Result<
     if windows.len() > 128 {
         bail!("wayland_bridge_failed")
     }
+    let windows = windows.into_iter().filter(|info| info.validate().is_ok());
     let mut result = Vec::new();
-    for info in windows {
-        if info.validate().is_err() {
-            continue;
+    for (mut info, identity, app) in
+        crate::discovery::attribute_windows(apps, windows, |w| (w.pid, &w.app_id))
+    {
+        if let Some(app) = app {
+            info.name.clone_from(&app.name);
         }
-        let Ok(identity) = process_identity(info.pid) else {
-            continue;
-        };
-        if crate::discovery::is_receiver(&identity) {
-            continue;
-        }
-        let app = apps.iter().find(|app| app.matches_desktop_id(&info.app_id));
         result.push(Target {
             info,
             identity,
