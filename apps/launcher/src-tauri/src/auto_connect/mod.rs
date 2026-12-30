@@ -38,11 +38,45 @@ impl DevicePreference {
         Ok(())
     }
 }
-#[derive(Clone, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Settings {
+    #[serde(default = "default_true")]
+    follow_same_app: bool,
     rules: Vec<Preference>,
     devices: Vec<DevicePreference>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            follow_same_app: default_true(),
+            rules: vec![],
+            devices: vec![],
+        }
+    }
+}
+impl Settings {
+    fn takeover(&self, peer_id: &str) -> Option<&DevicePreference> {
+        self.devices
+            .iter()
+            .find(|d| d.peer_id == peer_id && d.enabled)
+    }
+    fn effective_rule(&self, peer_id: &str, key: &str) -> Option<Rule> {
+        let saved = self
+            .rules
+            .iter()
+            .find(|p| p.peer_id == peer_id && p.application_key == key);
+        match saved.map(|p| &p.rule) {
+            Some(rule) if rule.mode == Mode::Off => None,
+            Some(rule) if rule.mode == Mode::SameApp => Some(Rule::same_app(key)),
+            Some(rule) => Some(rule.clone()),
+            None => self.follow_same_app.then(|| Rule::same_app(key)),
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -67,6 +101,7 @@ impl Preference {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    pub follow_same_app: bool,
     pub rules: Vec<Preference>,
     pub connected_applications: Vec<String>,
     pub warning: String,
@@ -245,20 +280,6 @@ impl Peer {
         ids.push(host.source.target_id);
         data.planner.dismiss(&ids, session, self.now());
     }
-    pub async fn baseline(&self, app: &tauri::AppHandle, endpoint: &Device) {
-        if self.data.lock_recover().planner.armed {
-            return;
-        }
-        if let Ok(target) = resolve_target(app, endpoint).await {
-            if let Ok(snapshot) = transport::desktop_windows(&target).await {
-                if snapshot.unavailable_reason.is_none() {
-                    let mut data = self.data.lock_recover();
-                    data.planner.baseline(&snapshot.windows);
-                    data.windows = snapshot.windows;
-                }
-            }
-        }
-    }
 }
 pub struct Manual {
     peer: Arc<Peer>,
@@ -297,32 +318,50 @@ impl Service {
         }
     }
     fn takeover(&self, peer_id: &str) -> Option<DevicePreference> {
-        self.settings
-            .lock_recover()
-            .devices
-            .iter()
-            .find(|d| d.peer_id == peer_id && d.enabled)
-            .cloned()
+        self.settings.lock_recover().takeover(peer_id).cloned()
     }
     pub fn configured_for(&self, peer_id: &str, application_key: &str) -> bool {
-        self.settings.lock_recover().rules.iter().any(|p| {
-            p.peer_id == peer_id && p.application_key == application_key && p.rule.mode != Mode::Off
-        })
+        let settings = self.settings.lock_recover();
+        settings.takeover(peer_id).is_some()
+            || settings.effective_rule(peer_id, application_key).is_some()
     }
     pub async fn prepare_baseline(&self, app: &tauri::AppHandle, endpoint: &Device, peer: &Peer) {
         {
             let mut data = peer.data.lock_recover();
+            if self.takeover(&endpoint.peer_id).is_some() && data.planner.armed {
+                return;
+            }
             if self.active_rules(&endpoint.peer_id, &data).is_empty() {
                 data.planner.disarm();
+                data.had_connection = false;
             }
         }
-        peer.baseline(app, endpoint).await;
+        let Ok(target) = resolve_target(app, endpoint).await else {
+            return;
+        };
+        let Ok(snapshot) = transport::desktop_windows(&target).await else {
+            return;
+        };
+        if snapshot.unavailable_reason.is_none() {
+            let mut data = peer.data.lock_recover();
+            // A second app may already have windows opened since the last poll.
+            // Record them before it joins, preserving pending work for the first.
+            let current = self.rules_for(&endpoint.peer_id, &data, true);
+            data.planner
+                .observe(&snapshot.windows, &current, peer.now());
+            data.windows = snapshot.windows;
+        }
     }
     pub fn open(path: PathBuf) -> Self {
         Self::load(path.clone()).unwrap_or_else(|error| Self {
             path,
             writes: Mutex::new(()),
-            settings: Mutex::new(Settings::default()),
+            // A damaged file may contain explicit opt-outs. Keep automatic
+            // connections disabled until the user saves new settings.
+            settings: Mutex::new(Settings {
+                follow_same_app: false,
+                ..Settings::default()
+            }),
             peers: Mutex::new(HashMap::new()),
             settings_warning: Mutex::new(format!("{error} 自动接入已停用，请重新保存设置。")),
         })
@@ -338,7 +377,7 @@ impl Service {
         let settings = match stored {
             StoredSettings::Legacy(rules) => Settings {
                 rules,
-                devices: vec![],
+                ..Settings::default()
             },
             StoredSettings::Current(settings) => settings,
         };
@@ -406,44 +445,60 @@ impl Service {
     fn active_rules(&self, peer_id: &str, data: &Data) -> Vec<Rule> {
         self.rules_for(peer_id, data, false)
     }
+    fn poll_revision(&self, peer_id: &str, data: &mut Data) -> Option<u64> {
+        data.planner.set_takeover(self.takeover(peer_id).is_some());
+        if data.disconnecting && data.hosts.is_empty() {
+            data.disconnecting = false;
+        }
+        // A manual launch may already have armed the baseline but not yet
+        // registered the first host. Keep that boundary until it completes.
+        if data.waiting > 0 {
+            return None;
+        }
+        if self.active_rules(peer_id, data).is_empty() {
+            data.planner.disarm();
+            data.had_connection = false;
+            data.warning.clear();
+            data.connection_failures.clear();
+            return None;
+        }
+        Some(data.revision)
+    }
     fn rules_for(&self, peer_id: &str, data: &Data, connected_only: bool) -> Vec<Rule> {
         if data.disconnecting {
             return vec![];
         }
-        if self.takeover(peer_id).is_some() {
+        let settings = self.settings.lock_recover();
+        if settings.takeover(peer_id).is_some() {
             return vec![Rule {
                 mode: Mode::All,
                 applications: vec![],
             }];
         }
-        self.settings
-            .lock_recover()
-            .rules
+        let mut seen = HashSet::new();
+        data.hosts
             .iter()
-            .filter(|p| {
-                p.peer_id == peer_id
-                    && p.rule.mode != Mode::Off
-                    && data.hosts.iter().any(|(id, h)| {
-                        h.source.application_key == p.application_key
-                            && (!connected_only || data.connected.contains(id))
-                    })
-            })
-            .map(|p| p.rule.clone())
+            .filter(|(id, _)| !connected_only || data.connected.contains(*id))
+            .map(|(_, h)| h.source.application_key.as_str())
+            .filter(|key| seen.insert(*key))
+            .filter_map(|key| settings.effective_rule(peer_id, key))
             .collect()
     }
     pub fn status(&self, peer_id: &str) -> Status {
-        let takeover_enabled = self.takeover(peer_id).is_some();
-        let rules = self
-            .settings
-            .lock_recover()
+        let settings = self.settings.lock_recover();
+        let follow_same_app = settings.follow_same_app;
+        let takeover_enabled = settings.takeover(peer_id).is_some();
+        let rules = settings
             .rules
             .iter()
             .filter(|p| p.peer_id == peer_id)
             .cloned()
             .collect();
+        drop(settings);
         let peers = self.peers.lock_recover();
         let Some(peer) = peers.get(peer_id) else {
             return Status {
+                follow_same_app,
                 rules,
                 connected_applications: vec![],
                 warning: self.settings_warning.lock_recover().clone(),
@@ -461,6 +516,7 @@ impl Service {
         connected.sort();
         connected.dedup();
         Status {
+            follow_same_app,
             rules,
             takeover_enabled,
             managed_windows: data.hosts.len(),
@@ -476,7 +532,7 @@ impl Service {
     }
     fn save(&self, peer: &Peer, preference: Preference) -> Result<(), String> {
         preference.validate()?;
-        self.update(peer, |next| {
+        self.update(Some(peer), |next| {
             next.rules.retain(|p| {
                 p.peer_id != preference.peer_id || p.application_key != preference.application_key
             });
@@ -485,14 +541,34 @@ impl Service {
     }
     fn save_device(&self, peer: &Peer, device: DevicePreference) -> Result<(), String> {
         device.validate()?;
-        self.update(peer, |next| {
+        self.update(Some(peer), |next| {
             next.devices.retain(|d| d.peer_id != device.peer_id);
             next.devices.push(device);
         })
     }
-    fn update(&self, peer: &Peer, update: impl FnOnce(&mut Settings)) -> Result<(), String> {
+    fn save_follow_same_app(&self, enabled: bool) -> Result<(), String> {
+        self.update(None, |next| next.follow_same_app = enabled)?;
+        // Invalidate inventories started with the old default on every device.
+        // If the last rule was disabled, a quick re-enable needs a new baseline.
+        for (id, peer) in self.peers.lock_recover().iter() {
+            let mut data = peer.data.lock_recover();
+            data.revision += 1;
+            if self.active_rules(id, &data).is_empty() {
+                data.planner.disarm();
+                data.had_connection = false;
+            }
+        }
+        Ok(())
+    }
+    fn update(
+        &self,
+        peer: Option<&Peer>,
+        update: impl FnOnce(&mut Settings),
+    ) -> Result<(), String> {
         let _write = self.writes.lock_recover();
-        peer.check_active().map_err(|e| e.to_string())?;
+        if let Some(peer) = peer {
+            peer.check_active().map_err(|e| e.to_string())?;
+        }
         let mut next = self.settings.lock_recover().clone();
         update(&mut next);
         if next.rules.len() > 256 || next.devices.len() > 64 {
@@ -512,6 +588,11 @@ impl Service {
 pub fn automatic_window_status(app: tauri::AppHandle, endpoint: Device) -> Result<Status, String> {
     endpoint.validate().map_err(|e| e.to_string())?;
     Ok(app.state::<Service>().status(&endpoint.peer_id))
+}
+
+#[tauri::command]
+pub async fn set_follow_same_app(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    blocking(move || app.state::<Service>().save_follow_same_app(enabled)).await
 }
 
 async fn save_device(
@@ -591,24 +672,9 @@ pub async fn set_automatic_window_rule(
 
 async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>) {
     let service = app.state::<Service>();
-    let revision = {
-        let mut data = peer.data.lock_recover();
-        data.planner
-            .set_takeover(service.takeover(&endpoint.peer_id).is_some());
-        if data.disconnecting && data.hosts.is_empty() {
-            data.disconnecting = false;
-        }
-        if service.active_rules(&endpoint.peer_id, &data).is_empty() {
-            data.planner.disarm();
-            data.had_connection = false;
-            data.warning.clear();
-            data.connection_failures.clear();
-            return;
-        }
-        if data.waiting > 0 {
-            return;
-        }
-        data.revision
+    let Some(revision) = service.poll_revision(&endpoint.peer_id, &mut peer.data.lock_recover())
+    else {
+        return;
     };
     let target = match resolve_target(app, endpoint).await {
         Ok(target) => target,
@@ -803,6 +869,187 @@ mod tests {
     fn peer() -> Arc<Peer> {
         Arc::new(Peer::new())
     }
+    fn register_application(p: &Peer, session: &str, key: &str) -> u64 {
+        p.register(
+            session,
+            Source {
+                application_key: key.into(),
+                target_id: session.into(),
+            },
+            42,
+            30,
+        )
+    }
+    fn preference(peer_id: &str, key: &str, mode: Mode) -> Preference {
+        Preference {
+            peer_id: peer_id.into(),
+            application_key: key.into(),
+            name: key.into(),
+            rule: Rule {
+                mode,
+                applications: vec![],
+            },
+        }
+    }
+    #[test]
+    fn default_only_polls_with_a_host_and_follows_new_windows_of_connected_apps_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::load(dir.path().join("settings.json")).unwrap();
+        let id = "device";
+        let p = peer();
+        assert!(service.status(id).follow_same_app);
+        assert!(service.configured_for(id, "feishu"));
+        let window = |id: &str, key: &str| -> DesktopWindowInfo {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "window_id": 1, "application_key": key, "auto_connectable": true,
+                "name": key, "title": "test", "minimized": false, "controlled": false
+            }))
+            .unwrap()
+        };
+        let windows = [
+            window("old", "feishu"),
+            window("other", "browser"),
+            window("preview", "feishu"),
+        ];
+        {
+            let mut data = p.data.lock().unwrap();
+            assert!(service.active_rules(id, &data).is_empty());
+            assert!(service.poll_revision(id, &mut data).is_none());
+        }
+        let intent = p.manual("request", "feishu");
+        {
+            let mut data = p.data.lock().unwrap();
+            data.planner.baseline(&windows[..1]);
+            assert!(service.poll_revision(id, &mut data).is_none());
+            assert!(data.planner.armed, "manual launch still in progress");
+        }
+        let main = register_application(&p, "main", "feishu");
+        intent.resolve();
+        drop(intent);
+        {
+            let mut data = p.data.lock().unwrap();
+            assert!(service.poll_revision(id, &mut data).is_some());
+            assert!(service.rules_for(id, &data, true).is_empty());
+            data.connected.insert("main".into());
+            let rules = service.rules_for(id, &data, true);
+            assert_eq!(rules, [Rule::same_app("feishu")]);
+            data.planner.observe(&windows, &rules, 0);
+            let (candidate, _) = data
+                .planner
+                .candidate(&windows, &rules, std::iter::empty(), 0)
+                .unwrap();
+            assert_eq!(candidate.id, "preview");
+        }
+        let preview = register_application(&p, "preview", "feishu");
+        assert_eq!(service.active_rules(id, &p.data.lock().unwrap()).len(), 1);
+        p.closed("preview", 42, preview);
+        {
+            let mut data = p.data.lock().unwrap();
+            let rules = service.rules_for(id, &data, true);
+            data.planner.observe(&windows, &rules, 10_000);
+            assert!(data
+                .planner
+                .candidate(&windows, &rules, std::iter::empty(), 10_000)
+                .is_none());
+        }
+        p.closed("main", 42, main);
+        assert!(service
+            .poll_revision(id, &mut p.data.lock().unwrap())
+            .is_none());
+        assert!(service.status(id).rules.is_empty());
+    }
+
+    #[test]
+    fn legacy_and_current_files_default_on_but_an_explicit_off_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let id = uuid::Uuid::new_v4().to_string();
+        let legacy = serde_json::json!([{
+            "peerId": id, "applicationKey": "editor", "name": "Editor", "rule": {"mode": "off"}
+        }]);
+        let current = serde_json::json!({"rules": legacy, "devices": []});
+        for value in [legacy, current] {
+            fs::write(&path, value.to_string()).unwrap();
+            let service = Service::load(path.clone()).unwrap();
+            let status = serde_json::to_value(service.status(&id)).unwrap();
+            assert_eq!(status["followSameApp"], true);
+            assert!(service.configured_for(&id, "browser"));
+            assert!(service.configured_for("other", "editor"));
+            assert!(!service.configured_for(&id, "editor"));
+            let p = peer();
+            register_application(&p, "session", "editor");
+            assert!(service
+                .active_rules(&id, &p.data.lock().unwrap())
+                .is_empty());
+            service
+                .save_device(
+                    &p,
+                    DevicePreference {
+                        peer_id: id.clone(),
+                        enabled: true,
+                        video_fps: 30,
+                    },
+                )
+                .unwrap();
+            assert!(service.configured_for(&id, "editor"));
+            assert_eq!(
+                service.active_rules(&id, &Data::default())[0].mode,
+                Mode::All
+            );
+        }
+    }
+
+    #[test]
+    fn global_toggle_persists_invalidates_all_peers_and_preserves_explicit_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let service = Service::load(path.clone()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let first = peer();
+        let second = peer();
+        for (device, p) in [(&id, &first), (&other, &second)] {
+            service
+                .peers
+                .lock()
+                .unwrap()
+                .insert(device.clone(), p.clone());
+            register_application(p, "session", "editor");
+            p.data.lock().unwrap().planner.baseline(&[]);
+        }
+        service
+            .save(&first, preference(&id, "editor", Mode::SameApp))
+            .unwrap();
+        service
+            .save(&second, preference(&other, "browser", Mode::Off))
+            .unwrap();
+        service.save_follow_same_app(false).unwrap();
+        for p in [&first, &second] {
+            assert_eq!(p.data.lock().unwrap().revision, 2);
+        }
+        assert!(first.data.lock().unwrap().planner.armed);
+        assert!(!second.data.lock().unwrap().planner.armed);
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["followSameApp"], false);
+        assert_eq!(
+            json["rules"][0]["rule"],
+            serde_json::json!({"mode":"same_app", "applications":[]})
+        );
+        let loaded = Service::load(path).unwrap();
+        assert!(!loaded.status(&id).follow_same_app);
+        assert!(loaded.configured_for(&id, "editor"));
+        assert!(!loaded.configured_for(&other, "editor"));
+        assert_eq!(
+            loaded.active_rules(&id, &first.data.lock().unwrap()),
+            [Rule::same_app("editor")]
+        );
+        assert!(loaded
+            .active_rules(&other, &second.data.lock().unwrap())
+            .is_empty());
+        loaded.save_follow_same_app(true).unwrap();
+        assert!(loaded.configured_for(&other, "editor"));
+        assert!(!loaded.configured_for(&other, "browser"));
+    }
     #[tokio::test]
     async fn forget_cancels_inflight_poll_and_retires_only_the_revoked_device() {
         let dir = tempfile::tempdir().unwrap();
@@ -945,6 +1192,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("auto-connect-{}", uuid::Uuid::new_v4()));
         let path = dir.join("rules.json");
         let service = Service::load(path.clone()).unwrap();
+        service.save_follow_same_app(false).unwrap();
         let peer_id = uuid::Uuid::new_v4().to_string();
         for key in ["gpt", "idea"] {
             service
@@ -1020,6 +1268,8 @@ mod tests {
         fs::write(&path, b"broken settings").unwrap();
         let service = Service::open(path.clone());
         assert!(service.settings.lock().unwrap().rules.is_empty());
+        assert!(!service.configured_for("device", "editor"));
+        assert!(!service.status("device").follow_same_app);
         assert!(!service.status("device").warning.is_empty());
         assert_eq!(fs::read(path).unwrap(), b"broken settings");
         fs::remove_dir_all(dir).unwrap();

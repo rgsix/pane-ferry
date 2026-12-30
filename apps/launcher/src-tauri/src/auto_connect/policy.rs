@@ -9,6 +9,7 @@ pub const CLOSE_COOLDOWN_MS: u64 = 5_000;
 pub enum Mode {
     #[default]
     Off,
+    SameApp,
     All,
     Selected,
 }
@@ -21,6 +22,14 @@ pub struct Rule {
     pub applications: Vec<String>,
 }
 impl Rule {
+    /// Bind only the in-memory planner rule to its owner. The preference on
+    /// disk already stores the application key outside the rule.
+    pub fn same_app(owner: &str) -> Self {
+        Self {
+            mode: Mode::SameApp,
+            applications: vec![owner.to_owned()],
+        }
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.applications.len() > 128
             || self
@@ -37,7 +46,7 @@ impl Rule {
             && match self.mode {
                 Mode::Off => false,
                 Mode::All => true,
-                Mode::Selected => window
+                Mode::SameApp | Mode::Selected => window
                     .application_key
                     .as_ref()
                     .is_some_and(|id| self.applications.contains(id)),
@@ -223,6 +232,50 @@ mod tests {
         now: u64,
     ) -> Option<(DesktopWindowInfo, String)> {
         p.candidate(w, r, std::iter::empty(), now)
+    }
+    #[test]
+    fn same_app_binds_only_the_owner_key_and_obeys_the_existing_window_boundary() {
+        let stored: Rule = serde_json::from_str(r#"{"mode":"same_app"}"#).unwrap();
+        stored.validate().unwrap();
+        assert_eq!(stored.mode, Mode::SameApp);
+        assert!(stored.applications.is_empty());
+        let mut p = Planner::default();
+        let rules = [Rule::same_app("feishu")];
+        let old = window("existing", "feishu");
+        p.baseline(from_ref(&old));
+        let mut other = window("other", "browser");
+        other.app_id = Some("feishu".into());
+        let mut legacy = window("legacy", "feishu");
+        legacy.application_key = None;
+        let mut popup = window("popup", "feishu");
+        popup.auto_connectable = false;
+        let mut preview = window("preview", "feishu");
+        preview.app_id = None;
+        let windows = [old, other, legacy, popup, preview];
+        p.observe(&windows, &rules, 1);
+        let (w, _) = next(&p, &windows, &rules, 1).unwrap();
+        assert_eq!(w.id, "preview");
+        p.finish(&w.id, false, 1);
+        assert!(next(&p, &windows, &rules, 2).is_none());
+    }
+    #[test]
+    fn adding_a_second_app_keeps_the_first_apps_pending_window_only() {
+        let mut p = Planner::default();
+        let rules = [Rule::same_app("editor"), Rule::same_app("browser")];
+        p.baseline(&[]);
+        let mut windows = vec![
+            window("editor-new", "editor"),
+            window("browser-old", "browser"),
+        ];
+        p.observe(&windows, &rules[..1], 1);
+        windows.push(window("browser-new", "browser"));
+        p.observe(&windows, &rules, 2);
+        for expected in ["editor-new", "browser-new"] {
+            let (w, _) = next(&p, &windows, &rules, 2).unwrap();
+            assert_eq!(w.id, expected);
+            p.finish(&w.id, false, 2);
+        }
+        assert!(next(&p, &windows, &rules, 3).is_none());
     }
     #[test]
     fn multiple_applications_union_rules_and_connect_each_window_once() {

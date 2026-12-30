@@ -946,6 +946,7 @@ fn main() {
                 start_desktop,
                 resume_session,
                 auto_connect::automatic_window_status,
+                auto_connect::set_follow_same_app,
                 auto_connect::set_automatic_window_rule,
                 auto_connect::set_device_window_takeover,
                 auto_connect::disconnect_device_windows,

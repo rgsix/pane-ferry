@@ -173,8 +173,17 @@ const enabledRules = computed(() => automaticStatus.value.rules.filter(item => i
 const automaticKey = computed(() => automaticById.value.has(automaticApp.value)
   ? automaticApp.value : automaticOptions.value.find(app => app.connected)?.id || automaticOptions.value[0]?.id || "");
 const automaticUnavailable = computed(() => automaticById.value.get(automaticKey.value)?.unavailableReason || "");
-const automaticRule = computed<AutomaticRule>(() => automaticStatus.value.rules.find(
-  item => item.applicationKey === automaticKey.value)?.rule || { mode: "off", applications: [] });
+const savedAutomaticRule = computed(() => automaticStatus.value.rules.find(
+  item => item.applicationKey === automaticKey.value)?.rule);
+const automaticRule = computed<AutomaticRule>(() => savedAutomaticRule.value ?? {
+  mode: automaticStatus.value.followSameApp ? "same_app" : "off", applications: [],
+});
+const automaticRuleHint = computed(() => {
+  if (automaticSaving.value) return "正在保存…";
+  const origin = savedAutomaticRule.value ? "此应用已单独设置" : "此应用使用默认设置";
+  if (automaticRule.value.mode === "off") return origin + "，不自动接入新窗口。";
+  return origin + (automaticById.value.get(automaticKey.value)?.connected ? "，规则已生效。" : "，连接后生效。");
+});
 const allowedApplications = computed(() => new Set(automaticRule.value.applications));
 async function readAutomatic() {
   if (!valid.value || automaticSaving.value) return;
@@ -187,6 +196,20 @@ async function readAutomatic() {
   } catch {
     if (!disposed && signature() === endpointKey(sent) && revision === automaticRevision)
       automaticError.value = "自动接入设置暂时无法读取。";
+  }
+}
+async function setFollowSameApp(enabled: boolean) {
+  if (automaticSaving.value || !valid.value) return;
+  const revision = ++automaticRevision;
+  automaticSaving.value = true; automaticError.value = "";
+  try {
+    await invoke("set_follow_same_app", { enabled });
+    if (!disposed) automaticStatus.value.followSameApp = enabled;
+  } catch {
+    if (!disposed) automaticError.value = "默认设置保存失败，原设置保留，请重试。";
+  } finally {
+    automaticSaving.value = false;
+    if (!disposed && revision !== automaticRevision) void readAutomatic();
   }
 }
 async function saveAutomatic(rule: AutomaticRule) {
@@ -222,8 +245,10 @@ async function deviceWindowAction(disconnect = false) {
   } finally { automaticSaving.value = false; }
 }
 function changeAutomaticMode(event: Event) {
-  const mode = (event.target as HTMLSelectElement).value as AutomaticMode;
-  void saveAutomatic({ mode, applications: [...automaticRule.value.applications] });
+  const select = event.target as HTMLSelectElement;
+  const mode = select.value as AutomaticMode;
+  select.value = automaticRule.value.mode;
+  void saveAutomatic({ mode, applications: mode === "same_app" ? [] : [...automaticRule.value.applications] });
 }
 function changeAutomaticApplication(id: string, event: Event) {
   const applications = new Set(automaticRule.value.applications);
@@ -1278,8 +1303,18 @@ onUnmounted(() => {
           <button v-if="catalogApps.length > 12 && !search.trim()" class="expand-catalog" :aria-expanded="catalogExpanded" @click="catalogExpanded = !catalogExpanded">{{ catalogExpanded ? "收起列表 ↑" : `显示全部 ${catalogApps.length} 个应用 ↓` }}</button>
           <p v-if="apps.length && !catalogCurrent" class="hint">设备已改变，请刷新当前设备的应用。</p>
         </section>
-        <details v-if="valid" class="panel automatic-windows"><summary class="settings-summary"><span>新窗口自动接入</span><span class="subtle-label">按应用配置 · 更改自动生效</span></summary>
-          <p v-if="automaticStatus.takeoverEnabled" class="hint" role="status">全窗口接管已开启；以下应用级规则保留，停止接管后恢复生效。</p>
+        <details v-if="valid" class="panel automatic-windows">
+          <summary class="settings-summary"><span>新窗口自动接入</span><span class="subtle-label">{{ automaticStatus.followSameApp ? "默认接入同应用新窗口" : "默认不自动接入" }}{{ automaticStatus.takeoverEnabled ? " · 当前设备全窗口接管中" : "" }}</span></summary>
+          <div class="setting-row">
+            <div>
+              <label for="follow-same-app">连接应用时默认自动接入同应用新窗口</label>
+              <p id="follow-same-app-hint" class="hint">适用于所有设备，例如飞书图片预览、独立弹窗或浏览器新窗口。可在下方为单个应用关闭或扩大接入范围。</p>
+            </div>
+            <input id="follow-same-app" type="checkbox" aria-describedby="follow-same-app-hint"
+              :checked="automaticStatus.followSameApp" :disabled="automaticSaving"
+              @click.prevent="setFollowSameApp(!automaticStatus.followSameApp)" />
+          </div>
+          <p v-if="automaticStatus.takeoverEnabled" class="hint" role="status">当前设备已开启全窗口接管，停止接管后恢复默认设置和单个应用的规则。</p>
           <fieldset v-if="automaticOptions.length" class="automatic-applications" :disabled="automaticSaving || automaticStatus.takeoverEnabled">
           <legend>按应用配置新窗口接入</legend>
           <p class="hint">应用连接期间，按它的规则接入远端新窗口。多个应用可以同时开启，同一窗口只显示一次，手动连接不会重复打开。</p>
@@ -1291,7 +1326,10 @@ onUnmounted(() => {
             </label>
             <label for="automatic-mode">该应用连接时
               <select id="automatic-mode" :value="automaticRule.mode" :disabled="automaticSaving" @change="changeAutomaticMode">
-                <option value="off">不自动接入</option><option value="all" :disabled="Boolean(automaticUnavailable)">接入全部新窗口</option><option value="selected" :disabled="Boolean(automaticUnavailable)">仅接入指定应用的新窗口</option>
+                <option value="off">不自动接入</option>
+                <option value="same_app" :disabled="Boolean(automaticUnavailable)">仅接入同应用新窗口</option>
+                <option value="selected" :disabled="Boolean(automaticUnavailable)">仅接入指定应用的新窗口</option>
+                <option value="all" :disabled="Boolean(automaticUnavailable)">接入全部新窗口</option>
               </select>
             </label>
           </div>
@@ -1303,14 +1341,14 @@ onUnmounted(() => {
               <input type="checkbox" :checked="allowedApplications.has(app.id)" @change="changeAutomaticApplication(app.id, $event)" />{{ app.name }}
             </label>
           </fieldset>
-          <p v-if="!automaticUnavailable" class="hint" role="status">{{ automaticSaving ? "正在保存…" : automaticRule.mode === "off" ? "此应用未开启自动接入。" : automaticById.get(automaticKey)?.connected ? "此应用已连接，规则在后台生效。" : "设置已保存，连接此应用后生效。" }}</p>
+          <p v-if="!automaticUnavailable && !automaticStatus.takeoverEnabled" class="hint" role="status">{{ automaticRuleHint }}</p>
           <ul v-if="enabledRules.length" class="automatic-enabled">
             <li v-for="item in enabledRules" :key="item.applicationKey">
-              {{ item.name }} · {{ item.rule.mode === "all" ? "全部新窗口" : `指定 ${item.rule.applications.length} 个应用` }} · {{ automaticById.get(item.applicationKey)?.connected ? "已连接" : automaticById.get(item.applicationKey)?.unavailableReason ? "入口不可用" : "待连接" }}
+              {{ item.name }} · {{ item.rule.mode === "all" ? "全部新窗口" : item.rule.mode === "same_app" ? "同应用新窗口" : `指定 ${item.rule.applications.length} 个应用` }} · {{ automaticById.get(item.applicationKey)?.connected ? "已连接" : automaticById.get(item.applicationKey)?.unavailableReason ? "入口不可用" : "待连接" }}
             </li>
           </ul>
           </fieldset>
-          <p class="hint">应用级规则仅接入启用后新出现的窗口。关闭接收窗口后冷却 5 秒；仍然存在的同一个窗口不会反复弹回，随时可以手动重连。退出启动器后停止自动接入。</p>
+          <p class="hint">应用级规则仅接入启用后新出现的窗口。关闭接收窗口后冷却 5 秒，同一个窗口不会反复弹回，随时可以手动重连。退出启动器后停止自动接入。</p>
           <p v-if="automaticError || (!automaticStatus.takeoverEnabled && automaticStatus.warning)" class="alert error" role="alert">{{ automaticError || automaticStatus.warning }}</p>
         </details>
         <section v-if="custom.length" class="catalog">

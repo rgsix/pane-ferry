@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { automaticApplications } from "../src/automatic-windows.ts";
+import { automaticApplications, emptyAutomaticStatus } from "../src/automatic-windows.ts";
+
+test("same-app following defaults on without creating per-device rules or enabling takeover", () => {
+  const status = emptyAutomaticStatus();
+  assert.equal(status.followSameApp, true);
+  assert.equal(status.takeoverEnabled, false);
+  assert.deepEqual(status.rules, []);
+  assert.deepEqual(status.connectedApplications, []);
+  assert.equal(status.managedWindows, 0);
+});
 
 test("application choices merge catalog, uncatalogued service and saved rules without using window titles", () => {
   const apps = [{ id: "gpt", name: "ChatGPT" }];
