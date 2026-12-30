@@ -7,6 +7,8 @@ mod displays;
 mod dynamic;
 #[path = "publisher/isolation.rs"]
 mod isolation;
+#[path = "publisher/minimized.rs"]
+mod minimized;
 use paneferry_backend_windows::extension::{Backend, Display, Mode, Output};
 use paneferry_backend_windows::{
     Application, Geometry, Input, Placement, Rect, Target, VideoFrame, WindowSystem,
@@ -48,6 +50,9 @@ struct Observed {
     restored: usize,
     detached: usize,
     dead: bool,
+    minimized: bool,
+    hide_utility: bool,
+    desktop_restores: usize,
     rect: Option<Rect>,
     fullscreen: bool,
     fps: u32,
@@ -254,17 +259,25 @@ impl WindowSystem for Fixture {
         Ok(vec![window, utility])
     }
     fn geometry(&mut self, t: &Target) -> Result<Geometry> {
-        ensure!(
-            !self.observed.lock().unwrap().dead && t.started == 42,
-            "session_exited"
-        );
+        let host = self.observed.lock().unwrap();
+        ensure!(!host.dead && t.started == 42, "session_exited");
+        let minimized = t.id == "win-fixture" && host.minimized;
+        let hidden = t.id == "win-utility" && host.hide_utility;
         Ok(Geometry {
             content_revision: 0,
             title: "Windows fixture".into(),
-            width: 640,
-            height: 480,
-            visible: true,
+            width: if minimized { 1000 } else { 640 },
+            height: if minimized { 760 } else { 480 },
+            visible: !minimized && !hidden,
+            minimized,
         })
+    }
+    fn restore_for_attach(&mut self, t: &Target) -> Result<()> {
+        ensure!(self.geometry(t)?.minimized, "unexpected desktop restore");
+        let mut host = self.observed.lock().unwrap();
+        host.minimized = false;
+        host.desktop_restores += 1;
+        Ok(())
     }
     fn placement(&mut self, t: &Target) -> Result<Placement> {
         self.geometry(t)?;
@@ -329,7 +342,7 @@ impl WindowSystem for Fixture {
         Ok(())
     }
     fn attach(&mut self, t: &Target, fps: u32) -> Result<()> {
-        self.geometry(t)?;
+        ensure!(self.geometry(t)?.visible, "capture before restore");
         self.attached = true;
         self.next = 0;
         let mut observed = self.observed.lock().unwrap();

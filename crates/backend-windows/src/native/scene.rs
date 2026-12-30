@@ -212,7 +212,15 @@ impl Scene {
             };
             return Ok(());
         }
-        let windows = all_windows()?;
+        // A minimized anchor has no usable DWM bounds. Retire its layers and
+        // stale input layout even if an owned popup remains visible.
+        let iconic = unsafe { IsIconic(hwnd(&self.anchor)).as_bool() };
+        let windows = if iconic {
+            self.presented = None;
+            Vec::new()
+        } else {
+            all_windows()?
+        };
         let mut roots = HashSet::from([self.anchor.handle]);
         // New independent windows from this exact process join the scene. Other
         // already-open projects stay outside it; HWND reuse has a new identity.
@@ -274,7 +282,16 @@ impl Scene {
         }
         // EnumWindows gives front-to-back order; paint the anchor/back layers first.
         surfaces.reverse();
-        let mut rect = bounds(&self.anchor)?;
+        let mut rect = if iconic {
+            let normal = window_placement(hwnd(&self.anchor))?.rcNormalPosition;
+            paneferry_protocol::dimensions(
+                normal.right.abs_diff(normal.left),
+                normal.bottom.abs_diff(normal.top),
+            )?;
+            normal
+        } else {
+            bounds(&self.anchor)?
+        };
         for surface in &surfaces {
             rect.left = rect.left.min(surface.rect.left);
             rect.top = rect.top.min(surface.rect.top);
@@ -323,6 +340,12 @@ impl Scene {
             width: self.layout.width,
             height: self.layout.height,
             visible: !self.layout.surfaces.is_empty(),
+            minimized: self.anchor.monitor.is_none()
+                && self.layout.surfaces.is_empty()
+                && unsafe {
+                    IsWindowVisible(hwnd(&self.anchor)).as_bool()
+                        && IsIconic(hwnd(&self.anchor)).as_bool()
+                },
         }
     }
     #[cfg(test)]

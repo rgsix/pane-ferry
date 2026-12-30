@@ -197,10 +197,17 @@ impl WindowSystem for PublishingDesktop {
     }
     fn geometry(&mut self, target: &Target) -> Result<Geometry> {
         if let Some(worker) = self.worker.as_ref().filter(|w| w.target.id == target.id) {
+            // The window may have been minimized after the last frame was queued.
+            if target.monitor.is_none() && unsafe { IsIconic(hwnd(target)).as_bool() } {
+                return window_geometry(target);
+            }
             validate(target)?;
             return Ok(worker.snapshot.lock().unwrap().0.clone());
         }
         self.control.geometry(target)
+    }
+    fn restore_for_attach(&mut self, target: &Target) -> Result<()> {
+        self.control.restore_for_attach(target)
     }
     fn placement(&mut self, target: &Target) -> Result<crate::Placement> {
         self.control.placement(target)

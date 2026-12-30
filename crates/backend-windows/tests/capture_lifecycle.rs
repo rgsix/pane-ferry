@@ -201,3 +201,50 @@ fn maximize_restore_and_activity_rate_changes_keep_capture_alive() -> Result<()>
     desktop.detach();
     Ok(())
 }
+
+#[test]
+#[ignore = "minimizes and restores only the dedicated PANEFERRY_RESIZE_FIXTURE_PID window"]
+fn minimized_catalog_entry_keeps_identity_and_restores_before_wgc() -> Result<()> {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{ShowWindow, SW_SHOWMINNOACTIVE},
+    };
+    let pid: u32 = std::env::var("PANEFERRY_RESIZE_FIXTURE_PID")?.parse()?;
+    let _runtime = CaptureRuntime::new()?;
+    let mut desktop = paneferry_backend_windows::PublishingDesktop::new()?;
+    let target = desktop
+        .windows()?
+        .into_iter()
+        .find(|w| w.pid == pid && w.auto_connectable)
+        .context("missing fixture")?;
+    let normal = desktop.placement(&target)?;
+    ensure!(!normal.fullscreen, "start fixture in a normal window");
+    let minimize = || unsafe {
+        let _ = ShowWindow(HWND(target.handle as *mut _), SW_SHOWMINNOACTIVE);
+    };
+    minimize();
+    let listed = desktop
+        .windows()?
+        .into_iter()
+        .find(|w| w.id == target.id)
+        .context("minimized fixture disappeared")?;
+    let g = desktop.geometry(&listed)?;
+    ensure!(g.minimized && !g.visible, "invalid minimized state");
+    ensure!(
+        (g.width, g.height) == (normal.outer.width, normal.outer.height),
+        "iconic bounds published"
+    );
+    desktop.restore_for_attach(&listed)?;
+    desktop.attach(&listed, 30)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while desktop.frame(&listed)?.is_none() {
+        ensure!(Instant::now() < deadline, "no frame after restore");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    minimize();
+    ensure!(!desktop.geometry(&listed)?.visible, "stale worker snapshot");
+    ensure!(desktop.frame(&listed)?.is_none(), "minimized frame");
+    desktop.detach();
+    desktop.restore_for_attach(&listed)?;
+    Ok(())
+}

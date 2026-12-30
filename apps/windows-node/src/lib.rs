@@ -354,10 +354,11 @@ impl Client {
     fn attach(&mut self, id: &str) -> Result<()> {
         self.shared()?;
         ensure!(self.video && self.session.is_none(), "invalid_request");
-        let target = {
+        let (target, isolated) = {
             let mut state = self.state.lock().unwrap();
             ensure!(state.sharing, "sharing_disabled");
-            if state.isolation.contains(id) {
+            let isolated = state.isolation.contains(id);
+            if isolated {
                 state.check_lease(id, self.system.as_mut(), Instant::now())?;
             }
             if let Some(monitor) = state
@@ -373,9 +374,12 @@ impl Client {
                 .ok_or_else(|| anyhow::anyhow!("session_expired"))?;
             ensure!(session.controller.is_none(), "session_controlled");
             session.controller = Some(self.id);
-            session.target.clone()
+            (session.target.clone(), isolated)
         };
         let result = (|| {
+            if !isolated && target.monitor.is_none() && self.system.geometry(&target)?.minimized {
+                self.system.restore_for_attach(&target)?;
+            }
             self.system.attach(&target, self.fps)?;
             let geometry = self.system.geometry(&target)?;
             self.geometry = Some(geometry);
@@ -595,7 +599,7 @@ impl Client {
                     let Ok(g) = self.system.geometry(&target) else {
                         continue;
                     };
-                    if !g.visible {
+                    if !g.visible && !g.minimized {
                         continue;
                     }
                     let state = self.state.lock().unwrap();
@@ -605,7 +609,8 @@ impl Client {
                         .find(|(_, s)| s.target.id == target.id);
                     windows.push(json!({
                         "id":target.id,"window_id":windows.len()+1,"name":target.name,"title":g.title,
-                        "icon_png":target.icon_png.take(),"minimized":false,
+                        "icon_png":target.icon_png.take(),"minimized":g.minimized,
+                        "width":g.width,"height":g.height,
                         "controlled":existing.is_some_and(|(_,s)|s.controller.is_some()),
                         "session_id":existing.map(|(id,_)|id),"application_key":target.application_key,
                         "auto_connectable":target.auto_connectable
@@ -1349,6 +1354,7 @@ mod geometry_tests {
                 },
                 height: 480,
                 visible: true,
+                minimized: false,
             })
         }
         fn attach(&mut self, _: &Target, _: u32) -> Result<()> {

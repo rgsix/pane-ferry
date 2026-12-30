@@ -79,6 +79,8 @@ pub struct Geometry {
     pub width: u32,
     pub height: u32,
     pub visible: bool,
+    #[serde(default)]
+    pub minimized: bool,
 }
 
 pub struct VideoFrame {
@@ -175,6 +177,10 @@ pub trait WindowSystem {
     }
     fn windows(&mut self) -> Result<Vec<Target>>;
     fn geometry(&mut self, target: &Target) -> Result<Geometry>;
+    /// Only an authorized desktop attachment may restore into the foreground.
+    fn restore_for_attach(&mut self, _target: &Target) -> Result<()> {
+        anyhow::bail!("window_unavailable")
+    }
     /// Both methods must revalidate the local window and its process, even
     /// during crash recovery without an attached capture worker.
     fn placement(&mut self, _target: &Target) -> Result<Placement> {

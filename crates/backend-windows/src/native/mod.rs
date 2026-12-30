@@ -274,24 +274,47 @@ fn title(window: HWND) -> String {
         .collect()
 }
 
+fn window_placement(window: HWND) -> Result<WINDOWPLACEMENT> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(window, &mut placement) }.context("window_unavailable")?;
+    let r = placement.rcNormalPosition;
+    ensure!(r.right > r.left && r.bottom > r.top, "window_unavailable");
+    Ok(placement)
+}
+
+// DWM can report the taskbar icon's rectangle while a window is minimized.
+// Only dimensions are needed here, so the workspace origin doesn't matter.
+fn window_dimensions(target: &Target) -> Result<(u32, u32, bool)> {
+    let iconic = unsafe { IsIconic(hwnd(target)).as_bool() };
+    let rect = if iconic {
+        window_placement(hwnd(target))?.rcNormalPosition
+    } else {
+        bounds(target)?
+    };
+    let width = rect.right.abs_diff(rect.left);
+    let height = rect.bottom.abs_diff(rect.top);
+    paneferry_protocol::dimensions(width, height)?;
+    Ok((width, height, iconic))
+}
+
 fn window_geometry(target: &Target) -> Result<Geometry> {
     validate(target)?;
-    let rect = bounds(target)?;
     if target.monitor.is_some() {
-        let (width, height) = monitor::canvas(rect);
+        let (width, height) = monitor::canvas(bounds(target)?);
         return Ok(Geometry {
             content_revision: 0,
             title: target.name.clone(),
             width,
             height,
             visible: true,
+            minimized: false,
         });
     }
-    let (width, height) = (
-        (rect.right - rect.left) as u32,
-        (rect.bottom - rect.top) as u32,
-    );
-    paneferry_protocol::dimensions(width, height)?;
+    let (width, height, iconic) = window_dimensions(target)?;
+    let shown = unsafe { IsWindowVisible(hwnd(target)).as_bool() };
     let current = title(hwnd(target));
     Ok(Geometry {
         content_revision: 0,
@@ -302,10 +325,25 @@ fn window_geometry(target: &Target) -> Result<Geometry> {
         },
         width,
         height,
-        visible: unsafe {
-            IsWindowVisible(hwnd(target)).as_bool() && !IsIconic(hwnd(target)).as_bool()
-        },
+        visible: shown && !iconic,
+        minimized: shown && iconic,
     })
+}
+
+fn wait_for_restore(target: &Target) -> Result<()> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_millis(300);
+    loop {
+        validate(target)?;
+        let window = hwnd(target);
+        if unsafe { IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() }
+            && bounds(target).is_ok_and(|r| (r.left, r.top) != (-32000, -32000))
+        {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "window_unavailable");
+        std::thread::sleep(Duration::from_millis(12));
+    }
 }
 
 impl Desktop {
@@ -488,11 +526,10 @@ impl Desktop {
         Ok(())
     }
 }
-// Owned top-level dialogs are separate WGC surfaces. Child controls remain in
-// their parent's capture; no-activate menus/tooltips and tray helpers do not.
-unsafe fn visible_surface(window: HWND) -> bool {
+// Minimized roots remain catalog entries. Scene composition separately
+// requires each surface to be visible and non-iconic.
+unsafe fn catalog_surface(window: HWND) -> bool {
     if !IsWindowVisible(window).as_bool()
-        || IsIconic(window).as_bool()
         || window == GetShellWindow()
         || GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_CHILD.0 != 0
         || GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0
@@ -514,7 +551,7 @@ unsafe fn visible_surface(window: HWND) -> bool {
 unsafe fn application_owner(window: HWND) -> Option<HWND> {
     let mut root = window;
     for _ in 0..16 {
-        if !visible_surface(root) {
+        if !catalog_surface(root) {
             return None;
         }
         let owner = GetWindow(root, GW_OWNER).unwrap_or_default();
@@ -635,15 +672,9 @@ unsafe fn describe_with_path(window: HWND, name: String) -> Option<(Target, Stri
         auto_connectable,
         icon_png: None,
     };
-    if validate(&target).is_ok()
-        && bounds(&target).is_ok_and(|r| {
-            paneferry_protocol::dimensions((r.right - r.left) as u32, (r.bottom - r.top) as u32)
-                .is_ok()
-        })
-    {
-        return Some((target, path));
-    }
-    None
+    validate(&target).ok()?;
+    window_dimensions(&target).ok()?;
+    Some((target, path))
 }
 
 impl WindowSystem for Desktop {
@@ -689,6 +720,22 @@ impl WindowSystem for Desktop {
         }
         window_geometry(target)
     }
+    fn restore_for_attach(&mut self, target: &Target) -> Result<()> {
+        ensure!(target.monitor.is_none(), "input_unsupported");
+        validate(target)?;
+        let window = hwnd(target);
+        unsafe {
+            if IsIconic(window).as_bool() {
+                ensure!(
+                    application_owner(window) == Some(window)
+                        && !scene::claimed_as_secondary(window),
+                    "window_unavailable"
+                );
+                let _ = ShowWindow(window, SW_RESTORE);
+            }
+        }
+        wait_for_restore(target)
+    }
     fn placement(&mut self, target: &Target) -> Result<crate::Placement> {
         adaptive::placement(target)
     }
@@ -697,6 +744,10 @@ impl WindowSystem for Desktop {
     }
     fn attach(&mut self, target: &Target, fps: u32) -> Result<()> {
         validate(target)?;
+        ensure!(
+            target.monitor.is_some() || !unsafe { IsIconic(hwnd(target)).as_bool() },
+            "window_unavailable"
+        );
         self.detach();
         self.hardware_failed = false;
         self.quality = 1000;
