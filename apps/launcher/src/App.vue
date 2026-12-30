@@ -1446,12 +1446,23 @@ onUnmounted(() => {
             <button :class="{ 'primary-action': !localNode?.sharing_enabled }" :disabled="localBusy || !localNode" @click="toggleSharing">{{ localNode?.sharing_enabled ? "停止共享" : "开启共享" }}</button>
           </div>
           <p v-if="localNode?.audio_takeover_supported" class="hint">共享开启时，已配对设备可以接管本机声音。接管期间可随时在这里恢复本机外放。</p>
+          <div v-if="localNode?.display_extension_source" class="setting-row separated">
+            <div>
+              <h3>无线扩展副屏</h3>
+              <p id="extension-hint" class="hint">
+                <template v-if="localNode.display_extension_hint">{{ localNode.display_extension_hint }}</template>
+                <template v-else-if="localNode.platform === 'macos'">前往「应用工作台」选择目标设备。对方接受邀请后，Mac 会创建一块独立虚拟屏。</template>
+                <template v-else>已就绪（独立虚拟屏，不占用现有显示器）。前往「应用工作台」选择目标设备即可将本机桌面扩展过去。</template>
+              </p>
+            </div>
+            <button type="button" aria-describedby="extension-hint" @click="activePage = 'apps'">前往应用工作台</button>
+          </div>
           <div v-if="localNode && isolationHost" class="setting-row separated">
             <div>
               <h3 id="isolation-label">双人并发隔离屏</h3>
               <p id="isolation-hint" class="hint">
-                <template v-if="localNode.platform === 'windows' && !isolationAvailable">{{ localNode.display_extension_hint || "暂无空闲扩展屏。请先结束占用副屏的共享或屏幕扩展。" }}</template>
-                <template v-else-if="localNode.platform === 'windows'">远端选择「并发隔离」后，窗口会移到虚拟显示器或空闲的扩展屏。常规输入不抢前台，部分应用需要临时激活。关闭此选项会收回全部窗口。</template>
+                <template v-if="localNode.platform === 'windows' && !isolationAvailable">{{ localNode.display_extension_hint || "未检测到虚拟显示器驱动，请先安装 Parsec Virtual Display Driver 后重试。" }}</template>
+                <template v-else-if="localNode.platform === 'windows'">远端选择「并发隔离」后，窗口会移到独立虚拟屏，不占用现有显示器。常规输入不抢前台，部分应用需要临时激活。关闭此选项会收回全部窗口。</template>
                 <template v-else-if="!isolationAvailable">这台 Mac 暂不支持虚拟隔离屏。</template>
                 <template v-else>远端选择「独立运行」时，应用窗口会移至独立虚拟屏，不遮挡主屏，常规输入不抢前台焦点。部分菜单和快捷键可能需要临时激活应用。</template>
               </p>

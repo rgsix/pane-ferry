@@ -160,8 +160,9 @@ Windows 发布器沿用 RWP/1 与 RWN/2。窗口和整桌面按 `hello` 的 `nat
 - 本机开启隔离后声明 `window.concurrent.v1` 和 `app.launch_mode`，应用目录项带 `launch_modes:["desktop","isolated"]`。省略 `launch_mode` 或 `isolated` 时默认普通窗口。隔离开关关闭时请求隔离返回 `launch_mode_unavailable`。应用会话的 `session.started`、`session.snapshot`、`session.list` 报告实际 `launch_mode`。
 - 隔离会话的常规输入使用后台窗口消息，只有 `window.focus {window_id:1,activate:true}` 请求一次前台激活。成功后在目标仍处于前台时使用系统输入，失去前台后恢复后台投递。`window.restore` 仅撤销自适应调整。预创建或意外断线的隔离会话保留 20 秒，主动断开立即归还。收回和关闭隔离均向已连接控制端发送 `session.exited`。
 - 本机管理管道独占 `isolation.set {enabled}` 和 `isolation.reclaim`。两者返回本机 `node.info`，含 `concurrent_isolation_supported`、`isolation_available`、`isolation_enabled`、`isolated_window_count` 和 `isolated_windows`。收回不修改开关。远端不返回这些管理字段。
-- Windows 声明 `display.extension.source.v1`、`display.extension.resume.v1`、`display.extension.feedback.v1`、`display.extension.mode.v1` 和 `display.extension.touch.v1`，沿用[屏幕扩展协议](#屏幕扩展)。本机 `display.extension.offer` 返回 `display.extension.offered`，`display.extension.local`（也接受 `display.extension.status`）、`display.extension.input` 和 `display.extension.stop` 返回 `display.extension.status`。本机状态可附带 `display_backend:"virtual"|"extended"` 与 `display_name`。本机 `node.info` 的 `display_extension_source:true` 表示实现该能力，缺少空闲输出时附带 `display_extension_hint`。此时发起邀请或开启隔离返回 `display_extension_unavailable`。
-- 扩展邀请绑定已有的非主扩展屏，优先虚拟显示器。已预留的输出从 `desktop.list` 排除，并拒绝普通桌面启动或重连。首次接入在协议预算内选择可用的相近分辨率，重连复用原模式。快照按实际物理像素和有效 DPI 报告，200% 对应 `scale:2`，其他缩放用 `scale:1` 做像素映射，另附 `dpi`。指针坐标限制在该屏物理范围内。释放时仅对身份相符且仍非主屏的设备恢复原模式。
+- Windows 声明 `display.extension.source.v1`、`display.extension.resume.v1`、`display.extension.feedback.v1`、`display.extension.mode.v1` 和 `display.extension.touch.v1`，沿用[屏幕扩展协议](#屏幕扩展)。本机 `display.extension.offer` 返回 `display.extension.offered`，`display.extension.local`（也接受 `display.extension.status`）、`display.extension.input` 和 `display.extension.stop` 返回 `display.extension.status`。本机状态用 `display_backend:"virtual"` 表示可用虚拟屏。动态屏创建前省略 `display_name`，静态屏在邀请前报告名称。旧版的 `"extended"` 不能用于新邀请。本机 `node.info` 的 `display_extension_source:true` 表示实现该能力。动态驱动不可用且没有空闲虚拟屏时，附带 `display_extension_hint`，申请新屏返回 `display_extension_unavailable`。
+- Parsec VDD 可用时，扩展在 `display.extension.attach` 时创建一块独立虚拟屏。首个隔离窗口另建一块，最后一个窗口归还后移除。驱动不可用时，扩展在邀请时预留已有的非主虚拟屏，隔离在首次移窗时预留另一块。两者均禁止选择物理显示器。预留的输出从 `desktop.list` 排除，并拒绝普通桌面启动或重连。
+- 首次接入在协议预算内选择可用的相近分辨率。连接替换时复用现有屏幕。断线后 Windows 立即移除动态副屏，保留邀请和首次请求的模式 20 秒，合法重连会重新创建。快照按实际物理像素和有效 DPI 报告，200% 对应 `scale:2`，其他缩放用 `scale:1` 做像素映射，另附 `dpi`。指针坐标限制在该屏物理范围内。释放时仅对身份相符且仍非主屏的设备恢复原模式。
 - 会话 `display:0` 为兼容占位，不是 Windows 显示器或桌面编号。每个会话的公开 `window_id:1` 只在该设备/会话内有效，不传递原始 HWND。源应用缩放保持原值，`scale_factor:1` 是当前协议的像素映射基准，不宣称读取到了 Windows 实际 DPI。
 - 兼容 Mac 的 `input.key {keysym,pressed}` 和 Ubuntu 的 `input.key.logical {key,pressed}`。后者的 `key` 使用既有 GDK/X11 符号名称，如 `Control_L`、`Return`、`a`；Windows 将其映射为本机虚拟键，Control 不转换成 Mac Command。文字仍通过 `input.text.commit` 提交。
 - `clipboard.remote-only` 表示接收端复制/剪切/粘贴快捷键作为普通 Control+C/X/V 发给源窗口，只操作源设备剪贴板。能力出现时不能读取、上传或覆盖接收端系统剪贴板；未出现时保持既有剪贴板协议。
@@ -190,13 +191,13 @@ Android 仅在自己建立的已认证 QUIC 连接上响应反向 RWP 查询。�
 
 等待接受期间，`display.extension.status` 可随 `offer` 返回 `pending_ms`，表示源端单调时钟计算的剩余毫秒数，初始值为 120000。只有目标设备及源端对应的本地查询能读到该值。重复查询或重复发起同一有效邀请不会续期。旧版未返回该字段时，接收端仍可按原流程接受邀请。源端在查询、发起和接入时检查期限，过期后重发会生成新邀请。
 
-接入成功返回 `session.snapshot`，其 `mode` 为 `extension`，只包含该会话新建的一个显示输出。画面沿用可靠 QUIC 媒体流、几何版本及关键帧恢复。副屏默认只显示画面，由源端键鼠操作。显示端用 `display.extension.release {offer}` 结束，源端也可以从本机管理接口停止。过期邀请和恢复超时均释放资源。
+接入成功返回 `session.snapshot`，其 `mode` 为 `extension`，只包含该会话独占的一个虚拟显示输出。画面沿用可靠 QUIC 媒体流、几何版本及关键帧恢复。副屏默认只显示画面，由源端键鼠操作。显示端用 `display.extension.release {offer}` 结束，源端也可以从本机管理接口停止。过期邀请和恢复超时均释放资源。
 
 ### 分辨率与 HiDPI
 
 源端在 RWP `hello` 声明 `display.extension.mode.v1` 后，显示端可在 `display.extension.attach` 中分别附加 `width`、`height`（期望的物理像素，正整数）及 `scale`（整数 1 或 2）。缺省值依次为 1920、1080、1。向未声明该能力的旧源端接入时，显示端省略这三个字段。布尔值、浮点数、字符串、null、非正数、非法缩放值和未知字段均返回 `invalid_request`，重连时也要校验。
 
-源端按比例缩放，物理宽高向下对齐到偶数。宽度上限 3840，高度上限 2160，沿用 RWP 单帧 8,000,000 像素预算。1× 最小 640×360，2× 最小 1280×720（竖屏 720×1280）。极端比例无法同时满足上下限时，将短边限制在对应下限。2× 使用一半宽高的逻辑桌面。系统不支持 HiDPI 或应用设置失败时保留物理尺寸并回退到 1×。同一邀请重连复用已创建的显示器及模式，变更尺寸需要重新邀请。
+源端按比例缩放，物理宽高向下对齐到偶数。宽度上限 3840，高度上限 2160，沿用 RWP 单帧 8,000,000 像素预算。1× 最小 640×360，2× 最小 1280×720（竖屏 720×1280）。极端比例无法同时满足上下限时，将短边限制在对应下限。2× 使用一半宽高的逻辑桌面。系统不支持 HiDPI 或应用设置失败时保留物理尺寸并回退到 1×。同一邀请重连沿用首次请求的模式，变更尺寸需要重新邀请。
 
 以每次快照的 `windows[0]` 为准。其 `window_id` 固定为 1，`width`、`height` 为实际编码像素，`scale` 为生效的 1 或 2，`logical_width`、`logical_height` 分别为物理尺寸除以 `scale`。`input_enabled` 为触控授权布尔值。旧源端缺少新字段时按 1×、逻辑尺寸等于编码尺寸、触控关闭处理。本机 `display.extension.local` 在显示器就绪后也返回这五个尺寸和缩放字段。
 

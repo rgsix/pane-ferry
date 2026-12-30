@@ -78,8 +78,12 @@ const destination = computed(() => props.canProvide && status.value?.remote?.rec
 watch(destination, id => emit("receiverCapability", id), { immediate: true });
 const localOffer = computed(() => status.value?.local?.offer);
 const pending = computed(() => status.value?.local?.state === "pending");
-const sourceUnavailable = computed(() => status.value?.local?.display_extension_hint ??
-  (status.value?.local?.display_backend ? undefined : props.sourceHint));
+const sourceUnavailable = computed(() => {
+  const local = status.value?.local;
+  // An older Windows publisher can still propose a physical secondary.
+  if (local?.display_backend === "extended") return "本机共享组件仍会使用物理副屏。请更新 Windows 共享组件后重试。";
+  return local?.display_extension_hint ?? (local?.display_backend ? undefined : props.sourceHint);
+});
 const canOffer = computed(() => !!destination.value && !sourceUnavailable.value && status.value?.local?.state === "idle" && !selected.value?.sending);
 const showTouch = computed(() => {
   const local = status.value?.local;
@@ -126,9 +130,10 @@ const hint = computed(() => {
   if (!value.remote) return "暂时无法读取对方的屏幕扩展能力。";
   if (invitations.value.some(item => item.entry === selected.value)) return "请在屏幕扩展邀请中确认是否用本机显示。";
   if (props.canProvide && value.remote.receive) {
-    const screen = value.local?.display_name ? `「${value.local.display_name}」` : "";
-    if (value.local?.display_backend === "extended") return `对方将看到现有扩展屏${screen}上的全部内容。发送邀请前，请移走不想共享的窗口。`;
-    if (value.local?.display_backend === "virtual") return `使用 Windows 已启用的虚拟显示器${screen}。对方将看到该屏幕上的全部内容。`;
+    if (value.local?.display_backend === "virtual") {
+      if (value.local.display_name) return `使用已启用的虚拟显示器「${value.local.display_name}」。对方将看到该屏幕上的全部内容，请先移走私人窗口。`;
+      return "对方接受邀请后，Windows 会创建独立虚拟屏，不占用现有显示器。对方将看到虚拟屏上的全部内容。";
+    }
     if (selected.value?.expired) return "上次邀请已过期，可以重新发送。";
     return value.local ? "用所选设备的屏幕显示本机的另一个桌面区域。" : "暂时无法读取本机扩展显示器的状态。";
   }

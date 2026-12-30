@@ -165,7 +165,7 @@ it("supports Windows opt-in and reclaim, without disclosing isolated titles", as
   await mount(() => windows, cmd => cmd === "set_concurrent_isolation"
     ? { ...active, platform: "windows" } : { ...windows, isolation_enabled: true });
   await sharing();
-  expect(document.querySelector("#isolation-hint")?.textContent).toContain("扩展屏");
+  expect(document.querySelector("#isolation-hint")?.textContent).toContain("独立虚拟屏，不占用现有显示器");
   switchButton()!.click();
   await vi.advanceTimersByTimeAsync(0);
   expect(switchButton()?.getAttribute("aria-checked")).toBe("true");
@@ -176,11 +176,35 @@ it("supports Windows opt-in and reclaim, without disclosing isolated titles", as
   expect(actions()).toEqual([["set_concurrent_isolation", { enabled: true }], ["reclaim_isolated_windows"]]);
 });
 
-it("keeps single-monitor Windows guidance visible and isolation disabled", async () => {
+it("shows the Windows driver hint for both features and keeps the workbench accessible", async () => {
+  const hint = "未检测到虚拟显示器驱动。请安装 Parsec Virtual Display Driver（微软签名、免重启，不占用现有显示器）。";
   await mount(() => ({ ...mac, platform: "windows", isolation_available: false,
-    display_extension_hint: "请接入扩展屏或安装 Virtual Display Driver。" }));
+    display_extension_source: true, display_extension_hint: hint }));
   await sharing();
   expect(switchButton()?.disabled).toBe(true);
-  expect(document.querySelector("#isolation-hint")?.textContent).toContain("Virtual Display Driver");
+  expect(document.querySelector("#isolation-hint")?.textContent).toBe(hint);
+  expect(document.querySelector("#extension-hint")?.textContent).toBe(hint);
+  const jump = document.querySelector<HTMLButtonElement>('button[aria-describedby="extension-hint"]')!;
+  expect(jump.textContent).toBe("前往应用工作台");
+  jump.click();
+  await nextTick();
+  expect(document.querySelector("h1")?.textContent).toBe("应用工作台");
+  expect(invoke.mock.calls.some(([cmd]) => cmd === "display_extension_action")).toBe(false);
   expect(actions()).toHaveLength(0);
+});
+
+it.each(["windows", "macos"])("places wireless extension next to isolation on a ready %s source", async platform => {
+  await mount(() => ({ ...mac, platform, display_extension_source: true }));
+  await sharing();
+  const row = document.querySelector("#extension-hint")!.closest(".setting-row")!;
+  expect(row.querySelector("h3")?.textContent).toBe("无线扩展副屏");
+  expect(row.nextElementSibling?.querySelector("h3")?.textContent).toBe("双人并发隔离屏");
+  expect(row.textContent).toContain(platform === "windows" ? "已就绪（独立虚拟屏，不占用现有显示器）" : "Mac 会创建一块独立虚拟屏");
+});
+
+it("hides the source shortcut on receive-only nodes and supplies missing Windows guidance", async () => {
+  await mount(() => ({ ...mac, platform: "windows", isolation_available: false, display_extension_receive: true }));
+  await sharing();
+  expect(document.querySelector("#extension-hint")).toBeNull();
+  expect(document.querySelector("#isolation-hint")?.textContent).toContain("请先安装 Parsec Virtual Display Driver");
 });

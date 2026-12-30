@@ -192,7 +192,7 @@ pub async fn write_bytes<W: tokio::io::AsyncWrite + Unpin>(
 }
 fn management_error(response: &Value) -> &'static str {
     match response["code"].as_str() {
-        Some("display_extension_unavailable")=>"Windows 需要空闲的扩展屏。请将第二块屏幕设为「扩展」，或安装开源虚拟显示器驱动（Virtual Display Driver）。",
+        Some("display_extension_unavailable")=>"没有可用的独立虚拟屏。请安装 Parsec Virtual Display Driver（微软签名、免重启，不占用现有显示器），或释放正在使用的虚拟屏后重试。",
         Some("desktop_locked")=>"请先解锁 Windows 桌面。",
         Some("session_controlled")=>"扩展屏正在使用中，请先结束当前连接。",
         Some("session_expired")=>"屏幕扩展邀请已失效，请重新发送。",
@@ -293,9 +293,21 @@ mod tests {
             )
             .is_ok());
         }
+    }
+
+    #[test]
+    fn windows_display_guidance_only_recommends_virtual_outputs() {
+        let hint = management_error(&json!({"code":"display_extension_unavailable"}));
         assert!(
-            management_error(&json!({"code":"display_extension_unavailable"}))
-                .contains("Virtual Display Driver")
+            hint.contains("Parsec Virtual Display Driver（微软签名、免重启，不占用现有显示器）")
+        );
+        assert!(hint.contains("释放正在使用的虚拟屏"));
+        assert!(!hint.contains("第二块屏幕"));
+        let status = json!({"type":"display.extension.status","version":1,"state":"idle","display_backend":"virtual"});
+        assert_eq!(
+            confirmed_management(&json!({"type":"display.extension.local"}), status.clone())
+                .unwrap(),
+            status
         );
     }
 
