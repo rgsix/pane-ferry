@@ -108,6 +108,8 @@ private fun Preferences(model: HomeModel, peer: Peer, dismiss: () -> Unit) {
             Text(peer.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Muted("${peer.address}  ·  原生 QUIC")
             if (model.overview?.systemAudio == true) Muted("开启电脑声音后，可收听这台电脑上所有应用的声音。")
+            HorizontalDivider()
+            VersionAndUpdates(model)
         }
     }
 }

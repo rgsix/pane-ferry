@@ -23,7 +23,11 @@ import androidx.compose.ui.unit.dp
 
 internal fun LazyListScope.deviceList(model: HomeModel, scan: () -> Unit) {
     item { PairActions(model, scan) }
-    val devices = model.devices ?: return
+    model.devices?.let { deviceRows(model, it) }
+    item(key = "updates") { DeviceCard { VersionAndUpdates(model) } }
+}
+
+private fun LazyListScope.deviceRows(model: HomeModel, devices: Devices) {
     item { LocalDevice(devices) }
     item { Section("已配对", devices.peers.size) }
     if (devices.peers.isEmpty()) item {

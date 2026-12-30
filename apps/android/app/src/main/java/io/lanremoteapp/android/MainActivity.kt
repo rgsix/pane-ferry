@@ -5,6 +5,7 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -36,9 +37,12 @@ import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
@@ -169,6 +173,73 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
         private set
     var audioMode by mutableStateOf(prefs.defaultAudioMode)
         private set
+
+    // Shared by both entry points. Neither resume nor LAN refresh initiates an update request.
+    val versionName = app.installedVersion()
+    var updateState by mutableStateOf<UpdateState>(UpdateState.Idle)
+        private set
+    private val updater = AppUpdater()
+    private var updateJob: Job? = null
+    private val updateDir get() = File(getApplication<Application>().cacheDir, "updates")
+
+    private fun runUpdate(initial: UpdateState, action: suspend () -> UpdateState) {
+        if (updateJob?.isCompleted == false) return
+        updateState = initial
+        updateJob = viewModelScope.launch {
+            try {
+                updateState = action()
+            } catch (e: CancellationException) {
+                updateState = initial.info?.let { UpdateState.Checked(it) } ?: UpdateState.Idle
+                throw e
+            } catch (e: Exception) {
+                updateState = UpdateState.Failed(initial.info, updateError(e))
+            }
+        }
+    }
+
+    fun checkForUpdates() = runUpdate(UpdateState.Checking) {
+        UpdateState.Checked(updater.checkForUpdates(versionName, Build.SUPPORTED_ABIS.toList()))
+    }
+
+    fun downloadUpdate() {
+        val info = updateState.info?.takeIf { it.canDownload } ?: return
+        val total = info.asset?.size ?: return
+        runUpdate(UpdateState.Downloading(info, 0)) {
+            var percent = -1L
+            updater.downloadVerifiedApk(info, updateDir) { bytes ->
+                val next = bytes * 100 / total
+                if (next != percent) {
+                    percent = next
+                    withContext(Dispatchers.Main.immediate) {
+                        updateState = if (bytes == total) UpdateState.Verifying(info)
+                            else UpdateState.Downloading(info, bytes)
+                    }
+                }
+            }
+            UpdateState.Ready(info)
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        if (updateState is UpdateState.Downloading) updateJob?.cancel()
+    }
+
+    fun installUpdate() {
+        val info = (updateState as? UpdateState.Ready)?.info ?: return
+        runUpdate(UpdateState.Verifying(info)) {
+            val apk = updater.verifyForInstall(info, updateDir)
+            UpdateState.Ready(info, getApplication<Application>().openUpdateInstaller(apk))
+        }
+    }
+
+    fun openReleasePage() {
+        getApplication<Application>().openUpdatePage(updateState.info?.releaseUrl ?: LATEST_RELEASE_PAGE)
+    }
+
+    override fun onCleared() {
+        updateJob?.cancel()
+        super.onCleared()
+    }
 
     fun refreshGestureMode() {
         gesture = prefs.gestureMode
