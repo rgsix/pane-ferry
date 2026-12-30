@@ -480,7 +480,6 @@ impl Windows {
         };
         ensure!(entry.original.matches(t), "window_unavailable");
         let live = system.placement(t)?;
-        ensure!(!live.minimized, "window_unavailable");
         if live.fullscreen {
             return Ok(Some(Status::UnsupportedFullscreen));
         }
@@ -496,12 +495,33 @@ impl Windows {
         }
         .bounded(live.work);
         if goal != live.outer {
-            system.place(t, goal)?;
+            if live.minimized {
+                // A previous desktop resize may still be pending at handoff.
+                // Undo it in the normal rectangle without waking the window.
+                let outputs = system.outputs()?;
+                let output = outputs
+                    .iter()
+                    .find(|d| d.bounds == live.monitor)
+                    .ok_or_else(|| anyhow::anyhow!("window_unavailable"))?;
+                system.move_to(
+                    t,
+                    output,
+                    goal,
+                    MoveMode::MinimizeNoActivate {
+                        restore_maximized: live.restore_maximized,
+                    },
+                )?;
+            } else {
+                system.place(t, goal)?;
+            }
             let after = system.placement(t)?;
             if after.fullscreen {
                 return Ok(Some(Status::UnsupportedFullscreen));
             }
-            ensure!(after.outer.near(goal, TOLERANCE), "window_resize_failed");
+            ensure!(
+                after.minimized == live.minimized && after.outer.near(goal, TOLERANCE),
+                "window_resize_failed"
+            );
         }
         if isolated {
             let entry = self.entries.get_mut(&t.id).unwrap();

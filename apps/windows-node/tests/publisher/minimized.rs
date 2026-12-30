@@ -318,3 +318,44 @@ async fn restart_recovers_minimized_placements_and_legacy_records() -> Result<()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn pending_adaptive_restore_does_not_block_minimized_isolation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    storage::private_directory(root.path())?;
+    let host = Arc::new(Mutex::new(Observed {
+        dynamic_vdd: true,
+        minimized: true,
+        restore_maximized: true,
+        ..Default::default()
+    }));
+    let mut system = fixture(&host);
+    let t = target();
+    let home = system.placement(&t)?.outer;
+    // The publisher stopped after a mobile resize on the physical desktop.
+    host.lock().unwrap().rect = Some(Rect {
+        width: 500,
+        height: 640,
+        ..home
+    });
+    let saved = json!([{
+        "id":t.id, "hwnd":t.handle, "pid":t.pid, "started":t.started,
+        "generation":t.generation, "application_key":t.application_key,
+        "original_rect":home
+    }]);
+    let file = storage::options()
+        .write(true)
+        .create_new(true)
+        .open(root.path().join("mobile_window_restore.json"))?;
+    serde_json::to_writer(file, &saved)?;
+
+    let state = precreate(root.path(), &host).await?;
+    assert_eq!(journal(root.path())?[0]["original_rect"], json!(home));
+    State::recover(&state, &mut system, true);
+    let host = host.lock().unwrap();
+    assert_eq!(host.desktop_restores, 0);
+    assert_eq!(host.placement_at_unplug, Some((home, true)));
+    assert!(host.restore_maximized);
+    assert_eq!(journal(root.path())?, json!([]));
+    Ok(())
+}
