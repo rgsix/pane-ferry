@@ -1,5 +1,4 @@
-//! Borrow an existing extended output. No driver installation, desktop
-//! topology edits, registry writes or system DPI changes.
+//! Enumerate the desktop and temporarily configure a verified virtual output.
 use super::*;
 use crate::extension::{select, Backend, Display, Mode, Output};
 use windows::{core::PCWSTR, Win32::Graphics::Gdi::*};
@@ -57,6 +56,9 @@ fn enumerate() -> Result<Vec<Output>> {
         {
             continue;
         }
+        // Only the adapter identifies the driver. A monitor name or a substring
+        // in a PnP/registry path must not authorize a physical output.
+        let backend = Backend::detect(&text(&adapter.DeviceString));
         let mut description = format!(
             "{} {} {}",
             text(&adapter.DeviceString),
@@ -82,7 +84,7 @@ fn enumerate() -> Result<Vec<Output>> {
         outputs.push(Output {
             target,
             identity: format!("{:x}", Sha256::digest(description.as_bytes())),
-            backend: Backend::detect(&description),
+            backend,
             primary: m.primary,
             bounds: info.monitorInfo.rcMonitor.into(),
             work: info.monitorInfo.rcWork.into(),
@@ -99,7 +101,8 @@ pub(super) fn check(output: &Output) -> Result<()> {
     let handle = HMONITOR(output.target.handle as *mut _);
     let info = monitor::info(handle)?;
     ensure!(
-        !output.primary
+        output.backend == Backend::Virtual
+            && !output.primary
             && info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY == 0
             && monitor::id(&info) == output.target.id
             && crate::Rect::from(info.monitorInfo.rcMonitor) == output.bounds,

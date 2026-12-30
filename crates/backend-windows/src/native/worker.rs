@@ -142,6 +142,22 @@ impl PublishingDesktop {
     }
 }
 impl WindowSystem for PublishingDesktop {
+    fn dynamic_virtual_display_available(&mut self) -> bool {
+        parsec_vdd::is_available()
+    }
+    fn plug_virtual_display(
+        &mut self,
+        requested: Option<crate::extension::Mode>,
+        excluded_ids: &HashSet<String>,
+    ) -> Result<crate::extension::Display> {
+        parsec_vdd::plug_display(requested, excluded_ids).map_err(|error| {
+            if error.root_cause().to_string() == "desktop_locked" {
+                return error;
+            }
+            eprintln!("PaneFerry Windows: VDD setup failed: {error:#}");
+            anyhow::anyhow!("display_extension_unavailable")
+        })
+    }
     fn outputs(&mut self) -> Result<Vec<crate::extension::Output>> {
         extension_display::outputs()
     }

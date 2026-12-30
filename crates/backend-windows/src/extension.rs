@@ -18,15 +18,13 @@ impl Backend {
             "virtualdisplay",
             "indirect display",
             "iddsample",
-            "parsec",
             "mikethetech",
-            "vdd",
         ]
         .iter()
         .any(|s| lower.contains(s))
             || lower
                 .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|s| s == "idd")
+                .any(|s| matches!(s, "idd" | "vdd" | "parsec"))
         {
             Self::Virtual
         } else {
@@ -69,7 +67,7 @@ fn overlaps(a: Rect, b: Rect) -> bool {
         && b.y < a.y.saturating_add_unsigned(a.height)
 }
 
-/// Reject clones, ambiguous topologies and the primary even if its driver is virtual.
+/// Extension and isolation may only use independent, non-primary virtual outputs.
 pub fn select(outputs: &[Output], available: impl Fn(&Output) -> bool) -> Option<&Output> {
     if outputs.iter().filter(|d| d.primary).count() != 1 {
         return None;
@@ -77,7 +75,8 @@ pub fn select(outputs: &[Output], available: impl Fn(&Output) -> bool) -> Option
     outputs
         .iter()
         .filter(|d| {
-            !d.primary
+            d.backend == Backend::Virtual
+                && !d.primary
                 && d.work.width > 0
                 && d.work.height > 0
                 && d.target.monitor.as_deref() == Some(d.target.id.as_str())
@@ -86,7 +85,7 @@ pub fn select(outputs: &[Output], available: impl Fn(&Output) -> bool) -> Option
                     .any(|o| o.target.id != d.target.id && overlaps(o.bounds, d.bounds))
                 && available(d)
         })
-        .min_by_key(|d| (d.backend != Backend::Virtual, &d.target.id))
+        .min_by_key(|d| &d.target.id)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,9 +159,9 @@ impl Drop for Display {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    fn output(id: &str, x: i32, primary: bool, description: &str) -> Output {
+    pub(crate) fn output(id: &str, x: i32, primary: bool, description: &str) -> Output {
         let bounds = Rect {
             x,
             y: 0,
@@ -191,32 +190,39 @@ mod tests {
         }
     }
     #[test]
-    fn only_extended_monitors_and_prefer_indirect() {
-        let mut displays = vec![output("primary", 0, true, "Virtual Display")];
+    fn physical_secondary_is_never_a_spare_even_when_virtual_outputs_are_busy() {
+        let mut displays = vec![
+            output("primary", 0, true, "Intel UHD Graphics"),
+            output("spare", -1920, false, "Dell"),
+        ];
         assert!(select(&displays, |_| true).is_none());
-        displays.push(output("clone", 0, false, "IDD"));
-        assert!(select(&displays, |_| true).is_none());
-        displays.push(output("spare", -1920, false, "Dell"));
-        assert_eq!(select(&displays, |_| true).unwrap().target.id, "spare");
+        assert_eq!(Backend::detect("NVDDM Adapter"), Backend::Extended);
         for name in [
             "IddSampleDriver",
             "Parsec VDD",
+            "Parsec Virtual Display Adapter",
+            "MTT VDD",
             "MikeTheTech",
             "Indirect Display Adapter",
             "Virtual Display Driver",
         ] {
             displays.push(output("virtual", 1920, false, name));
             assert_eq!(select(&displays, |_| true).unwrap().target.id, "virtual");
-            assert_eq!(
-                select(&displays, |d| d.target.id != "virtual")
-                    .unwrap()
-                    .target
-                    .id,
-                "spare"
-            );
+            assert!(select(&displays, |d| d.target.id != "virtual").is_none());
             displays.pop();
         }
-        displays.remove(0);
+    }
+    #[test]
+    fn virtual_primary_clones_and_ambiguous_topologies_are_unavailable() {
+        let mut displays = vec![output("primary", 0, true, "Virtual Display")];
+        assert!(select(&displays, |_| true).is_none());
+        displays.push(output("clone", 0, false, "IDD"));
+        assert!(select(&displays, |_| true).is_none());
+        displays[1] = output("virtual", 1920, false, "IDD");
+        displays[0].primary = false;
+        assert!(select(&displays, |_| true).is_none());
+        displays[0].primary = true;
+        displays.push(output("duplicate", -1920, true, "Intel"));
         assert!(select(&displays, |_| true).is_none());
     }
     #[test]

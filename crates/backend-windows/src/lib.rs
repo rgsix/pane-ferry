@@ -16,6 +16,7 @@ mod native;
 mod native {
     mod blend;
     mod composition;
+    mod parsec_vdd;
 }
 #[cfg(any(windows, test))]
 mod pixels;
@@ -113,6 +114,17 @@ pub enum Input {
 /// Each instance stays on its creating thread. Capture implementations may own
 /// additional workers and expose owned frame tasks without moving COM objects.
 pub trait WindowSystem {
+    fn dynamic_virtual_display_available(&mut self) -> bool {
+        false
+    }
+    /// Create a new, dedicated output. Dropping the returned lease removes it.
+    fn plug_virtual_display(
+        &mut self,
+        _requested: Option<extension::Mode>,
+        _excluded_ids: &std::collections::HashSet<String>,
+    ) -> Result<extension::Display> {
+        anyhow::bail!("display_extension_unavailable")
+    }
     fn outputs(&mut self) -> Result<Vec<extension::Output>> {
         Ok(vec![])
     }

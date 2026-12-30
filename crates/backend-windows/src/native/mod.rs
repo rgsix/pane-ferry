@@ -8,6 +8,7 @@ mod gpu;
 mod icons;
 mod isolation;
 mod monitor;
+mod parsec_vdd;
 mod scene;
 mod video;
 mod worker;
