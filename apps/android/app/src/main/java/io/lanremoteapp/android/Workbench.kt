@@ -187,16 +187,39 @@ internal fun Workbench(model: HomeModel, peer: Peer, imeVisible: Boolean, compac
                     if (search.isBlank()) EmptyState(UiIcons.Apps, "暂无可用应用", "检查电脑端共享设置后下拉刷新。")
                     else EmptyState(UiIcons.Search, "未找到匹配的应用", "试试其他名称或清空搜索。")
                 }
+                if (overview.concurrentWindow && filtered.any { it.supports("isolated") }) item {
+                    Muted("已开启双人并发隔离：点击应用默认在独立虚拟屏打开，不抢电脑主屏焦点；如需直接在原桌面操作可点「原桌面」。")
+                }
                 items(filtered) { app ->
                     val separate = app.supports("isolated")
                     val isolation = isolationName(overview.concurrentWindow)
-                    CatalogRow(app, if (app.desktop) "在原桌面打开" else "仅支持$isolation",
-                        enabled = app.desktop, open = { open(app.launchApp()) }, concurrent = overview.concurrentWindow,
-                        isolated = if (separate) ({ open(app.launchApp(isolated = true)) }) else null)
+                    val defaultIsolated = overview.concurrentWindow && separate
+                    CatalogRow(
+                        item = app,
+                        action = if (defaultIsolated) "在并发隔离屏打开" else if (app.desktop) "在原桌面打开" else "仅支持$isolation",
+                        enabled = defaultIsolated || app.desktop,
+                        open = { open(if (defaultIsolated) app.preferredAppLaunch(true) else app.launchApp()) },
+                        secondaryLabel = when {
+                            defaultIsolated && app.desktop -> "原桌面"
+                            !defaultIsolated && separate -> isolation
+                            else -> null
+                        },
+                        secondaryIcon = when {
+                            defaultIsolated && app.desktop -> UiIcons.Monitor
+                            !defaultIsolated && separate -> if (overview.concurrentWindow) UiIcons.Layers else UiIcons.OpenInNew
+                            else -> null
+                        },
+                        onSecondary = when {
+                            defaultIsolated && app.desktop -> ({ open(app.launchApp(isolated = false)) })
+                            !defaultIsolated && separate -> ({ open(app.launchApp(isolated = true)) })
+                            else -> null
+                        },
+                    )
                 }
             } else {
                 catalog("运行中的窗口", overview.windows, "连接窗口", UiIcons.Windows,
-                    onIsolate = { open(it.connect(isolated = true)) }) { open(it.connect()) }
+                    preferIsolated = overview.concurrentWindow,
+                    onDesktopFallback = { open(it.connect(isolated = false)) }) { open(it.preferredWindowConnect()) }
                 if (overview.sessions.isNotEmpty()) {
                     catalog("可恢复会话", overview.sessions, "恢复会话", UiIcons.Workbench) { open(it.connect()) }
                 }
@@ -207,7 +230,7 @@ internal fun Workbench(model: HomeModel, peer: Peer, imeVisible: Boolean, compac
                     Row(Modifier.padding(vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(7.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Icon(UiIcons.Cast, null, Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Muted("在电脑端「屏幕扩展」页发起无线副屏邀请")
+                        Muted("在电脑端「应用工作台」选择本机即可发起无线副屏邀请")
                     }
                 }
             }
@@ -220,17 +243,25 @@ private fun LazyListScope.catalog(
     list: List<Entry>,
     action: String,
     icon: ImageVector,
-    onIsolate: ((Entry) -> Unit)? = null,
+    preferIsolated: Boolean = false,
+    onDesktopFallback: ((Entry) -> Unit)? = null,
     onClick: (Entry) -> Unit,
 ) {
     item { Section(title, list.size) }
     if (list.isEmpty()) item { EmptyState(icon, "暂无$title", "可在「应用」中打开应用，或下拉刷新。") }
-    if (onIsolate != null && list.any { it.canAttachIsolated }) {
-        item { Muted("点窗口直接连接，选「并发隔离」可将窗口移到独立隔离屏，不打扰电脑主屏。") }
+    if (preferIsolated && list.any { it.canAttachIsolated }) {
+        item { Muted("已开启双人并发隔离：点击窗口默认在独立虚拟屏打开，不抢电脑主屏焦点；如需直接在原桌面操作可点「原桌面」。") }
     }
     items(list) { entry ->
-        CatalogRow(entry, action, open = { onClick(entry) },
-            isolated = if (onIsolate != null && entry.canAttachIsolated) ({ onIsolate(entry) }) else null)
+        val defaultIsolated = preferIsolated && entry.canAttachIsolated
+        CatalogRow(
+            item = entry,
+            action = if (defaultIsolated) "在并发隔离屏打开" else action,
+            open = { onClick(entry) },
+            secondaryLabel = if (defaultIsolated && onDesktopFallback != null) "原桌面" else null,
+            secondaryIcon = if (defaultIsolated && onDesktopFallback != null) UiIcons.Monitor else null,
+            onSecondary = if (defaultIsolated && onDesktopFallback != null) ({ onDesktopFallback(entry) }) else null,
+        )
     }
 }
 
@@ -240,8 +271,9 @@ private fun CatalogRow(
     action: String,
     enabled: Boolean = true,
     open: () -> Unit,
-    concurrent: Boolean = true,
-    isolated: (() -> Unit)? = null,
+    secondaryLabel: String? = null,
+    secondaryIcon: ImageVector? = null,
+    onSecondary: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val clickable = if (enabled && item.reason == null)
@@ -257,10 +289,10 @@ private fun CatalogRow(
                     overflow = TextOverflow.Ellipsis, maxLines = if (item.reason == null) 1 else 2,
                     color = if (item.reason == null) colors.onSurfaceVariant else colors.error)
             }
-            if (isolated != null) {
-                FilledTonalButton(isolated, enabled = item.reason == null,
+            if (onSecondary != null && secondaryLabel != null && secondaryIcon != null) {
+                FilledTonalButton(onSecondary, enabled = item.reason == null,
                     contentPadding = PaddingValues(horizontal = 11.dp, vertical = 7.dp)) {
-                    ActionLabel(if (concurrent) UiIcons.Layers else UiIcons.OpenInNew, isolationName(concurrent))
+                    ActionLabel(secondaryIcon, secondaryLabel)
                 }
             } else {
                 item.isolationBadge?.let { IsolationBadge(it) }

@@ -378,4 +378,28 @@ class DevicesTest {
             assertNull(window.isolationBadge)
         }
     }
+
+    @Test fun preferredActionsDefaultToIsolationOnlyWhenHostEnablesConcurrentWindow() {
+        val enabled = Overview(JSONObject("""{
+            "concurrent_window":true,
+            "apps":[{"id":"edge","launch_modes":["desktop","isolated"]}],
+            "windows":[{"id":"win-1"},{"id":"win-2","session_id":"iso-1"}],
+            "sessions":[{"session_id":"iso-1","launch_mode":"isolated"}]
+        }"""))
+        val w1 = enabled.windows[0].preferredWindowConnect()
+        assertEquals("attach_window", w1.getString("type"))
+        assertEquals(true, w1.getBoolean("isolated"))
+        val w2 = enabled.windows[1].preferredWindowConnect()
+        assertEquals("resume_session", w2.getString("type"))
+        assertEquals("iso-1", w2.getString("session_id"))
+        assertEquals("isolated", enabled.apps.single().preferredAppLaunch(true).getString("launch_mode"))
+
+        val disabled = Overview(JSONObject("""{
+            "concurrent_window":false,
+            "apps":[{"id":"edge","launch_modes":["desktop","isolated"]}],
+            "windows":[{"id":"win-1"}]
+        }"""))
+        assertEquals("launch_app", disabled.windows.single().preferredWindowConnect().getString("type"))
+        assertEquals("auto", disabled.apps.single().preferredAppLaunch(false).getString("launch_mode"))
+    }
 }

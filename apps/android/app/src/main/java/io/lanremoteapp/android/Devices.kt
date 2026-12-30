@@ -274,4 +274,9 @@ internal fun Entry.connect(isolated: Boolean = false): JSONObject = when {
     else -> launchApp()
 }
 
+internal fun Entry.preferredWindowConnect(): JSONObject = connect(isolated = canAttachIsolated)
+
+internal fun Entry.preferredAppLaunch(concurrentWindow: Boolean): JSONObject =
+    launchApp(isolated = concurrentWindow && supports("isolated"))
+
 internal fun Entry.monitor() = JSONObject().put("type", "launch_desktop").put("monitor_id", id)
