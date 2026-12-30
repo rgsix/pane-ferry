@@ -1320,9 +1320,9 @@ fn system_audio_is_opt_in_and_reconnects_on_an_independent_quic_stream() -> Resu
         let pcm = frames.recv_timeout(WAIT)?;
         assert_eq!(pcm.len(), 1920);
         assert!(reference.iter().any(|s| s.abs() > 0.1));
-        for (sample, bytes) in reference.iter().zip(pcm.chunks_exact(2)) {
+        for (sample, bytes) in reference.iter().zip(pcm.as_chunks::<2>().0) {
             assert_eq!(
-                i16::from_le_bytes([bytes[0], bytes[1]]),
+                i16::from_le_bytes(*bytes),
                 (sample * 32768.0).round() as i16
             );
         }
@@ -1389,9 +1389,9 @@ fn takeover_switches_on_one_quic_stream_and_yields_across_reconnect() -> Result<
         decoder.decode(i as u64 + 1, packet, false, &mut reference)?;
         let pcm = frames.recv_timeout(WAIT)?;
         assert_eq!(pcm.len(), 1920);
-        for (sample, bytes) in reference.iter().zip(pcm.chunks_exact(2)) {
+        for (sample, bytes) in reference.iter().zip(pcm.as_chunks::<2>().0) {
             assert_eq!(
-                i16::from_le_bytes([bytes[0], bytes[1]]),
+                i16::from_le_bytes(*bytes),
                 (sample * 32768.0).round() as i16
             );
         }

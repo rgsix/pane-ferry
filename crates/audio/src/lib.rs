@@ -126,6 +126,10 @@ mod tests {
         }
         assert!(output.iter().all(|v| v.is_finite() && v.abs() < 1.0));
         assert!(output.iter().any(|v| v.abs() > 0.1));
-        assert!(output.chunks_exact(2).any(|s| s[0] * s[1] < -0.01));
+        assert!(output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|s| s[0] * s[1] < -0.01));
     }
 }

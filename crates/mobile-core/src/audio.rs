@@ -579,8 +579,8 @@ impl Output {
         match self {
             Self::Callback(q) => {
                 let mut block = [0; SAMPLES * 4];
-                for (bytes, sample) in block.chunks_exact_mut(2).zip(pcm) {
-                    bytes.copy_from_slice(&sample.to_le_bytes());
+                for (bytes, sample) in block.as_chunks_mut::<2>().0.iter_mut().zip(pcm) {
+                    *bytes = sample.to_le_bytes();
                 }
                 if q.queue.is_empty() && now >= q.next {
                     q.next = now + PREROLL;

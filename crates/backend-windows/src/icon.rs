@@ -16,7 +16,12 @@ pub(crate) fn apply_mask(color: &mut [u8], mask: &[u8]) -> Option<()> {
     if mask.len() != color.len() || !color.len().is_multiple_of(4) {
         return None;
     }
-    for (pixel, mask) in color.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+    for (pixel, mask) in color
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(mask.as_chunks::<4>().0)
+    {
         pixel[3] = if mask[0] == 0 { 255 } else { 0 };
     }
     Some(())
@@ -26,14 +31,16 @@ pub(crate) fn encode(width: usize, height: usize, bgra: &[u8]) -> Option<String>
     if !(1..=MAX_INPUT).contains(&width)
         || !(1..=MAX_INPUT).contains(&height)
         || bgra.len() != width * height * 4
-        || !bgra.chunks_exact(4).any(|p| p[3] != 0)
+        || !bgra.as_chunks::<4>().0.iter().any(|p| p[3] != 0)
     {
         return None;
     }
     // A source with a component brighter than its alpha already has straight
     // RGB. Otherwise unpremultiply just once, after averaging the color samples.
     let straight = bgra
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .any(|p| p[3] != 0 && p[..3].iter().any(|&c| c > p[3]));
     for limit in [MAX_EDGE, 48] {
         let longest = width.max(height);
