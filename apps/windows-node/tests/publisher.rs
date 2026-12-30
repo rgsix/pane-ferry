@@ -3,6 +3,8 @@ use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 #[path = "publisher/displays.rs"]
 mod displays;
+#[path = "publisher/dynamic.rs"]
+mod dynamic;
 #[path = "publisher/isolation.rs"]
 mod isolation;
 use paneferry_backend_windows::extension::{Backend, Display, Mode, Output};
@@ -19,6 +21,7 @@ use paneferry_protocol::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -32,6 +35,12 @@ struct Observed {
     input: Vec<Input>,
     attached: usize,
     spare: bool,
+    dual_physical: bool,
+    desktop_locked: bool,
+    dynamic_vdd: bool,
+    plugged: HashMap<&'static str, Option<Mode>>,
+    unplugged: Vec<&'static str>,
+    utility_rect: Option<Rect>,
     isolated: Vec<(Input, bool)>,
     isolated_launches: usize,
     dpi_resize_once: bool,
@@ -75,6 +84,46 @@ fn target() -> Target {
     }
 }
 impl WindowSystem for Fixture {
+    fn dynamic_virtual_display_available(&mut self) -> bool {
+        self.observed.lock().unwrap().dynamic_vdd
+    }
+    fn plug_virtual_display(
+        &mut self,
+        requested: Option<Mode>,
+        excluded: &HashSet<String>,
+    ) -> Result<Display> {
+        let id = if requested.is_some() {
+            "dynamic-extension"
+        } else {
+            "dynamic-isolation"
+        };
+        {
+            let mut host = self.observed.lock().unwrap();
+            ensure!(
+                host.dynamic_vdd && !host.plugged.contains_key(id),
+                "display_extension_unavailable"
+            );
+            ensure!(
+                host.plugged.keys().all(|id| excluded.contains(*id)),
+                "missing exclusion"
+            );
+            host.plugged.insert(id, requested);
+        }
+        let output = self
+            .outputs()?
+            .into_iter()
+            .find(|d| d.target.id == id)
+            .unwrap();
+        let observed = self.observed.clone();
+        Ok(Display::new(
+            output,
+            Some(Box::new(move || {
+                let mut host = observed.lock().unwrap();
+                host.plugged.remove(id);
+                host.unplugged.push(id);
+            })),
+        ))
+    }
     fn monitors(&mut self) -> Result<Vec<paneferry_backend_windows::Monitor>> {
         let mut list = vec![paneferry_backend_windows::Monitor {
             id: "monitor-fixture".into(),
@@ -83,7 +132,17 @@ impl WindowSystem for Fixture {
             height: 480,
             primary: true,
         }];
-        if self.observed.lock().unwrap().spare {
+        let host = self.observed.lock().unwrap();
+        if host.dual_physical {
+            list.push(paneferry_backend_windows::Monitor {
+                id: "physical-secondary".into(),
+                name: "Dell".into(),
+                width: 640,
+                height: 480,
+                primary: false,
+            });
+        }
+        if host.spare {
             list.push(paneferry_backend_windows::Monitor {
                 id: "monitor-vdd".into(),
                 name: "VDD".into(),
@@ -92,14 +151,32 @@ impl WindowSystem for Fixture {
                 primary: false,
             });
         }
+        for id in host.plugged.keys() {
+            list.push(paneferry_backend_windows::Monitor {
+                id: id.to_string(),
+                name: "Parsec VDD".into(),
+                width: 640,
+                height: 480,
+                primary: false,
+            });
+        }
         Ok(list)
     }
     fn outputs(&mut self) -> Result<Vec<Output>> {
+        ensure!(
+            !self.observed.lock().unwrap().desktop_locked,
+            "desktop_locked"
+        );
         self.monitors()?
             .into_iter()
             .map(|m| {
                 let bounds = Rect {
-                    x: if m.primary { 0 } else { -640 },
+                    x: match m.id.as_str() {
+                        "monitor-fixture" => 0,
+                        "physical-secondary" => 1920,
+                        "dynamic-extension" => 2560,
+                        _ => -640,
+                    },
                     y: 0,
                     width: if m.primary { 1920 } else { m.width },
                     height: if m.primary { 1080 } else { m.height },
@@ -108,7 +185,7 @@ impl WindowSystem for Fixture {
                     identity: m.id.clone(),
                     target: self.monitor_target(&m.id)?,
                     primary: m.primary,
-                    backend: if m.primary {
+                    backend: if m.primary || m.id == "physical-secondary" {
                         Backend::Extended
                     } else {
                         Backend::Virtual
@@ -192,7 +269,14 @@ impl WindowSystem for Fixture {
     fn placement(&mut self, t: &Target) -> Result<Placement> {
         self.geometry(t)?;
         let observed = self.observed.lock().unwrap();
-        if let Some(outer) = observed.rect.filter(|r| r.x < 0 && observed.spare) {
+        let rect = if t.id == "win-utility" {
+            observed.utility_rect
+        } else {
+            observed.rect
+        };
+        if let Some(outer) = rect.filter(|r| {
+            r.x < 0 && (observed.spare || observed.plugged.contains_key("dynamic-isolation"))
+        }) {
             let work = Rect {
                 x: -640,
                 y: 0,
@@ -215,7 +299,7 @@ impl WindowSystem for Fixture {
             height: 1040,
         };
         Ok(Placement {
-            outer: observed.rect.unwrap_or(Rect {
+            outer: rect.unwrap_or(Rect {
                 x: 40,
                 y: 60,
                 width: 1000,
@@ -237,7 +321,11 @@ impl WindowSystem for Fixture {
         if std::mem::take(&mut observed.dpi_resize_once) {
             rect.width += 120;
         }
-        observed.rect = Some(rect);
+        if t.id == "win-utility" {
+            observed.utility_rect = Some(rect);
+        } else {
+            observed.rect = Some(rect);
+        }
         Ok(())
     }
     fn attach(&mut self, t: &Target, fps: u32) -> Result<()> {

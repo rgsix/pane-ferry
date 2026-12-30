@@ -40,12 +40,7 @@ impl Client {
             let ticket = s.isolation.generation;
             if isolated {
                 s.isolation.authorize(ticket)?;
-                if s.isolation.output.is_none() {
-                    ensure!(
-                        s.spare(&self.system.outputs()?).is_some(),
-                        "display_extension_unavailable"
-                    );
-                }
+                s.require_isolation_display(self.system.as_mut())?;
             }
             (s.approved.get(&app_id).cloned(), ticket)
         };

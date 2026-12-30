@@ -431,8 +431,10 @@ impl Client {
             "sharing_enabled":state.sharing,"session_count":state.sessions.len()});
         if local {
             let outputs = self.system.outputs().unwrap_or_default();
-            state.isolation_info(&mut value, &outputs);
-            if state.extension.is_none() && state.spare(&outputs).is_none() {
+            let can_allocate =
+                self.system.dynamic_virtual_display_available() || state.spare(&outputs).is_some();
+            state.isolation_info(&mut value, can_allocate);
+            if !can_allocate {
                 value["display_extension_hint"] = json!(extension::unavailable_hint(&outputs));
             }
         }
@@ -506,11 +508,12 @@ impl Client {
             }
             Request::Desktops => {
                 self.shared()?;
-                let mut monitors = self.system.monitors()?;
-                {
+                let monitors = {
                     let state = self.state.lock().unwrap();
+                    let mut monitors = self.system.monitors()?;
                     monitors.retain(|m| !state.reserved(&m.id));
-                }
+                    monitors
+                };
                 self.send(
                     write,
                     json!({"type":"desktop.list","monitors":monitors,"unavailable_reason":null}),

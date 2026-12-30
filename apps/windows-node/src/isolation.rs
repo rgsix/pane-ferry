@@ -1,8 +1,8 @@
-//! One host-selected secondary display shared by individually authorized
+//! One dedicated virtual display shared by individually authorized
 //! window sessions. All lease changes serialize with desktop reservations.
 use super::*;
 use anyhow::Context;
-use paneferry_backend_windows::extension::{select, Output};
+use paneferry_backend_windows::extension::{select, Display, Output};
 use paneferry_platform::storage;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +11,7 @@ pub(super) struct Isolation {
     path: Option<PathBuf>,
     pub enabled: bool,
     pub generation: u64,
-    pub output: Option<Output>,
+    display: Option<Display>,
     leases: HashMap<String, Lease>,
 }
 
@@ -22,6 +22,10 @@ struct Lease {
 }
 
 impl Isolation {
+    pub fn output(&self) -> Option<&Output> {
+        self.display.as_ref().map(|display| &display.output)
+    }
+
     pub fn open(directory: &Path) -> Result<Self> {
         let path = directory.join("isolation.json");
         let enabled = if path.try_exists()? {
@@ -66,8 +70,8 @@ impl Isolation {
 }
 
 impl State {
-    pub(super) fn isolation_info(&self, value: &mut Value, outputs: &[Output]) {
-        let available = self.isolation.output.is_some() || self.spare(outputs).is_some();
+    pub(super) fn isolation_info(&self, value: &mut Value, can_allocate: bool) {
+        let available = self.isolation.display.is_some() || can_allocate;
         value["isolation_available"] = json!(available);
         value["concurrent_isolation_supported"] = json!(available);
         value["isolation_enabled"] = json!(self.isolation.enabled);
@@ -85,16 +89,23 @@ impl State {
         value["isolated_windows"] = json!(windows);
     }
 
+    pub(super) fn require_isolation_display(&self, system: &mut dyn WindowSystem) -> Result<()> {
+        ensure!(
+            self.isolation.display.is_some()
+                || system.dynamic_virtual_display_available()
+                || self.spare(&system.outputs()?).is_some(),
+            "display_extension_unavailable"
+        );
+        Ok(())
+    }
+
     pub(super) fn set_isolation(
         &mut self,
         system: &mut dyn WindowSystem,
         enabled: bool,
     ) -> Result<()> {
-        if enabled && self.isolation.output.is_none() {
-            ensure!(
-                self.spare(&system.outputs()?).is_some(),
-                "display_extension_unavailable"
-            );
+        if enabled {
+            self.require_isolation_display(system)?;
         }
         if let Some(path) = &self.isolation.path {
             adaptive::save_private(path, &json!({"enabled":enabled}))?;
@@ -126,7 +137,8 @@ impl State {
                 windows.recover(system, now, false);
             }
             if self.isolation.leases.is_empty() {
-                self.isolation.output = None;
+                // Attempt recovery before removing the last window's monitor.
+                self.isolation.display = None;
             }
         }
     }
@@ -138,8 +150,25 @@ impl State {
         target: &Target,
         title: String,
     ) -> Result<()> {
+        // Keep a new lease local until the move and its recovery journal succeed.
+        let pending =
+            if self.isolation.display.is_none() && system.dynamic_virtual_display_available() {
+                let excluded = self.excluded_ids();
+                let display = system.plug_virtual_display(None, &excluded)?;
+                ensure!(
+                    !excluded.contains(&display.output.target.id),
+                    "display_extension_unavailable"
+                );
+                Some(display)
+            } else {
+                None
+            };
         let outputs = system.outputs()?;
-        let destination = match &self.isolation.output {
+        let destination = match self
+            .isolation
+            .output()
+            .or_else(|| pending.as_ref().map(|d| &d.output))
+        {
             Some(current) => select(&outputs, |d| {
                 d.same_device(current) && d.bounds == current.bounds
             }),
@@ -150,7 +179,12 @@ impl State {
             .lock()
             .unwrap()
             .isolate(system, target, &outputs, destination)?;
-        self.isolation.output = Some(destination.clone());
+        if let Some(display) = &mut self.isolation.display {
+            display.output = destination.clone();
+        } else {
+            self.isolation.display =
+                Some(pending.unwrap_or_else(|| Display::new(destination.clone(), None)));
+        }
         self.isolation.leases.insert(
             id.to_owned(),
             Lease {
@@ -170,7 +204,7 @@ impl State {
     ) -> Result<()> {
         let lease = self.isolation.leases.get(id).context("session_exited")?;
         let session = self.sessions.get(id).context("session_exited")?;
-        let output = self.isolation.output.as_ref().context("session_exited")?;
+        let output = self.isolation.output().context("session_exited")?;
         if !self.sharing
             || !self.isolation.enabled
             || lease.deadline.is_some_and(|d| d <= now)
@@ -186,7 +220,7 @@ impl State {
     }
 
     pub(super) fn maintain_isolation(&mut self, system: &mut dyn WindowSystem, now: Instant) {
-        let Some(current) = &self.isolation.output else {
+        let Some(current) = self.isolation.output() else {
             return;
         };
         if !system.outputs().is_ok_and(|outputs| {

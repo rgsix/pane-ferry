@@ -3,19 +3,22 @@
 use super::*;
 use anyhow::Context;
 use paneferry_backend_windows::{
-    extension::{select, Display, Mode, Output},
+    extension::{select, Backend, Display, Mode, Output},
     Input,
 };
 use serde::Deserialize;
+use std::collections::HashSet;
 use uuid::Uuid;
 
 const UNAVAILABLE: &str = "display_extension_unavailable";
 const EXPIRED: &str = "session_expired";
 pub(super) fn unavailable_hint(outputs: &[Output]) -> &'static str {
     if select(outputs, |_| true).is_some() {
-        "扩展屏正在使用中。请先结束该屏幕上的桌面共享、屏幕扩展或并发隔离。"
+        "虚拟屏正在使用中。请先结束该屏幕上的桌面共享、屏幕扩展或并发隔离。"
+    } else if outputs.iter().any(|d| d.backend == Backend::Virtual) {
+        "请将虚拟显示器设为非主屏，并在 Windows 显示设置中选择「扩展这些显示器」。"
     } else {
-        "Windows 需要空闲的扩展屏。请将第二块屏幕设为「扩展」，或安装开源虚拟显示器驱动（Virtual Display Driver）。"
+        "未检测到虚拟显示器驱动。请安装 Parsec Virtual Display Driver（微软签名、免重启，不占用现有显示器），安装后即可创建独立虚拟副屏和双人并发隔离屏。"
     }
 }
 
@@ -99,8 +102,11 @@ struct Owner {
 pub(super) struct Offer {
     id: String,
     peer: Uuid,
-    selected: Output,
+    // Static virtual outputs are reserved at offer time. Dynamic offers own
+    // no monitor until an authenticated receiver actually attaches.
+    selected: Option<Output>,
     display: Option<Display>,
+    mode: Option<Mode>,
     receiver: Option<Receiver>,
     owner: Option<Owner>,
     deadline: Option<Instant>,
@@ -125,14 +131,19 @@ impl Offer {
     fn owns(&self, client: Uuid) -> bool {
         self.owner.as_ref().is_some_and(|o| o.client == client)
     }
-    fn output(&self) -> &Output {
-        self.display.as_ref().map_or(&self.selected, |d| &d.output)
+    fn output(&self) -> Option<&Output> {
+        self.display
+            .as_ref()
+            .map(|d| &d.output)
+            .or(self.selected.as_ref())
     }
     fn release_buttons(&mut self, system: &mut dyn WindowSystem) {
-        for (index, held) in std::mem::take(&mut self.held).into_iter().enumerate() {
+        let held = std::mem::take(&mut self.held);
+        let Some(output) = self.output() else { return };
+        for (index, held) in held.into_iter().enumerate() {
             if held {
                 let _ = system.extension_pointer(
-                    self.output(),
+                    output,
                     Input::Pointer {
                         x: 0,
                         y: 0,
@@ -148,7 +159,9 @@ impl Offer {
             return Ok(());
         }
         if allow {
-            system.check_output(self.output())?;
+            if let Some(output) = self.output() {
+                system.check_output(output)?;
+            }
         } else {
             self.release_buttons(system);
         }
@@ -182,7 +195,7 @@ impl Offer {
         if (1..=3).contains(&button) && !pressed && !self.held[button as usize - 1] {
             return Ok(());
         }
-        let output = self.output();
+        let output = self.output().context(UNAVAILABLE)?;
         system.check_output(output)?;
         system.extension_pointer(
             output,
@@ -205,6 +218,7 @@ impl Offer {
         owner: Owner,
         receiver: Option<Receiver>,
         mode: Mode,
+        excluded: &HashSet<String>,
     ) -> Result<Option<watch::Sender<Notice>>> {
         if let Some(last) = self.receiver {
             ensure!(
@@ -215,17 +229,26 @@ impl Offer {
             ensure!(self.owner.is_none(), "session_controlled");
         }
         if self.display.is_none() {
-            let display = system.activate_extension(&self.selected, mode)?;
+            let mode = self.mode.unwrap_or(mode);
+            let display = match &self.selected {
+                Some(output) => system.activate_extension(output, mode)?,
+                None => system.plug_virtual_display(Some(mode), excluded)?,
+            };
             let output = &display.output;
             ensure!(
-                output.same_device(&self.selected)
+                output.backend == Backend::Virtual
                     && !output.primary
+                    && self.selected.as_ref().map_or_else(
+                        || !excluded.contains(&output.target.id),
+                        |selected| output.same_device(selected),
+                    )
                     && Mode::supported(output.bounds.width, output.bounds.height),
                 UNAVAILABLE
             );
+            self.mode = Some(mode);
             self.display = Some(display);
         }
-        system.check_output(self.output())?;
+        system.check_output(self.output().context(UNAVAILABLE)?)?;
         self.release_buttons(system);
         self.receiver = receiver;
         self.deadline = Some(Instant::now() + Duration::from_secs(10));
@@ -237,23 +260,29 @@ impl Offer {
 }
 
 impl State {
-    pub(super) fn reserved(&self, monitor: &str) -> bool {
+    fn reserved_outputs(&self) -> impl Iterator<Item = &Output> {
         self.isolation
-            .output
-            .as_ref()
-            .is_some_and(|d| d.target.id == monitor)
-            || self
-                .extension
-                .as_ref()
-                .is_some_and(|o| o.selected.target.id == monitor)
+            .output()
+            .into_iter()
+            .chain(self.extension.as_ref().and_then(Offer::output))
+    }
+    pub(super) fn reserved(&self, monitor: &str) -> bool {
+        self.reserved_outputs().any(|d| d.target.id == monitor)
+    }
+    pub(super) fn excluded_ids(&self) -> HashSet<String> {
+        self.reserved_outputs()
+            .map(|d| d.target.id.clone())
+            .chain(
+                self.sessions
+                    .values()
+                    .filter(|s| s.controller.is_some())
+                    .filter_map(|s| s.target.monitor.clone()),
+            )
+            .collect()
     }
     pub(super) fn spare<'a>(&self, outputs: &'a [Output]) -> Option<&'a Output> {
-        select(outputs, |d| {
-            !self.reserved(&d.target.id)
-                && !self.sessions.values().any(|s| {
-                    s.controller.is_some() && s.target.monitor.as_deref() == Some(&d.target.id)
-                })
-        })
+        let excluded = self.excluded_ids();
+        select(outputs, |d| !excluded.contains(&d.target.id))
     }
     pub(super) fn stop_extension(&mut self, system: &mut dyn WindowSystem) {
         if let Some(mut offer) = self.extension.take() {
@@ -272,15 +301,18 @@ impl State {
     ) {
         if let Some(offer) = &self.extension {
             let expired = offer.deadline.is_some_and(|t| t <= now);
+            // Even a pending dynamic offer must be revoked on desktop lock.
             let invalid = check
                 && !system.outputs().is_ok_and(|outputs| {
-                    select(&outputs, |d| {
-                        d.same_device(offer.output())
-                            && d.bounds == offer.output().bounds
-                            && d.target.handle == offer.output().target.handle
-                            && d.dpi == offer.output().dpi
+                    offer.output().is_none_or(|output| {
+                        select(&outputs, |d| {
+                            d.same_device(output)
+                                && d.bounds == output.bounds
+                                && d.target.handle == output.target.handle
+                                && d.dpi == output.dpi
+                        })
+                        .is_some()
                     })
-                    .is_some()
                 });
             if expired || invalid {
                 self.stop_extension(system);
@@ -314,7 +346,7 @@ impl State {
             } else {
                 "connecting"
             }
-        } else if o.display.is_some() {
+        } else if o.mode.is_some() {
             "reconnecting"
         } else {
             let left = o.deadline.unwrap().saturating_duration_since(now);
@@ -324,8 +356,10 @@ impl State {
         if local {
             value["peer_id"] = json!(o.peer.to_string());
             value["state"] = json!(phase);
-            value["display_backend"] = json!(o.output().backend);
-            value["display_name"] = json!(o.output().target.name);
+            value["display_backend"] = json!(Backend::Virtual);
+            if let Some(output) = o.output() {
+                value["display_name"] = json!(output.target.name);
+            }
         }
         value
     }
@@ -357,13 +391,19 @@ impl State {
                     ensure!(o.peer == peer, "session_controlled");
                 } else {
                     let outputs = system.outputs()?;
-                    let selected = self.spare(&outputs).cloned().context(UNAVAILABLE)?;
-                    system.check_output(&selected)?;
+                    let selected = if system.dynamic_virtual_display_available() {
+                        None
+                    } else {
+                        let output = self.spare(&outputs).context(UNAVAILABLE)?;
+                        system.check_output(output)?;
+                        Some(output.clone())
+                    };
                     self.extension = Some(Offer {
                         id: Uuid::new_v4().to_string(),
                         peer,
                         selected,
                         display: None,
+                        mode: None,
                         receiver: None,
                         owner: None,
                         allow_input,
@@ -424,7 +464,9 @@ impl State {
         }
         if local && self.extension.is_none() {
             let outputs = system.outputs().unwrap_or_default();
-            if let Some(spare) = self.spare(&outputs) {
+            if system.dynamic_virtual_display_available() {
+                value["display_backend"] = json!(Backend::Virtual);
+            } else if let Some(spare) = self.spare(&outputs) {
                 value["display_backend"] = json!(spare.backend);
                 value["display_name"] = json!(spare.target.name);
             } else {
@@ -450,6 +492,11 @@ impl Client {
         let mut state = self.state.lock().unwrap();
         if let Some(o) = state.extension.as_mut().filter(|o| o.owns(self.id)) {
             o.owner = None;
+            // Retain the grant for authenticated retries. A newer attempt
+            // re-creates a dynamic monitor with the original mode.
+            if o.selected.is_none() {
+                o.display = None;
+            }
             o.deadline = Some(Instant::now() + Duration::from_secs(20));
         }
     }
@@ -467,7 +514,11 @@ impl Client {
         let Some(o) = state.extension.as_ref().filter(|o| o.owns(self.id)) else {
             return Ok(false);
         };
-        if self.system.check_output(o.output()).is_err() {
+        if self
+            .system
+            .check_output(o.output().context(UNAVAILABLE)?)
+            .is_err()
+        {
             state.stop_extension(self.system.as_mut());
             return Ok(false);
         }
@@ -517,6 +568,7 @@ impl Client {
         let (previous, target) = {
             let mut state = self.state.lock().unwrap();
             state.maintain_extension(self.system.as_mut(), Instant::now(), false);
+            let excluded = state.excluded_ids();
             let o = state
                 .extension
                 .as_mut()
@@ -528,8 +580,8 @@ impl Client {
                 modern,
                 ready: false,
             };
-            match o.claim(self.system.as_mut(), owner, receiver, mode) {
-                Ok(previous) => (previous, o.output().target.clone()),
+            match o.claim(self.system.as_mut(), owner, receiver, mode, &excluded) {
+                Ok(previous) => (previous, o.output().context(UNAVAILABLE)?.target.clone()),
                 Err(e) => {
                     if public_error(&e) != "session_controlled" {
                         state.stop_extension(self.system.as_mut());
@@ -554,7 +606,7 @@ impl Client {
             {
                 let mut state = self.state.lock().unwrap();
                 let o = state.extension.as_mut().filter(|o|o.owns(self.id)).context(EXPIRED)?;
-                let output = o.output();
+                let output = o.output().context(UNAVAILABLE)?;
                 self.system.check_output(output)?;
                 ensure!(geometry.visible && geometry.width == output.bounds.width && geometry.height == output.bounds.height,UNAVAILABLE);
                 add_mode(&mut window,output);
