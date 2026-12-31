@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 pub const CLOSE_COOLDOWN_MS: u64 = 5_000;
+const REAPPEAR_ABSENCE_MS: u64 = 1_500;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,7 +69,7 @@ pub struct Planner {
     pub armed: bool,
     seen: HashSet<String>,
     focused_last: HashSet<String>,
-    missing_scans: HashMap<String, u8>,
+    missing_since: HashMap<String, u64>,
     pending: HashMap<String, Pending>,
     closed: HashMap<String, u64>,
     closed_sessions: HashMap<String, u64>,
@@ -91,7 +92,7 @@ impl Planner {
             // including receivers closed during an earlier takeover. Repeated
             // enabled ticks must not reset the close cooldown or dismissals.
             self.dismissed.clear();
-            self.missing_scans.clear();
+            self.missing_since.clear();
             self.closed.clear();
             self.closed_sessions.clear();
             self.armed = true;
@@ -104,23 +105,23 @@ impl Planner {
         self.armed = false;
         self.seen.clear();
         self.focused_last.clear();
-        self.missing_scans.clear();
+        self.missing_since.clear();
         self.pending.clear();
         // Preserve recent dismissals across a rapid disconnect/reconnect.
     }
     pub fn baseline(&mut self, windows: &[DesktopWindowInfo]) {
         self.seen = windows.iter().map(|w| w.id.clone()).collect();
+        self.missing_since.clear();
         self.record_focus(windows);
-        self.missing_scans.clear();
         self.pending.clear();
         self.armed = true;
     }
     fn record_focus(&mut self, windows: &[DesktopWindowInfo]) {
-        self.focused_last = windows
-            .iter()
-            .filter(|w| w.focused)
-            .map(|w| w.id.clone())
-            .collect();
+        // A temporarily omitted focused window has not reported losing focus.
+        self.focused_last
+            .retain(|id| self.missing_since.contains_key(id));
+        self.focused_last
+            .extend(windows.iter().filter(|w| w.focused).map(|w| w.id.clone()));
     }
     pub fn dismiss(&mut self, windows: &[String], session: &str, now: u64) {
         // Closing a receiver does not take focus away from its remote window.
@@ -140,23 +141,27 @@ impl Planner {
                 .as_ref()
                 .is_some_and(|s| self.closed_sessions.contains_key(s))
     }
-    fn forget_missing(&mut self, present: &HashSet<&str>) {
-        // A single incomplete inventory must not turn a known ID into a new
-        // window. A dismissal can outlive the baseline that first saw it.
-        for id in self.seen.union(&self.dismissed) {
-            if !present.contains(id.as_str()) {
-                *self.missing_scans.entry(id.clone()).or_default() += 1;
+    fn forget_missing(&mut self, present: &HashSet<&str>, now: u64) {
+        // Only a second (or later) valid absence can confirm a remap. A
+        // present window always cancels the timer, even after a long pause.
+        self.missing_since.retain(|id, since| {
+            if present.contains(id.as_str()) {
+                return false;
             }
-        }
-        self.missing_scans.retain(|id, scans| {
-            if *scans < 2 {
-                return !present.contains(id.as_str());
+            if now.saturating_sub(*since) < REAPPEAR_ABSENCE_MS {
+                return true;
             }
             self.seen.remove(id);
             self.dismissed.remove(id);
             self.focused_last.remove(id);
             false
         });
+        // A dismissal can outlive the baseline that first saw it.
+        for id in self.seen.union(&self.dismissed) {
+            if !present.contains(id.as_str()) {
+                self.missing_since.entry(id.clone()).or_insert(now);
+            }
+        }
     }
     pub fn observe(&mut self, windows: &[DesktopWindowInfo], rules: &[Rule], now: u64) {
         self.closed.retain(|_, until| *until > now);
@@ -166,7 +171,7 @@ impl Planner {
             return;
         }
         let present: HashSet<_> = windows.iter().map(|w| w.id.as_str()).collect();
-        self.forget_missing(&present);
+        self.forget_missing(&present, now);
         self.pending.retain(|id, _| present.contains(id.as_str()));
         for window in windows {
             let fresh = self.seen.insert(window.id.clone());
@@ -331,7 +336,35 @@ mod tests {
         }
     }
     #[test]
-    fn remapping_the_same_id_requires_two_consecutive_missing_inventories() {
+    fn a_single_omission_or_brief_absence_never_replays_a_known_window_or_its_focus() {
+        let rules = [Rule::same_app("feishu")];
+        for (dismissed, focused) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut windows = [window("preview", "feishu")];
+            windows[0].focused = focused;
+            let mut p = Planner::default();
+            p.baseline(&windows);
+            if dismissed {
+                p.dismiss(from_ref(&windows[0].id), "session", 0);
+            }
+            // One missing scan followed by a slow response is insufficient.
+            p.observe(&[], &rules, 6_000);
+            p.observe(&windows, &rules, 9_000);
+            assert!(next(&p, &windows, &rules, 9_000).is_none());
+            assert!(p.missing_since.is_empty());
+            // Several fast scans must still respect the elapsed-time threshold.
+            for elapsed in [0, 250, 500, 750, 1_000, 1_250, REAPPEAR_ABSENCE_MS - 1] {
+                p.observe(&[], &rules, 10_000 + elapsed);
+                assert!(p.seen.contains("preview"));
+                assert_eq!(p.dismissed.contains("preview"), dismissed);
+            }
+            p.observe(&windows, &rules, 11_500);
+            assert!(next(&p, &windows, &rules, 11_500).is_none());
+            assert_eq!(p.dismissed.contains("preview"), dismissed);
+            assert!(p.missing_since.is_empty());
+        }
+    }
+    #[test]
+    fn two_missing_scans_spanning_the_threshold_allow_a_same_id_remap_without_focus() {
         let rules = [Rule::same_app("feishu")];
         let windows = [window("preview", "feishu")];
         for dismissed in [false, true] {
@@ -340,25 +373,19 @@ mod tests {
             if dismissed {
                 p.dismiss(from_ref(&windows[0].id), "session", 0);
             }
-            // Legacy publishers can report a remap without any focus data.
-            for now in [6_000, 8_000] {
-                p.observe(&[], &rules, now);
-                p.observe(&windows, &rules, now + 1_000);
-                assert!(next(&p, &windows, &rules, now + 1_000).is_none());
-                assert!(p.seen.contains("preview"));
-                assert_eq!(p.dismissed.contains("preview"), dismissed);
-            }
-            p.observe(&[], &rules, 10_000);
-            p.observe(&[], &rules, 11_000);
+            p.observe(&[], &rules, 6_000);
+            assert!(p.seen.contains("preview"));
+            assert_eq!(p.dismissed.contains("preview"), dismissed);
+            p.observe(&[], &rules, 6_000 + REAPPEAR_ABSENCE_MS);
             assert!(!p.seen.contains("preview"));
             assert!(!p.dismissed.contains("preview"));
-            assert!(p.missing_scans.is_empty());
-            p.observe(&windows, &rules, 12_000);
-            assert!(next(&p, &windows, &rules, 12_000).is_some());
+            assert!(p.missing_since.is_empty());
+            p.observe(&windows, &rules, 8_000);
+            assert!(next(&p, &windows, &rules, 8_000).is_some());
         }
     }
     #[test]
-    fn disarming_resets_missing_counts_but_remaps_still_respect_close_cooldown() {
+    fn disarming_resets_absence_but_remaps_still_respect_close_cooldown() {
         let mut p = Planner::default();
         let mut preview = window("preview", "feishu");
         let rules = [Rule::same_app("feishu")];
@@ -366,14 +393,14 @@ mod tests {
         p.dismiss(from_ref(&preview.id), "session", 0);
         p.observe(&[], &rules, 1);
         p.disarm();
-        assert!(p.missing_scans.is_empty());
+        assert!(p.missing_since.is_empty());
         p.observe(&[], &rules, 2); // New baseline, only the dismissal persists.
-        p.observe(&[], &rules, 3);
+        p.observe(&[], &rules, 2_000);
         assert!(p.dismissed.contains(&preview.id));
-        p.observe(&[], &rules, 4);
+        p.observe(&[], &rules, 2_000 + REAPPEAR_ABSENCE_MS);
         assert!(!p.dismissed.contains(&preview.id));
         preview.focused = true;
-        for now in [5, CLOSE_COOLDOWN_MS] {
+        for now in [4_000, CLOSE_COOLDOWN_MS] {
             p.observe(from_ref(&preview), &rules, now);
             assert!(next(&p, from_ref(&preview), &rules, now).is_none());
         }
