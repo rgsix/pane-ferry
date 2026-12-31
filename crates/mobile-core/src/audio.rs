@@ -729,6 +729,47 @@ mod tests {
     }
 
     #[test]
+    fn paused_and_expired_frames_advance_the_decoder_without_playback() -> Result<()> {
+        for samples in [LOW_LATENCY_SAMPLES, SAMPLES] {
+            let mut stream = Playout::new(samples, Some(AudioOutput::Callback), false)?;
+            let mut encoder = paneferry_audio::encoder()?;
+            let mut decoder = Decoder::with_frame_samples(samples)?;
+            let mut reference = Vec::new();
+            let mut bytes = [0; MAX_PACKET];
+            for sequence in 1..=4 {
+                // Miss the first tick, play the second, mute the third and resume.
+                if sequence == 3 || sequence == 4 {
+                    stream.set_paused(sequence == 3);
+                }
+                let stamp = sequence * 25;
+                let at = stream.start + Duration::from_millis(stamp);
+                let size =
+                    encoder.encode(&vec![sequence as i16 * 1000; samples * 2], &mut bytes)?;
+                let packet = &bytes[..size];
+                assert_eq!(stream.push(sequence, stamp, packet, at)?, Some(sequence));
+                assert_eq!(stream.push(sequence, stamp + 1, packet, at)?, None);
+                assert_eq!(stream.push(sequence - 1, stamp, packet, at)?, None);
+                decoder.decode(sequence, packet, false, &mut reference)?;
+
+                let queue = callback(&mut stream);
+                if sequence == 1 {
+                    assert!(queue.pop(at + PREROLL + queue.frame).is_none());
+                } else if sequence == 3 {
+                    assert!(queue.pop(at + PREROLL).is_none());
+                } else {
+                    let pcm = queue.pop(at + PREROLL).expect("on-time PCM");
+                    let expected: Vec<_> = reference
+                        .iter()
+                        .flat_map(|s| ((s * 32768.0).round() as i16).to_le_bytes())
+                        .collect();
+                    assert_eq!(&pcm[..samples * 4], expected);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn malformed_frames_do_not_reach_the_decoder_as_plc() -> Result<()> {
         for data in ["", "!", "Aw==", &"A".repeat(1704)] {
             let mut stream = Playout::new(SAMPLES, Some(AudioOutput::Callback), false)?;

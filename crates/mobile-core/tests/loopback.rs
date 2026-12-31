@@ -1216,12 +1216,12 @@ fn audio_sink() -> (
 }
 
 fn tone() -> Result<Vec<Vec<u8>>> {
-    tone_frames(SAMPLES)
+    tone_frames(SAMPLES, 4)
 }
 
-fn tone_frames(samples: usize) -> Result<Vec<Vec<u8>>> {
+fn tone_frames(samples: usize, count: usize) -> Result<Vec<Vec<u8>>> {
     let mut encoder = paneferry_audio::encoder()?;
-    (0..4)
+    (0..count)
         .map(|frame| {
             let samples: Vec<_> = (frame * samples..(frame + 1) * samples)
                 .flat_map(|i| {
@@ -1236,10 +1236,75 @@ fn tone_frames(samples: usize) -> Result<Vec<Vec<u8>>> {
         .collect()
 }
 
+// The callback clock deliberately drops expired PCM. Keep feeding fresh,
+// individually acknowledged packets until we observe a rendered frame.
+// Advance the reference decoder even for muted or skipped playout ticks.
+struct ToneStream {
+    start: std::time::Instant,
+    sequence: u64,
+    packets: std::vec::IntoIter<Vec<u8>>,
+    decoder: paneferry_audio::Decoder,
+}
+
+impl ToneStream {
+    const PACKETS_PER_CALLBACK: usize = 4;
+
+    fn new(samples: usize, first: u64) -> Result<Self> {
+        Ok(Self {
+            start: std::time::Instant::now(),
+            sequence: first - 1,
+            packets: tone_frames(samples, 4 * Self::PACKETS_PER_CALLBACK)?.into_iter(),
+            decoder: paneferry_audio::Decoder::with_frame_samples(samples)?,
+        })
+    }
+
+    fn send(&mut self, source: &Publisher) -> Result<Vec<i16>> {
+        let packet = self.packets.next().expect("tone exhausted");
+        self.sequence += 1;
+        source.audio_packet_at(
+            self.sequence,
+            self.start.elapsed().as_millis() as u64,
+            &packet,
+        );
+        let mut decoded = Vec::new();
+        self.decoder
+            .decode(self.sequence, &packet, false, &mut decoded)?;
+        assert!(decoded.iter().any(|s| s.abs() > 0.1));
+        Ok(decoded
+            .iter()
+            .map(|s| (s * 32768.0).round() as i16)
+            .collect())
+    }
+
+    fn expect_frame(&mut self, source: &Publisher, frames: &mpsc::Receiver<Vec<u8>>) -> Result<()> {
+        for _ in 0..Self::PACKETS_PER_CALLBACK {
+            let expected = self.send(source)?;
+            let pcm = match frames.recv_timeout(Duration::from_millis(100)) {
+                Ok(pcm) => pcm,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            assert_eq!(pcm.len(), self.decoder.frame_samples() * 4);
+            for (sample, bytes) in expected.iter().zip(pcm.as_chunks::<2>().0) {
+                assert_eq!(
+                    i16::from_le_bytes(*bytes),
+                    *sample,
+                    "audio frame {}",
+                    self.sequence
+                );
+            }
+            return Ok(());
+        }
+        anyhow::bail!(
+            "no PCM after four acknowledged packets ending at {}",
+            self.sequence
+        )
+    }
+}
+
 #[test]
 fn five_ms_audio_without_takeover_ignores_old_packets_and_acks_while_paused() -> Result<()> {
     let f = Fixture::new(&["audio.system.opus.v1", "audio.low_latency.v1"])?;
-    let packets = tone_frames(LOW_LATENCY_SAMPLES)?;
     let (sink, states, frames) = audio_sink();
     let request = json!({"peer_id":f.peer(), "mode":"listen", "output":"callback"});
     let handle = f.client.open_audio(request.to_string(), sink)?;
@@ -1254,32 +1319,24 @@ fn five_ms_audio_without_takeover_ignores_old_packets_and_acks_while_paused() ->
     assert_eq!(connected["backend"], "callback");
     assert_eq!(connected["frame_samples"], 240);
     assert!(connected.get("buffer_frames").is_none());
-    source.audio_packet_at(7, 5, &packets[0]);
-    assert_eq!(frames.recv_timeout(WAIT)?.len(), 960);
+    let mut audio = ToneStream::new(LOW_LATENCY_SAMPLES, 7)?;
+    audio.expect_frame(&source, &frames)?;
     handle.set_paused(true)?;
     // Same sequence with a different timestamp reaches the mobile decoder.
     // Neither this nor a reordered packet may release credit a second time.
-    for sequence in [7, 6] {
-        source.audio(json!({"type":"audio.frame","sequence":sequence,"timestamp_ms":8,"data":STANDARD.encode(&packets[0])}));
+    let duplicate = STANDARD.encode(&tone_frames(LOW_LATENCY_SAMPLES, 1)?[0]);
+    for sequence in [audio.sequence, audio.sequence - 1] {
+        source.audio(
+            json!({"type":"audio.frame","sequence":sequence,"timestamp_ms":8,"data":duplicate}),
+        );
     }
-    source.audio_packet_at(8, 10, &packets[1]);
+    audio.send(&source)?;
     assert!(matches!(
         frames.recv_timeout(Duration::from_millis(30)),
         Err(mpsc::RecvTimeoutError::Timeout)
     ));
     handle.set_paused(false)?;
-    source.audio_packet_at(9, 60, &packets[2]);
-    let pcm = frames.recv_timeout(WAIT)?;
-    let mut decoder = paneferry_audio::Decoder::with_frame_samples(LOW_LATENCY_SAMPLES)?;
-    let mut reference = Vec::new();
-    for (index, packet) in packets[..3].iter().enumerate() {
-        decoder.decode(index as u64 + 7, packet, false, &mut reference)?;
-    }
-    let expected: Vec<_> = reference
-        .iter()
-        .flat_map(|s| ((s * 32768.0).round() as i16).to_le_bytes())
-        .collect();
-    assert_eq!(pcm, expected);
+    audio.expect_frame(&source, &frames)?;
     handle.close();
     assert!(handle.set_paused(true).is_err());
     source.disconnected();
@@ -1309,23 +1366,9 @@ fn system_audio_is_opt_in_and_reconnects_on_an_independent_quic_stream() -> Resu
     let source = f.attach();
     source.audio_ready();
     assert_eq!(states.recv_timeout(WAIT)?["state"], "connected");
-    let packets = tone()?;
-    let mut decoder = paneferry_audio::Decoder::new()?;
-    let mut reference = Vec::new();
-    for (index, packet) in packets.iter().enumerate() {
-        source.audio_packet(index as u64 + 1, packet);
-    }
-    for (index, packet) in packets.iter().enumerate() {
-        decoder.decode(index as u64 + 1, packet, false, &mut reference)?;
-        let pcm = frames.recv_timeout(WAIT)?;
-        assert_eq!(pcm.len(), 1920);
-        assert!(reference.iter().any(|s| s.abs() > 0.1));
-        for (sample, bytes) in reference.iter().zip(pcm.as_chunks::<2>().0) {
-            assert_eq!(
-                i16::from_le_bytes(*bytes),
-                (sample * 32768.0).round() as i16
-            );
-        }
+    let mut audio = ToneStream::new(SAMPLES, 1)?;
+    for _ in 0..4 {
+        audio.expect_frame(&source, &frames)?;
     }
     // The source may restart its encoder and sequence after changing outputs.
     drop(source);
@@ -1333,8 +1376,7 @@ fn system_audio_is_opt_in_and_reconnects_on_an_independent_quic_stream() -> Resu
     let source = f.attach();
     source.audio_ready();
     assert_eq!(states.recv_timeout(WAIT)?["state"], "reconnected");
-    source.audio_packet(1, &packets[0]);
-    assert_eq!(frames.recv_timeout(WAIT)?.len(), 1920);
+    ToneStream::new(SAMPLES, 1)?.expect_frame(&source, &frames)?;
     handle.close();
     handle.close();
     assert_eq!(states.recv_timeout(WAIT)?["state"], "stopped");
@@ -1369,38 +1411,19 @@ fn takeover_switches_on_one_quic_stream_and_yields_across_reconnect() -> Result<
         Ok(())
     };
     event("connected", "takeover", None)?;
-    let packets = tone()?;
-    // An ACK returns transport credit before playout. The callback
-    // clock skips expired frames if the worker stalls during a mode change.
-    // Wait for each rendered frame and keep one reference decoder throughout.
-    let mut decoder = paneferry_audio::Decoder::new()?;
-    let mut reference = Vec::new();
-    let start = std::time::Instant::now();
-    let mut check_frame = |sequence: u64, packet: &[u8]| -> Result<()> {
-        source.audio_packet_at(sequence, start.elapsed().as_millis() as u64, packet);
-        decoder.decode(sequence, packet, false, &mut reference)?;
-        let pcm = frames.recv_timeout(WAIT)?;
-        assert_eq!(pcm.len(), 1920);
-        for (sample, bytes) in reference.iter().zip(pcm.as_chunks::<2>().0) {
-            assert_eq!(
-                i16::from_le_bytes(*bytes),
-                (sample * 32768.0).round() as i16,
-                "audio frame {sequence}"
-            );
-        }
-        Ok(())
-    };
-    check_frame(1, &packets[0])?;
+    // Observe playout in every mode with one continuous reference decoder.
+    let mut audio = ToneStream::new(SAMPLES, 1)?;
+    audio.expect_frame(&source, &frames)?;
     handle.set_audio_mode(AudioMode::Listen)?;
     source.audio_mode("listen");
     source.audio_state("listen", None);
     event("mode_changed", "listen", None)?;
-    check_frame(2, &packets[1])?;
+    audio.expect_frame(&source, &frames)?;
     handle.set_audio_mode(AudioMode::Takeover)?;
     source.audio_mode("takeover");
     source.audio_state("takeover", None);
     event("mode_changed", "takeover", None)?;
-    check_frame(3, &packets[2])?;
+    audio.expect_frame(&source, &frames)?;
     // A late confirmation of the first tap must not overwrite the second
     // intent if the connection then drops.
     handle.set_audio_mode(AudioMode::Listen)?;
@@ -1433,8 +1456,7 @@ fn takeover_switches_on_one_quic_stream_and_yields_across_reconnect() -> Result<
         source.audio_state("listen", Some(reason));
         event("mode_changed", "listen", Some(reason))?;
     }
-    source.audio_packet(1, &packets[0]);
-    assert_eq!(frames.recv_timeout(WAIT)?.len(), 1920);
+    ToneStream::new(SAMPLES, 1)?.expect_frame(&source, &frames)?;
     handle.close();
     source.disconnected();
     assert!(handle.set_audio_mode(AudioMode::Listen).is_err());
@@ -1472,8 +1494,7 @@ fn legacy_audio_never_receives_mode_fields_or_commands() -> Result<()> {
         assert_eq!(denied["state"], "mode_changed");
         assert_eq!(denied["reason"], "unsupported");
         assert_eq!(denied["mode"], "listen");
-        source.audio_packet(1, &tone()?[0]);
-        assert_eq!(frames.recv_timeout(WAIT)?.len(), 1920);
+        ToneStream::new(SAMPLES, 1)?.expect_frame(&source, &frames)?;
         handle.close();
         source.disconnected();
     }
@@ -1504,8 +1525,7 @@ fn denied_subscribe_keeps_playing_and_malformed_state_fails_closed() -> Result<(
     source.audio_state("listen", Some("busy"));
     assert_eq!(states.recv_timeout(WAIT)?["mode"], "listen");
     assert_eq!(states.recv_timeout(WAIT)?["reason"], "busy");
-    source.audio_packet(1, &tone()?[0]);
-    assert_eq!(frames.recv_timeout(WAIT)?.len(), 1920);
+    ToneStream::new(SAMPLES, 1)?.expect_frame(&source, &frames)?;
     source.audio_state("listen", Some("untrusted host message"));
     let stopped = states.recv_timeout(WAIT)?;
     assert_eq!(stopped["code"], "invalid_audio");
@@ -1670,7 +1690,7 @@ fn jvm_calls_every_export_over_quic() -> Result<()> {
     old_audio.audio_packet(1, &packets[0]);
     old_audio.disconnected();
     let audio = f.attach();
-    let packets = tone_frames(LOW_LATENCY_SAMPLES)?;
+    let packets = tone_frames(LOW_LATENCY_SAMPLES, 4)?;
     audio.audio_format_samples("takeover", "takeover", LOW_LATENCY_SAMPLES);
     audio.audio_packet_at(10, 5, &packets[0]);
     audio.audio_mode("listen");
