@@ -62,16 +62,49 @@ struct RuntimeCodec {
     streams: Arc<AtomicU64>,
     windows: HashMap<u32, Cached>,
     gpu_failed: bool,
+    proven_gpu: Option<(f64, f64)>,
 }
-pub(super) fn factory() -> Factory {
-    let streams = Arc::new(AtomicU64::new(1));
-    Arc::new(move || {
-        Box::new(RuntimeCodec {
-            streams: streams.clone(),
+impl RuntimeCodec {
+    fn new(streams: Arc<AtomicU64>) -> Self {
+        Self {
+            streams,
             windows: HashMap::new(),
             gpu_failed: false,
-        })
-    })
+            proven_gpu: None,
+        }
+    }
+    fn window_choice(&self, auto_gpu: bool) -> choice::Choice {
+        match (auto_gpu && !self.gpu_failed, self.proven_gpu) {
+            (true, Some((baseline, service))) => choice::Choice::from_proven_gpu(baseline, service),
+            (probe, _) => choice::Choice::new(probe),
+        }
+    }
+}
+
+fn observe_choice(
+    choice: &mut choice::Choice,
+    proven_gpu: &mut Option<(f64, f64)>,
+    elapsed: f64,
+    service: f64,
+    gpu: bool,
+) -> Option<bool> {
+    let was_proven = choice.proven_gpu_baseline().is_some();
+    let restart = choice.observe(elapsed, service, gpu);
+    if restart == Some(false) {
+        *proven_gpu = None;
+    } else if !was_proven {
+        // Only a fresh comparison can restore a baseline invalidated by
+        // another window. A window already on GPU cannot reassert it.
+        if let Some(baseline) = choice.proven_gpu_baseline() {
+            *proven_gpu = Some(baseline);
+        }
+    }
+    restart
+}
+
+pub(super) fn factory() -> Factory {
+    let streams = Arc::new(AtomicU64::new(1));
+    Arc::new(move || Box::new(RuntimeCodec::new(streams.clone())))
 }
 impl Codec for RuntimeCodec {
     fn encode(&mut self, job: &Job) -> Result<Option<(Value, Vec<u8>)>> {
@@ -89,10 +122,9 @@ impl Codec for RuntimeCodec {
             if self.windows.len() >= 64 {
                 bail!("encoder window limit")
             }
-            let choice = choice::Choice::new(
+            let choice = self.window_choice(
                 job.image.is_gpu()
                     && !job.color.is_full()
-                    && !self.gpu_failed
                     && std::env::var("PANEFERRY_VIDEO_GPU").as_deref() != Ok("1"),
             );
             let software = self.gpu_failed || choice.starts_software();
@@ -179,8 +211,10 @@ impl Codec for RuntimeCodec {
             && job.image.is_gpu()
             && state.choice.attempted_gpu()
             && !state.encoder.uses_gpu();
-        if let Some(gpu) = job.image.capture_elapsed_ms().and_then(|ms| {
-            state.choice.observe(
+        let restart = job.image.capture_elapsed_ms().and_then(|ms| {
+            observe_choice(
+                &mut state.choice,
+                &mut self.proven_gpu,
                 ms,
                 job.image
                     .capture_ms()
@@ -188,7 +222,11 @@ impl Codec for RuntimeCodec {
                     .max(encode_started.elapsed().as_secs_f64() * 1000.0),
                 state.encoder.uses_gpu(),
             )
-        }) {
+        });
+        if self.gpu_failed {
+            self.proven_gpu = None;
+        }
+        if let Some(gpu) = restart {
             let create = if gpu && !self.gpu_failed {
                 crate::video::Encoder::for_format
             } else {
@@ -557,6 +595,39 @@ impl Drop for Pool {
 mod tests {
     use super::*;
     #[test]
+    fn windows_share_a_proven_gpu_until_one_falls_back() {
+        let mut codec = RuntimeCodec::new(Arc::new(AtomicU64::new(1)));
+        let mut first = codec.window_choice(true);
+        assert!(first.starts_software());
+        for _ in 0..16 {
+            observe_choice(&mut first, &mut codec.proven_gpu, 40.0, 25.0, false);
+        }
+        assert_eq!(codec.proven_gpu, None);
+        for _ in 0..16 {
+            observe_choice(&mut first, &mut codec.proven_gpu, 30.0, 20.0, true);
+        }
+        assert_eq!(codec.proven_gpu, Some((40.0, 25.0)));
+        let mut next = codec.window_choice(true);
+        assert!(next.attempted_gpu());
+        assert!(!next.starts_software());
+        assert_eq!(next.proven_gpu_baseline(), codec.proven_gpu);
+        assert_eq!(codec.window_choice(false).proven_gpu_baseline(), None);
+
+        for _ in 0..12 {
+            observe_choice(&mut next, &mut codec.proven_gpu, 50.0, 30.0, true);
+        }
+        assert!(next.software_selected());
+        assert_eq!(codec.proven_gpu, None);
+        for _ in 0..12 {
+            observe_choice(&mut first, &mut codec.proven_gpu, 30.0, 20.0, true);
+        }
+        assert!(codec.window_choice(true).starts_software());
+        codec.proven_gpu = first.proven_gpu_baseline();
+        codec.gpu_failed = true;
+        assert_eq!(codec.window_choice(true).proven_gpu_baseline(), None);
+    }
+
+    #[test]
     fn frame_metadata_leaves_annex_b_bytes_in_the_original_buffer() {
         let job = job(7);
         let bytes = b"\0\0\0\x01\x65\n\xff".to_vec();
@@ -597,11 +668,7 @@ mod tests {
                 masks: (0xff0000, 0xff00, 0xff),
             },
         ));
-        let mut codec = RuntimeCodec {
-            streams: Arc::new(AtomicU64::new(1)),
-            windows: HashMap::new(),
-            gpu_failed: false,
-        };
+        let mut codec = RuntimeCodec::new(Arc::new(AtomicU64::new(1)));
         let (first, _) = codec.encode(&job).unwrap().unwrap();
         let state = codec.windows.get_mut(&1).unwrap();
         state.image = None;

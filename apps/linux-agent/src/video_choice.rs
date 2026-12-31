@@ -25,6 +25,18 @@ impl Choice {
             service_baseline: 0.0,
         }
     }
+    pub fn from_proven_gpu(baseline: f64, service_baseline: f64) -> Self {
+        Self {
+            phase: Phase::Gpu,
+            seen: 4,
+            samples: Vec::new(),
+            baseline,
+            service_baseline,
+        }
+    }
+    pub fn proven_gpu_baseline(&self) -> Option<(f64, f64)> {
+        (self.phase == Phase::Gpu).then_some((self.baseline, self.service_baseline))
+    }
     pub fn starts_software(&self) -> bool {
         self.phase == Phase::CpuProbe
     }
@@ -108,11 +120,32 @@ mod tests {
     fn faster_gpu_is_kept_but_later_contention_returns_to_software() {
         let mut c = Choice::new(true);
         assert!(c.starts_software());
+        assert_eq!(c.proven_gpu_baseline(), None);
         assert_eq!(frames(&mut c, 40.0, false), Some(true));
+        assert_eq!(c.proven_gpu_baseline(), None);
         assert_eq!(frames(&mut c, 30.0, true), None);
-        assert_eq!(c.phase, Phase::Gpu);
+        assert_eq!(c.proven_gpu_baseline(), Some((40.0, 40.0)));
         assert_eq!(frames(&mut c, 50.0, true), Some(false));
+        assert_eq!(c.proven_gpu_baseline(), None);
         assert_eq!(frames(&mut c, 20.0, false), None);
+    }
+    #[test]
+    fn proven_gpu_starts_immediately_and_monitors_both_baselines_from_frame_one() {
+        for (ms, service) in [(50.0, 18.0), (30.0, 23.0)] {
+            let mut c = Choice::from_proven_gpu(40.0, 20.0);
+            assert!(!c.starts_software());
+            assert!(c.attempted_gpu());
+            for _ in 0..12 {
+                assert_eq!(c.observe(30.0, 15.0, true), None);
+            }
+            assert_eq!(c.proven_gpu_baseline(), Some((40.0, 20.0)));
+            for _ in 0..11 {
+                assert_eq!(c.observe(ms, service, true), None);
+            }
+            assert_eq!(c.observe(ms, service, true), Some(false));
+            assert!(c.software_selected());
+            assert_eq!(c.proven_gpu_baseline(), None);
+        }
     }
     #[test]
     fn small_or_negative_gain_returns_to_software_and_failures_do_not_loop() {

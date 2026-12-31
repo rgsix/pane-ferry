@@ -9,6 +9,7 @@ use std::{
     os::{fd::AsRawFd, unix::net::UnixStream},
     ptr,
     sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 #[path = "video_dmabuf.rs"]
@@ -602,12 +603,13 @@ pub struct Encoder {
     pub height: u32,
     pub stream: u64,
     pub format: Format,
-    first_frame_fallback: Option<u8>,
+    first_frame_fallback: Option<EncoderKind>,
     kind: EncoderKind,
     fps: u8,
     pub color: paneferry_protocol::ColorMode,
     atlas: AtlasConverter,
     bitrate_percent: u8,
+    last_va_reconfig: Option<Instant>,
     first_packet: bool,
 }
 pub struct Packet {
@@ -651,11 +653,59 @@ pub(crate) fn monitor_canvas(width: u32, height: u32) -> Result<(u32, u32)> {
     paneferry_protocol::dimensions(result.0, result.1)?;
     Ok(result)
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VaRateControl {
+    Qvbr,
+    Cbr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EncoderKind {
     X264,
     OpenH264,
-    Va,
+    Va(VaRateControl),
+}
+
+impl EncoderKind {
+    fn is_va(self) -> bool {
+        matches!(self, Self::Va(_))
+    }
+
+    // Creation and first-frame negotiation follow the same one-way chain.
+    fn fallback(self) -> Option<Self> {
+        match self {
+            Self::Va(VaRateControl::Qvbr) => Some(Self::Va(VaRateControl::Cbr)),
+            Self::Va(VaRateControl::Cbr) => Some(Self::X264),
+            Self::X264 => Some(Self::OpenH264),
+            Self::OpenH264 => None,
+        }
+    }
+
+    fn apply_bitrate(self, bits: u32, percent: u8, mut set: impl FnMut(&'static CStr, u32)) {
+        match self {
+            Self::OpenH264 => {
+                set(c"bitrate", bits);
+                set(c"max-bitrate", bits * 2);
+            }
+            Self::X264 => {
+                set(c"bitrate", bits.div_ceil(1000));
+                set(c"vbv-buf-capacity", x264_vbv_ms(percent));
+            }
+            // On Intel, even writing cpb-size separately forces another IDR.
+            Self::Va(_) => set(c"bitrate", bits.div_ceil(1000)),
+        }
+    }
+}
+
+fn should_reconfigure_va_bitrate(
+    applied_percent: u8,
+    target_percent: u8,
+    last_reconfig: Option<Instant>,
+    now: Instant,
+) -> bool {
+    applied_percent.abs_diff(target_percent) >= 25
+        && last_reconfig
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(2))
 }
 
 #[cfg(test)]
@@ -700,7 +750,13 @@ fn pipeline_for_format(
             cabac=true bitrate={} vbv-buf-capacity={} key-int-max=2147483647 option-string=scenecut=0:chroma-qp-offset=-2 byte-stream=true ! video/x-h264,profile=high", bitrate.div_ceil(1000), x264_vbv_ms(100)),
         EncoderKind::OpenH264 => format!("openh264enc name=encoder usage-type=screen complexity=low rate-control=bitrate \
             bitrate={bitrate} max-bitrate={} gop-size=2147483647 scene-change-detection=false multi-thread=4 enable-frame-skip=false", bitrate * 2),
-        EncoderKind::Va => format!("vah264lpenc name=encoder rate-control=cbr bitrate={} key-int-max=1024 cabac=true b-frames=0 ref-frames=1 target-usage=4 ! video/x-h264,profile=high", bitrate.div_ceil(1000)),
+        EncoderKind::Va(profile) => {
+            let control = match profile {
+                VaRateControl::Qvbr => "rate-control=qvbr qpi=22",
+                VaRateControl::Cbr => "rate-control=cbr",
+            };
+            format!("vah264lpenc name=encoder {control} bitrate={} key-int-max=1024 cabac=true b-frames=0 ref-frames=1 target-usage=4 ! video/x-h264,profile=high", bitrate.div_ceil(1000))
+        }
     };
     let padding = if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         format!("! videobox right=-{} bottom=-{} ", width % 2, height % 2)
@@ -714,7 +770,7 @@ fn pipeline_for_format(
     let even_height = u64::from(height + height % 2);
     let raw_rate = even_width * even_height * 3 / 2 * u64::from(fps);
     let input = match format {
-        Format::DmaBuf { stride } if kind==EncoderKind::Va => format!("caps=video/x-raw,format=BGRx,width={even_width},height={even_height},framerate={fps}/1 ! identity datarate={} signal-handoffs=false ! vapostproc name=gpu_conversion ! video/x-raw(memory:VAMemory),format=NV12", u64::from(stride)*even_height*u64::from(fps)),
+        Format::DmaBuf { stride } if kind.is_va() => format!("caps=video/x-raw,format=BGRx,width={even_width},height={even_height},framerate={fps}/1 ! identity datarate={} signal-handoffs=false ! vapostproc name=gpu_conversion ! video/x-raw(memory:VAMemory),format=NV12", u64::from(stride)*even_height*u64::from(fps)),
         Format::Bgrx | Format::DmaBuf { .. } => format!("caps=video/x-raw,format=BGRx,width={width},height={height},framerate={fps}/1 {padding}! videoconvert n-threads={conversion_threads} ! video/x-raw,format=I420"),
         Format::ScaledBgrx { width: source_width, height: source_height } => format!(
             "caps=video/x-raw,format=BGRx,width={source_width},height={source_height},framerate={fps}/1 \
@@ -723,7 +779,7 @@ fn pipeline_for_format(
         Format::I420 => format!("caps=video/x-raw,format=I420,width={even_width},height={even_height},framerate={fps}/1"),
         Format::Y444 => format!("caps=video/x-raw,format=Y444,colorimetry=bt601,width={even_width},height={even_height},framerate={fps}/1 ! videoconvert ! video/x-raw,format=I420"),
     };
-    let timestamps = if kind == EncoderKind::Va {
+    let timestamps = if kind.is_va() {
         String::new()
     } else {
         format!("! identity datarate={raw_rate} signal-handoffs=false")
@@ -760,7 +816,7 @@ fn full_color_pipeline(
     let encoder = match kind {
         EncoderKind::X264 => format!("x264enc name=encoder {quality} speed-preset=ultrafast tune=zerolatency threads=4 sliced-threads=true bframes=0 rc-lookahead=0 sync-lookahead=0 cabac=true bitrate={} vbv-buf-capacity=600 key-int-max=2147483647 option-string=scenecut=0:chroma-qp-offset=-2 byte-stream=true ! video/x-h264,profile=high", bitrate.div_ceil(1000)),
         EncoderKind::OpenH264 => format!("openh264enc name=encoder usage-type=screen complexity=low rate-control=bitrate bitrate={bitrate} max-bitrate={} gop-size=2147483647 scene-change-detection=false multi-thread=4 enable-frame-skip=false",bitrate*2),
-        EncoderKind::Va => bail!("full chroma GPU input unavailable"),
+        EncoderKind::Va(_) => bail!("full chroma GPU input unavailable"),
     };
     // OpenH264 accepts planar I420 only. Reorder the carrier's existing 420
     // samples; do not resample the original full-chroma source again.
@@ -791,6 +847,19 @@ impl Encoder {
         if percent == self.bitrate_percent {
             return;
         }
+        // Compare against the last applied rate. A suppressed target can be
+        // retried on the next frame without extending the cooldown.
+        let va_reconfig = self.uses_gpu().then(Instant::now);
+        if va_reconfig.is_some_and(|now| {
+            !should_reconfigure_va_bitrate(
+                self.bitrate_percent,
+                percent,
+                self.last_va_reconfig,
+                now,
+            )
+        }) {
+            return;
+        }
         let base = if self.color.is_full() {
             (u64::from(self.width) * u64::from(self.height) * 12 * u64::from(self.fps) / 60)
                 .clamp(4_000_000, 80_000_000) as u32
@@ -798,43 +867,19 @@ impl Encoder {
             bitrate(self.width, self.height, self.fps)
         };
         let bits = base / 100 * u32::from(percent);
-        let rate = if self.kind == EncoderKind::OpenH264 {
-            bits
-        } else {
-            bits.div_ceil(1000)
-        };
-        let set = |object, name: &CStr, value: u32| {
-            let value = CString::new(value.to_string()).unwrap();
-            unsafe {
-                (self.api.set_arg)(object, name.as_ptr(), value.as_ptr());
-            }
-        };
         unsafe {
             let encoder = (self.api.get)(self.pipeline, c"encoder".as_ptr());
             if encoder.is_null() {
                 return;
             }
-            set(encoder, c"bitrate", rate);
-            if self.kind == EncoderKind::OpenH264 {
-                set(encoder, c"max-bitrate", bits * 2);
-            }
-            if self.kind == EncoderKind::X264 {
-                set(encoder, c"vbv-buf-capacity", x264_vbv_ms(percent));
-            }
-            if self.kind == EncoderKind::Va {
-                set(
-                    encoder,
-                    c"cpb-size",
-                    if percent < 75 {
-                        bits.div_ceil(10000)
-                    } else {
-                        0
-                    },
-                );
-            }
+            self.kind.apply_bitrate(bits, percent, |name, value| {
+                let value = CString::new(value.to_string()).unwrap();
+                (self.api.set_arg)(encoder, name.as_ptr(), value.as_ptr());
+            });
             (self.api.unref)(encoder);
         }
         self.bitrate_percent = percent;
+        self.last_va_reconfig = va_reconfig;
     }
     #[allow(dead_code)] // Used by the standalone quality_sample example.
     pub fn new(width: u32, height: u32, stream: u64) -> Result<Self> {
@@ -851,15 +896,20 @@ impl Encoder {
         cap_fps: u8,
         format: Format,
     ) -> Result<Self> {
-        if matches!(format, Format::DmaBuf { .. }) && gpu_available() {
-            if let Ok(mut encoder) =
-                Self::with_kind_format(width, height, stream, cap_fps, EncoderKind::Va, format)
-            {
-                encoder.first_frame_fallback = Some(cap_fps);
-                return Ok(encoder);
-            }
-        }
-        Self::software(width, height, stream, cap_fps, format)
+        let kind = if matches!(format, Format::DmaBuf { .. }) && gpu_available() {
+            EncoderKind::Va(VaRateControl::Qvbr)
+        } else {
+            EncoderKind::X264
+        };
+        Self::start(
+            width,
+            height,
+            stream,
+            cap_fps,
+            kind,
+            format,
+            paneferry_protocol::ColorMode::Compatible,
+        )
     }
     pub fn software(
         width: u32,
@@ -899,30 +949,38 @@ impl Encoder {
         format: Format,
         color: paneferry_protocol::ColorMode,
     ) -> Result<Self> {
-        let api = api().context("H.264 components unavailable")?;
-        if api.has_factory(c"x264enc") {
-            if let Ok(mut encoder) = Self::with_kind_color(
-                width,
-                height,
-                stream,
-                cap_fps,
-                EncoderKind::X264,
-                format,
-                color,
-            ) {
-                encoder.first_frame_fallback = Some(cap_fps);
-                return Ok(encoder);
-            }
-        }
-        Self::with_kind_color(
+        Self::start(
             width,
             height,
             stream,
             cap_fps,
-            EncoderKind::OpenH264,
+            EncoderKind::X264,
             format,
             color,
         )
+    }
+    fn start(
+        width: u32,
+        height: u32,
+        stream: u64,
+        cap_fps: u8,
+        mut kind: EncoderKind,
+        format: Format,
+        color: paneferry_protocol::ColorMode,
+    ) -> Result<Self> {
+        let api = api().context("H.264 components unavailable")?;
+        loop {
+            if kind == EncoderKind::X264 && !api.has_factory(c"x264enc") {
+                kind = EncoderKind::OpenH264;
+            }
+            match Self::with_kind_color(width, height, stream, cap_fps, kind, format, color) {
+                Ok(mut encoder) => {
+                    encoder.first_frame_fallback = kind.fallback();
+                    return Ok(encoder);
+                }
+                Err(error) => kind = kind.fallback().ok_or(error)?,
+            }
+        }
     }
     #[cfg(test)]
     fn with_kind(
@@ -934,6 +992,7 @@ impl Encoder {
     ) -> Result<Self> {
         Self::with_kind_format(width, height, stream, cap_fps, kind, Format::Bgrx)
     }
+    #[cfg(test)]
     fn with_kind_format(
         width: u32,
         height: u32,
@@ -964,7 +1023,7 @@ impl Encoder {
         paneferry_protocol::dimensions(width, height)?;
         anyhow::ensure!((1..=90).contains(&cap_fps), "invalid video fps");
         let api = api().context("H.264 components unavailable")?;
-        if kind == EncoderKind::Va {
+        if kind.is_va() {
             let Format::DmaBuf { stride } = format else {
                 bail!("GPU input required")
             };
@@ -996,6 +1055,7 @@ impl Encoder {
             color,
             atlas: Default::default(),
             bitrate_percent: 100,
+            last_va_reconfig: None,
             first_packet: true,
         };
         if !error.is_null() {
@@ -1022,35 +1082,35 @@ impl Encoder {
         self.encode_frame(&Frame::from_image(image.clone()))
     }
     pub fn encode_frame(&mut self, image: &Frame) -> Result<Packet> {
-        let fallback = self.first_frame_fallback.take();
-        match self.encode_inner(image) {
-            Ok(packet) => Ok(packet),
-            Err(error) => {
-                // Some installed plugins fail only during first-frame caps
-                // negotiation. Retry on a fresh software pipeline before any
-                // packet has entered the stream, never midway through a GOP.
-                if let Some(fps) =
-                    fallback.filter(|_| image.width == self.width && image.height == self.height)
-                {
-                    if self.kind == EncoderKind::Va {
-                        *self =
-                            Self::software(self.width, self.height, self.stream, fps, self.format)?;
-                        return self.encode_frame(image);
-                    }
-                    *self = Self::with_kind_color(
-                        self.width,
-                        self.height,
-                        self.stream,
-                        fps,
-                        EncoderKind::OpenH264,
-                        self.format,
-                        self.color,
-                    )?;
-                    self.encode_inner(image)
-                } else {
-                    Err(error)
-                }
+        loop {
+            // A driver may reject QVBR only during caps negotiation. Consume
+            // the fallback on the first frame, never midway through a GOP.
+            let fallback = self.first_frame_fallback.take();
+            let result = self.encode_inner(image);
+            let Some(next) = fallback.filter(|_| {
+                result.is_err()
+                    && image.width == self.width
+                    && image.height == self.height
+                    && image.format() == self.format
+            }) else {
+                return result;
+            };
+            if self.uses_gpu() {
+                // Release the failed VA context and its input lease before
+                // trying to allocate another pipeline on the same device.
+                unsafe { (self.api.state)(self.pipeline, STATE_NULL) };
             }
+            let percent = self.bitrate_percent;
+            *self = Self::start(
+                self.width,
+                self.height,
+                self.stream,
+                self.fps,
+                next,
+                self.format,
+                self.color,
+            )?;
+            self.set_bitrate_percent(percent);
         }
     }
     fn encode_inner(&mut self, image: &Frame) -> Result<Packet> {
@@ -1096,13 +1156,14 @@ impl Encoder {
         if self.first_packet {
             self.first_packet = false;
             if std::env::var("PANEFERRY_VIDEO_TRACE").as_deref() == Ok("1") {
-                let kind = match self.kind {
-                    EncoderKind::X264 => "x264",
-                    EncoderKind::OpenH264 => "openh264",
-                    EncoderKind::Va => "va",
+                let (kind, control) = match self.kind {
+                    EncoderKind::X264 => ("x264", ""),
+                    EncoderKind::OpenH264 => ("openh264", ""),
+                    EncoderKind::Va(VaRateControl::Qvbr) => ("va", " rate_control=qvbr"),
+                    EncoderKind::Va(VaRateControl::Cbr) => ("va", " rate_control=cbr"),
                 };
                 eprintln!(
-                    "PF_VIDEO_ENCODER kind={kind} stream={} size={}x{} fps={} color={:?}",
+                    "PF_VIDEO_ENCODER kind={kind} stream={} size={}x{} fps={} color={:?}{control}",
                     self.stream, self.width, self.height, self.fps, self.color
                 );
             }
@@ -1110,14 +1171,14 @@ impl Encoder {
         Ok(Packet { bytes, keyframe })
     }
     pub fn uses_gpu(&self) -> bool {
-        self.kind == EncoderKind::Va
+        self.kind.is_va()
     }
     pub fn fps(&self) -> u8 {
         self.fps
     }
     #[cfg(test)]
     pub fn reject_gpu_input_for_test(&mut self) {
-        self.kind = EncoderKind::Va;
+        self.kind = EncoderKind::Va(VaRateControl::Qvbr);
         self.first_frame_fallback = None;
     }
 }
@@ -1143,6 +1204,81 @@ impl Drop for Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn va_startup_retries_cbr_before_software_and_keeps_the_same_rate_cap() {
+        use EncoderKind::{OpenH264, Va, X264};
+        let qvbr = Va(VaRateControl::Qvbr);
+        let cbr = Va(VaRateControl::Cbr);
+        assert_eq!(qvbr.fallback(), Some(cbr));
+        assert_eq!(cbr.fallback(), Some(X264));
+        assert_eq!(X264.fallback(), Some(OpenH264));
+        assert_eq!(OpenH264.fallback(), None);
+        let recipe =
+            |kind| pipeline_for_format(1920, 1080, 60, kind, Format::DmaBuf { stride: 7680 });
+        let preferred = recipe(qvbr);
+        let fallback = recipe(cbr);
+        assert!(
+            preferred.contains("vah264lpenc name=encoder rate-control=qvbr qpi=22 bitrate=16589")
+        );
+        assert!(fallback.contains("vah264lpenc name=encoder rate-control=cbr bitrate=16589"));
+        assert_eq!(preferred.replace("qvbr qpi=22", "cbr"), fallback);
+        assert!(fallback.contains("key-int-max=1024 cabac=true b-frames=0 ref-frames=1 target-usage=4 ! video/x-h264,profile=high"));
+    }
+
+    #[test]
+    fn va_hysteresis_compares_to_the_applied_rate_and_waits_two_seconds() {
+        let start = Instant::now();
+        let mut applied = 100;
+        let mut last = None;
+        let mut changes = Vec::new();
+        for (ms, target) in [
+            (0, 90),
+            (100, 80),
+            (200, 90),
+            (300, 70),
+            (400, 100),
+            (500, 40),
+            (2299, 100),
+            (2300, 100),
+            (4300, 76),
+            (4301, 75),
+            (6301, 100),
+        ] {
+            let now = start + Duration::from_millis(ms);
+            if should_reconfigure_va_bitrate(applied, target, last, now) {
+                changes.push((ms, target));
+                applied = target;
+                last = Some(now);
+            }
+        }
+        assert_eq!(changes, [(300, 70), (2300, 100), (4301, 75), (6301, 100)]);
+    }
+
+    #[test]
+    fn live_va_writes_only_bitrate_and_software_keeps_its_buffer_settings() {
+        let writes = |kind: EncoderKind, percent| {
+            let mut values = Vec::new();
+            kind.apply_bitrate(6_000_001, percent, |name, value| values.push((name, value)));
+            values
+        };
+        for profile in [VaRateControl::Qvbr, VaRateControl::Cbr] {
+            for pct in [50, 75, 100] {
+                assert_eq!(writes(EncoderKind::Va(profile), pct), [(c"bitrate", 6001)]);
+            }
+        }
+        for (pct, vbv) in [(50, 300), (90, 300), (100, 600)] {
+            assert_eq!(
+                writes(EncoderKind::X264, pct),
+                [(c"bitrate", 6001), (c"vbv-buf-capacity", vbv)]
+            );
+            assert_eq!(
+                writes(EncoderKind::OpenH264, pct),
+                [(c"bitrate", 6_000_001), (c"max-bitrate", 12_000_002)]
+            );
+        }
+    }
+
     #[test]
     #[ignore = "requires GStreamer x264/OpenH264; synthetic full-chroma fallback only"]
     fn full_chroma_first_frame_fallback_preserves_the_negotiated_atlas() {
@@ -1173,7 +1309,7 @@ mod tests {
             let mut encoder =
                 Encoder::with_kind_color(64, 48, 7, 60, EncoderKind::X264, Format::Bgrx, color)
                     .unwrap();
-            encoder.first_frame_fallback = Some(60);
+            encoder.first_frame_fallback = encoder.kind.fallback();
             unsafe {
                 (encoder.api.state)(encoder.pipeline, STATE_NULL);
             }
@@ -1598,7 +1734,7 @@ mod tests {
             2940,
             1618,
             60,
-            EncoderKind::Va,
+            EncoderKind::Va(VaRateControl::Qvbr),
             Format::DmaBuf { stride: 11776 },
         );
         assert!(
@@ -1621,7 +1757,8 @@ mod tests {
         });
         let mut encoder = Encoder::software(128, 64, 7, 60, Format::Bgrx).unwrap();
         // Simulate rejection at the GPU input boundary, before publication.
-        encoder.kind = EncoderKind::Va;
+        encoder.kind = EncoderKind::Va(VaRateControl::Qvbr);
+        encoder.first_frame_fallback = encoder.kind.fallback();
         let packet = encoder.encode(&image).unwrap();
         assert!(packet.keyframe);
         assert_eq!(encoder.stream, 7);
@@ -1644,7 +1781,7 @@ mod tests {
             masks: (0xff0000, 0xff00, 0xff),
         });
         let mut encoder = Encoder::with_kind(128, 64, 7, 60, EncoderKind::X264).unwrap();
-        encoder.first_frame_fallback = Some(60);
+        encoder.first_frame_fallback = encoder.kind.fallback();
         // Simulate a plugin that was found/constructed but cannot accept input.
         unsafe {
             (encoder.api.state)(encoder.pipeline, STATE_NULL);
