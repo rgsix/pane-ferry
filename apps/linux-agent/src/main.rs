@@ -815,7 +815,7 @@ fn running_application(
             (s.existing.is_none() && s.desktop_monitor.is_none()).then_some(s.display)
         })
         .collect::<Vec<_>>();
-    let x11 = discovery::running(&sources, &st.desktop_apps, &excluded)?.0;
+    let x11 = discovery::running(&sources, &st.desktop_apps, &excluded, &st.inventory.x11)?.0;
     let native_inventory = discovery.inventory(&st.desktop_apps);
     let native_error = native_inventory.as_ref().err().map(ToString::to_string);
     let wayland = native_inventory
@@ -2016,7 +2016,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                         )?;
                     }
                     Request::Windows {} => {
-                        let (desktop, configured, sessions, catalog) = {
+                        let (desktop, configured, sessions, catalog, previous) = {
                             let st = state.lock().unwrap();
                             if !st.sharing {
                                 bail!("sharing disabled")
@@ -2027,6 +2027,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                                 st.sessions.clone(),
                                 st.desktop_catalog_initialized
                                     .then(|| st.desktop_apps.clone()),
+                                st.inventory.clone(),
                             )
                         };
                         let desktop_apps = catalog.unwrap_or_else(|| {
@@ -2051,7 +2052,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                             })
                             .collect();
                         let (running, connected) =
-                            discovery::running(&sources, &desktop_apps, &excluded)?;
+                            discovery::running(&sources, &desktop_apps, &excluded, &previous.x11)?;
                         let native = wayland::compositor_inventory(&desktop_apps);
                         let native_connected = native.is_ok();
                         let all_compositor = native.unwrap_or_default();

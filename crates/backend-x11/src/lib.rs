@@ -35,7 +35,7 @@ mod window_size;
 pub use controller_copy::CopiedText;
 use controller_copy::CopyTransfer;
 use controller_text::TextTransfer;
-pub use inventory::{desktop_windows, DesktopWindow};
+pub use inventory::{desktop_window_metadata, desktop_windows, DesktopIcons, DesktopWindow};
 pub use video_capture::{DmaBufFrame, VideoCapture};
 /// Agent-owned desktop input. Capture and clipboard selections keep their own
 /// X11 connection; only validated input crosses this shared authorization route.

@@ -3,6 +3,7 @@ use crate::ProcessIdentity;
 use anyhow::{bail, Context, Result};
 pub(crate) use attribution::attribute_windows;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use paneferry_backend_x11::DesktopWindow;
 use paneferry_core::{App, SessionBus};
 use paneferry_protocol::LaunchMode;
 use serde::Deserialize;
@@ -290,6 +291,15 @@ fn desktop_sources(
     (values, graphical)
 }
 
+// Preserve the wire's string/null representation while keeping the source
+// local. A catalog refresh must never cause a stale catalog icon to be reused.
+#[derive(Clone, serde::Serialize)]
+#[serde(untagged)]
+enum WindowIcon {
+    Catalog(String),
+    X11(Option<String>),
+}
+
 #[derive(Clone)]
 pub struct RunningWindow {
     pub id: String,
@@ -301,7 +311,7 @@ pub struct RunningWindow {
     pub name: String,
     pub minimized: bool,
     pub focused: bool,
-    pub icon_png: Option<String>,
+    icon_png: WindowIcon,
 }
 /// An application preference survives process/window recreation. Window IDs
 /// remain the separate attachment identity; this key never grants ownership.
@@ -315,6 +325,56 @@ pub fn application_key(catalog_id: Option<&str>, executable: &Path) -> String {
     })
 }
 impl RunningWindow {
+    fn from_desktop(
+        desktop: &Desktop,
+        window: DesktopWindow,
+        identity: ProcessIdentity,
+        matching: Option<&DesktopApp>,
+        previous: &HashMap<String, Self>,
+        read_icon: impl FnOnce(u32) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Self> {
+        // The last inventory is already bounded to 128 live windows. Its key
+        // includes the process start time so PID/XID reuse misses the cache.
+        let id = format!(
+            "window-{}-{}-{}-{}",
+            desktop.display, identity.pid, identity.started, window.window_id
+        );
+        let icon_png = if let Some(icon) = matching.and_then(|app| app.icon_png.as_ref()) {
+            WindowIcon::Catalog(icon.clone())
+        } else if let Some(old) = previous.get(&id).filter(|old| {
+            old.desktop == *desktop
+                && old.identity == identity
+                && matches!(old.icon_png, WindowIcon::X11(_))
+        }) {
+            old.icon_png.clone()
+        } else {
+            WindowIcon::X11(read_icon(window.window_id)?.map(|bytes| STANDARD.encode(bytes)))
+        };
+        let name = matching.map(|a| a.name.clone()).unwrap_or_else(|| {
+            if window.class.is_empty() {
+                identity
+                    .executable
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                window.class
+            }
+        });
+        Ok(Self {
+            id,
+            app_id: matching.map(|app| app.id.clone()),
+            desktop: desktop.clone(),
+            identity,
+            window_id: window.window_id,
+            title: window.title,
+            name,
+            minimized: window.minimized,
+            focused: window.focused,
+            icon_png,
+        })
+    }
+
     pub fn app(&self) -> App {
         App {
             id: self.id.clone(),
@@ -343,6 +403,7 @@ pub fn running(
     desktops: &[Desktop],
     apps: &[DesktopApp],
     excluded: &[u16],
+    previous: &HashMap<String, RunningWindow>,
 ) -> Result<(HashMap<String, RunningWindow>, bool)> {
     let mut values = HashMap::new();
     let mut connected = false;
@@ -350,8 +411,8 @@ pub fn running(
         if excluded.contains(&desktop.display) {
             continue;
         }
-        let Ok(windows) =
-            paneferry_backend_x11::desktop_windows(desktop.display, &desktop.authority)
+        let Ok((windows, mut icons)) =
+            paneferry_backend_x11::desktop_window_metadata(desktop.display, &desktop.authority)
         else {
             continue;
         };
@@ -359,39 +420,14 @@ pub fn running(
         for (window, identity, matching) in
             attribute_windows(apps, windows, |w| (w.process_id, &w.class))
         {
-            // Stable across refresh or a transient discovery failure, but PID
-            // reuse changes starttime and cannot retarget a stale launch ID.
-            let id = format!(
-                "window-{}-{}-{}-{}",
-                desktop.display, identity.pid, identity.started, window.window_id
-            );
-            let icon_png = matching
-                .and_then(|a| a.icon_png.clone())
-                .or_else(|| window.icon_png.map(|bytes| STANDARD.encode(bytes)));
-            let name = matching.map(|a| a.name.clone()).unwrap_or_else(|| {
-                if window.class.is_empty() {
-                    identity
-                        .executable
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                } else {
-                    window.class
-                }
-            });
-            let value = RunningWindow {
-                id: id.clone(),
-                app_id: matching.map(|app| app.id.clone()),
-                desktop: desktop.clone(),
-                identity,
-                window_id: window.window_id,
-                title: window.title,
-                name,
-                minimized: window.minimized,
-                focused: window.focused,
-                icon_png,
+            let Ok(value) =
+                RunningWindow::from_desktop(desktop, window, identity, matching, previous, |id| {
+                    icons.read(id)
+                })
+            else {
+                continue;
             };
-            values.insert(id, value);
+            values.insert(value.id.clone(), value);
             if values.len() >= 128 {
                 break 'sources;
             }
@@ -421,6 +457,73 @@ pub fn is_receiver(identity: &ProcessIdentity) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_icons_skip_x11_and_only_live_fallback_icons_are_reused() -> Result<()> {
+        let mut app: DesktopApp = serde_json::from_value(json!({
+            "id":"desktop-editor","desktop_id":"editor.desktop","name":"Editor",
+            "description":"","startup_class":"Editor","executable":"/bin/editor",
+            "argv":[],"icon_png":"catalog"
+        }))?;
+        fn scan(
+            previous: &mut HashMap<String, RunningWindow>,
+            app: Option<&DesktopApp>,
+            started: u64,
+            focused: bool,
+            read_icon: impl FnOnce(u32) -> Result<Option<Vec<u8>>>,
+        ) -> Result<Value> {
+            let desktop = Desktop {
+                display: 1,
+                authority: "/fixture".into(),
+            };
+            let process = ProcessIdentity {
+                pid: 20,
+                started,
+                executable: "/bin/editor".into(),
+            };
+            let window = DesktopWindow {
+                window_id: 42,
+                process_id: process.pid,
+                title: "fixture".into(),
+                class: "Editor".into(),
+                minimized: false,
+                focused,
+                icon_png: None,
+            };
+            let running =
+                RunningWindow::from_desktop(&desktop, window, process, app, previous, read_icon)?;
+            let value = running.public(false, None);
+            *previous = HashMap::from([(running.id.clone(), running)]);
+            Ok(value)
+        }
+
+        let mut previous = HashMap::new();
+        let no_read = |_| panic!("unexpected _NET_WM_ICON read");
+        let matched = scan(&mut previous, Some(&app), 30, false, no_read)?;
+        assert_eq!(matched["icon_png"], "catalog");
+
+        // Losing the catalog icon requires one read, even for a matched app.
+        app.icon_png = None;
+        let fallback = scan(&mut previous, Some(&app), 30, false, |id| {
+            assert_eq!(id, 42);
+            Ok(Some(vec![1, 2, 3]))
+        })?;
+        assert_eq!(fallback["icon_png"], "AQID");
+        let reused = scan(&mut previous, None, 30, true, no_read)?;
+        assert_eq!(reused["icon_png"], "AQID");
+        assert_eq!(reused["focused"], true);
+        assert!(reused["app_id"].is_null());
+
+        // A reused PID/XID belongs to a different process. Cache a missing
+        // property too, but forget it as soon as the window leaves the scan.
+        let other = scan(&mut previous, None, 31, false, |_| Ok(None))?;
+        assert!(other["icon_png"].is_null());
+        scan(&mut previous, None, 31, false, no_read)?;
+        previous.clear();
+        let remapped = scan(&mut previous, None, 31, false, |_| Ok(Some(vec![4, 5, 6])))?;
+        assert_eq!(remapped["icon_png"], "BAUG");
+        Ok(())
+    }
 
     #[test]
     fn inventory_rechecks_expired_or_missing_authority_and_never_caches_a_miss() {

@@ -1,4 +1,4 @@
-use super::authenticated_connection;
+use super::{authenticated_connection, RustConnection};
 use anyhow::Result;
 use std::{io::Cursor, path::Path};
 use x11rb::{
@@ -23,6 +23,55 @@ pub struct DesktopWindow {
 
 /// Metadata only: never invokes scan(), capture(), resize or focus on a desktop.
 pub fn desktop_windows(display: u16, authority: &Path) -> Result<Vec<DesktopWindow>> {
+    let (mut windows, mut icons) = desktop_window_metadata(display, authority)?;
+    populate_icons(&mut windows, |id| icons.read(id));
+    Ok(windows)
+}
+
+fn populate_icons(
+    windows: &mut Vec<DesktopWindow>,
+    mut read: impl FnMut(u32) -> Result<Option<Vec<u8>>>,
+) {
+    windows.retain_mut(|window| {
+        // As in the eager scan, skip windows lost during the property read.
+        let Ok(icon) = read(window.window_id) else {
+            return false;
+        };
+        window.icon_png = icon;
+        true
+    });
+}
+
+/// Read fallback icons on the same authenticated connection as the metadata.
+pub struct DesktopIcons {
+    conn: RustConnection,
+    atom: Option<u32>,
+}
+impl DesktopIcons {
+    pub fn read(&mut self, id: u32) -> Result<Option<Vec<u8>>> {
+        let property = match self.atom {
+            Some(atom) => atom,
+            None => {
+                let atom = self.conn.intern_atom(false, b"_NET_WM_ICON")?.reply()?.atom;
+                self.atom = Some(atom);
+                atom
+            }
+        };
+        let icon = self
+            .conn
+            .get_property(false, id, property, AtomEnum::CARDINAL, 0, 262_144)?
+            .reply()?;
+        let values: Vec<_> = icon.value32().into_iter().flatten().collect();
+        Ok(icon_png(&values))
+    }
+}
+
+/// Enumerate metadata without requesting _NET_WM_ICON. Callers can first
+/// attribute the entire inventory, then read icons only for unmatched windows.
+pub fn desktop_window_metadata(
+    display: u16,
+    authority: &Path,
+) -> Result<(Vec<DesktopWindow>, DesktopIcons)> {
     let conn = authenticated_connection(display, authority)?;
     conn.composite_query_version(0, 4)?.reply()?;
     conn.res_query_version(1, 2)?.reply()?;
@@ -41,7 +90,6 @@ pub fn desktop_windows(display: u16, authority: &Path) -> Result<Vec<DesktopWind
     });
     let title_atom = atom("_NET_WM_NAME")?;
     let utf8 = atom("UTF8_STRING")?;
-    let icon_atom = atom("_NET_WM_ICON")?;
     let type_atom = atom("_NET_WM_WINDOW_TYPE")?;
     let excluded: Vec<_> = [
         "DOCK",
@@ -109,10 +157,6 @@ pub fn desktop_windows(display: u16, authority: &Path) -> Result<Vec<DesktopWind
                 .split(|byte| *byte == 0)
                 .rfind(|value| !value.is_empty())
                 .unwrap_or_default();
-            let icon = conn
-                .get_property(false, id, icon_atom, AtomEnum::CARDINAL, 0, 262_144)?
-                .reply()?;
-            let icon: Vec<_> = icon.value32().into_iter().flatten().collect();
             let minimized = attrs.map_state != MapState::VIEWABLE;
             Ok(Some(DesktopWindow {
                 window_id: id,
@@ -129,7 +173,7 @@ pub fn desktop_windows(display: u16, authority: &Path) -> Result<Vec<DesktopWind
                     .collect(),
                 minimized,
                 focused: active == Some(id) && !minimized,
-                icon_png: icon_png(&icon),
+                icon_png: None,
             }))
         })();
         if let Ok(Some(window)) = candidate {
@@ -139,7 +183,7 @@ pub fn desktop_windows(display: u16, authority: &Path) -> Result<Vec<DesktopWind
             break;
         }
     }
-    Ok(windows)
+    Ok((windows, DesktopIcons { conn, atom: None }))
 }
 
 fn icon_png(values: &[u32]) -> Option<Vec<u8>> {
@@ -191,6 +235,36 @@ fn icon_png(values: &[u32]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eager_inventory_keeps_windows_without_icons_and_skips_vanished_windows() {
+        let mut windows: Vec<_> = (1..=3)
+            .map(|window_id| DesktopWindow {
+                window_id,
+                process_id: 42,
+                title: String::new(),
+                class: String::new(),
+                minimized: false,
+                focused: false,
+                icon_png: None,
+            })
+            .collect();
+        populate_icons(&mut windows, |id| match id {
+            1 => Ok(icon_png(&[1, 1, 0xff112233])),
+            2 => anyhow::bail!("window vanished"),
+            3 => Ok(None),
+            _ => unreachable!(),
+        });
+        assert_eq!(windows.len(), 2);
+        assert!(windows[0]
+            .icon_png
+            .as_ref()
+            .unwrap()
+            .starts_with(b"\x89PNG"));
+        assert_eq!(windows[1].window_id, 3);
+        assert!(windows[1].icon_png.is_none());
+    }
+
     #[test]
     fn bounded_icon_preserves_argb_and_rejects_bad_dimensions() {
         assert!(icon_png(&[u32::MAX, u32::MAX]).is_none());
