@@ -291,7 +291,7 @@ pub struct Target {
 async fn exchange<R, W>(
     output: &mut R,
     input: &mut W,
-    body: Value,
+    mut body: Value,
     expected: &str,
 ) -> Result<Value, Error>
 where
@@ -312,6 +312,13 @@ where
             .as_array()
             .is_some_and(|caps| caps.iter().any(|c| c == name))
     };
+    // Negotiate on this route, even after reconnecting to a previously
+    // capable node. Older publishers reject unrecognized request fields.
+    if body["type"] == "window.list" && !supports(paneferry_protocol::WINDOW_LIST_LITE) {
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("include_icons");
+        }
+    }
     if body["type"] == "display.extension.query" && !supports("display.extension.source.v1") {
         return Ok(
             json!({"type":expected, "source":false, "receive":supports("display.extension.receive.v1"), "offer":null}),
@@ -451,14 +458,21 @@ fn validate_icon(icon: Option<&str>) -> Result<(), Error> {
     Ok(())
 }
 pub async fn desktop_windows(endpoint: &Target) -> Result<DesktopWindows, Error> {
-    let value = request(
+    window_list(endpoint, json!({"type":"window.list","version":1})).await
+}
+/// Poll for metadata. A legacy hello transparently selects the ordinary list.
+pub async fn desktop_windows_lite(endpoint: &Target) -> Result<DesktopWindows, Error> {
+    window_list(
         endpoint,
-        json!({"type":"window.list","version":1}),
-        "window.list",
+        json!({"type":"window.list","version":1,"include_icons":false}),
     )
-    .await?;
+    .await
+}
+async fn window_list(endpoint: &Target, body: Value) -> Result<DesktopWindows, Error> {
+    let mut value = request(endpoint, body, "window.list").await?;
+    let entries = value.get_mut("windows").ok_or(Error::Protocol)?.take();
     let windows: Vec<DesktopWindowInfo> =
-        serde_json::from_value(value["windows"].clone()).map_err(|_| Error::Protocol)?;
+        serde_json::from_value(entries).map_err(|_| Error::Protocol)?;
     if windows.len() > 128 {
         return Err(Error::Protocol);
     }
@@ -754,6 +768,63 @@ mod tests {
 #[cfg(test)]
 mod unified_transport_tests {
     use super::*;
+    #[tokio::test]
+    async fn lightweight_window_list_negotiates_on_each_connection_and_preserves_legacy_requests() {
+        let directory = std::env::temp_dir().join(format!("rwl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let target = Target {
+            socket: directory.join("route.sock"),
+        };
+        let listener = paneferry_platform::ipc::bind(&target.socket).unwrap();
+        let server = tokio::spawn(async move {
+            for (capable, lite) in [(true, true), (false, true), (true, false)] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (read, mut write) = socket.into_split();
+                let mut read = BufReader::new(read);
+                assert_eq!(
+                    read_message(&mut read).await.unwrap(),
+                    json!({"version":1,"type":"hello"})
+                );
+                let mut hello = json!({"version":1,"type":"hello"});
+                if capable {
+                    hello["capabilities"] = json!(["window.list.lite.v1", "window.concurrent.v1"]);
+                }
+                write
+                    .write_all(format!("{hello}\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut expected = json!({"type":"window.list","version":1});
+                if capable && lite {
+                    expected["include_icons"] = json!(false);
+                }
+                let mut line = String::new();
+                read.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("{expected}\n"));
+                let reply = json!({"version":1,"type":"window.list","windows":[{
+                    "id":"window-1","window_id":1,"name":"Editor","title":"page","icon_png":null,
+                    "minimized":false,"controlled":false,"application_key":"editor","auto_connectable":true
+                }]});
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        for (lite, concurrent) in [(true, true), (true, false), (false, true)] {
+            let list = if lite {
+                desktop_windows_lite(&target).await
+            } else {
+                desktop_windows(&target).await
+            }
+            .unwrap();
+            assert_eq!(list.concurrent_window, concurrent);
+            assert!(list.windows[0].auto_connectable && list.windows[0].icon_png.is_none());
+            assert_eq!(list.windows[0].application_key.as_deref(), Some("editor"));
+        }
+        server.await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[tokio::test]
     async fn isolation_uses_only_a_listed_id_and_renegotiates_before_attach() {
         let id = "window-42-346-281439";

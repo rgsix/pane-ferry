@@ -140,6 +140,17 @@ struct Data {
     disconnecting: bool,
 }
 impl Data {
+    fn fill_window_icon(&self, window: &mut DesktopWindowInfo) {
+        // Legacy inventories can contain a sibling's icon. A lite inventory
+        // can pass None: attaching to a running application reuses its Dock icon.
+        if let (None, Some(key)) = (&window.icon_png, &window.application_key) {
+            window.icon_png = self
+                .windows
+                .iter()
+                .filter(|w| w.application_key.as_ref() == Some(key))
+                .find_map(|w| w.icon_png.clone());
+        }
+    }
     fn refresh_connection_failures(&mut self, windows: &[DesktopWindowInfo]) {
         self.connection_failures
             .retain(|id, _| windows.iter().any(|w| &w.id == id && !w.controlled));
@@ -373,7 +384,7 @@ impl Service {
         let Ok(target) = resolve_target(app, endpoint).await else {
             return;
         };
-        let Ok(snapshot) = transport::desktop_windows(&target).await else {
+        let Ok(snapshot) = transport::desktop_windows_lite(&target).await else {
             return;
         };
         self.record_launch_inventory(&endpoint.peer_id, peer, snapshot);
@@ -729,7 +740,7 @@ async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>, revis
         }
     };
     let (snapshot, sessions) = tokio::join!(
-        transport::desktop_windows(&target),
+        transport::desktop_windows_lite(&target),
         transport::sessions(&target)
     );
     let (snapshot, sessions) = match (snapshot, sessions) {
@@ -749,8 +760,8 @@ async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>, revis
         if data.waiting > 0 || data.revision != revision {
             return;
         }
-        data.windows = snapshot.windows.clone();
         data.refresh_connection_failures(&snapshot.windows);
+        data.windows = snapshot.windows;
         data.connected = sessions
             .iter()
             .filter(|s| s.controlled && data.hosts.contains_key(&s.session_id))
@@ -765,25 +776,27 @@ async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>, revis
             return;
         }
         data.had_connection = true;
-        data.planner.observe(&snapshot.windows, &rules, peer.now());
+        let Data {
+            planner, windows, ..
+        } = &mut *data;
+        planner.observe(windows, &rules, peer.now());
         if data.hosts.len() >= 16 {
             data.warning = "已达到接收窗口资源上限，待接入窗口会在关闭部分窗口后继续连接。".into();
             return;
         }
-        if !snapshot.windows.is_empty()
-            && snapshot.windows.iter().all(|w| w.application_key.is_none())
-        {
+        if !data.windows.is_empty() && data.windows.iter().all(|w| w.application_key.is_none()) {
             data.warning = "远端版本尚不支持新窗口自动接入，请更新发布端。".into();
             return;
         }
         data.warning.clear();
         let candidate = data.planner.candidate(
-            &snapshot.windows,
+            &data.windows,
             &rules,
             data.manual.values().cloned(),
             peer.now(),
         );
-        candidate.map(|(window, request)| {
+        candidate.map(|(mut window, request)| {
+            data.fill_window_icon(&mut window);
             // Follow an active application's selected frame-rate cap; do not
             // silently promote a 30-fps connection to 60 fps.
             let fps = service
@@ -942,6 +955,26 @@ mod tests {
             "name": key, "title": "test", "minimized": false, "controlled": false
         }))
         .unwrap()
+    }
+    #[test]
+    fn automatic_launch_reuses_only_an_icon_from_the_same_application() {
+        let mut other = window("window-1", "browser");
+        other.icon_png = Some("browser-icon".into());
+        let mut data = Data {
+            windows: vec![other],
+            ..Default::default()
+        };
+        let mut candidate = window("window-2", "editor");
+        data.fill_window_icon(&mut candidate);
+        assert!(candidate.icon_png.is_none());
+        let mut editor = window("window-3", "editor");
+        editor.icon_png = Some("editor-icon".into());
+        data.windows.push(editor);
+        data.fill_window_icon(&mut candidate);
+        assert_eq!(candidate.icon_png.as_deref(), Some("editor-icon"));
+        candidate.icon_png = Some("own-icon".into());
+        data.fill_window_icon(&mut candidate);
+        assert_eq!(candidate.icon_png.as_deref(), Some("own-icon"));
     }
     #[test]
     fn manual_launch_records_existing_focus_before_adding_the_new_app_rule() {
