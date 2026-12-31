@@ -9,19 +9,26 @@ final class SurfaceView: NSView, NSTextInputClient {
     var scrollOverflowLocally = false { didSet { preciseScrollRemainder = .zero } }
     var remoteWidth = 1
     var remoteHeight = 1
-    var didDrawFrame: (() -> Void)?
-    var displayFrame: VideoFrame? { didSet {
-        didDrawFrame = nil
+    enum Presentation { case committed, superseded }
+    private var completion: ((Presentation) -> Void)?
+    private(set) var displayFrame: VideoFrame?
+    func present(_ frame: VideoFrame?, onPresented: ((Presentation) -> Void)? = nil) {
+        let oldValue = displayFrame
+        let previous = completion
+        displayFrame = frame
+        completion = onPresented
+        previous?(.superseded)
         presentVideo()
         // AVSampleBufferDisplayLayer commits independently. Clear a previous
         // bitmap once, then leave the black backing and IME overlay alone.
         if displayFrame?.pixelBuffer == nil || oldValue?.pixelBuffer == nil {
             needsDisplay = true
         }
-    } }
+    }
+    func cancelPresentationFeedback() { completion = nil }
     var image: CGImage? {
         get { displayFrame?.image }
-        set { displayFrame = newValue.map { VideoFrame(image: $0) } }
+        set { present(newValue.map { VideoFrame(image: $0) }) }
     }
     private var videoCanvas: VideoCanvas?
     private var textOverlay: MarkedTextOverlay?
@@ -73,7 +80,7 @@ final class SurfaceView: NSView, NSTextInputClient {
     // the renderer's displayed buffer separately; this is not a panel scanout.
     func frameWasPresented(_ frame: VideoFrame) {
         guard displayFrame === frame else { return }
-        let completed = didDrawFrame; didDrawFrame = nil; completed?()
+        let completed = completion; completion = nil; completed?(.committed)
     }
     func displayedPixelBuffer() -> CVPixelBuffer? {
         if #available(macOS 14.4, *) { return videoCanvas?.display.sampleBufferRenderer.displayedPixelBuffer() }
@@ -100,10 +107,12 @@ final class SurfaceView: NSView, NSTextInputClient {
         if canvas.frame != rect { canvas.frame = rect }
         if canvas.isHidden { canvas.isHidden = false }
         if canvas.display.frame != canvas.bounds { canvas.display.frame = canvas.bounds }
-        CATransaction.setCompletionBlock { [weak self, weak frame] in
-            DispatchQueue.main.async {
-                guard let self = self, let frame = frame else { return }
-                self.frameWasPresented(frame)
+        if completion != nil {
+            CATransaction.setCompletionBlock { [weak self, weak frame] in
+                DispatchQueue.main.async {
+                    guard let self = self, let frame = frame else { return }
+                    self.frameWasPresented(frame)
+                }
             }
         }
         if #available(macOS 14.0, *) {

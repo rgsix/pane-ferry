@@ -345,10 +345,10 @@ final class HostedWindow: NSObject, NSWindowDelegate {
         present(VideoFrame(image: image), mediaMode: mediaMode)
     }
     @discardableResult
-    func present(_ image: VideoFrame, mediaMode: String) -> Bool {
+    func present(_ image: VideoFrame, mediaMode: String, onPresented: ((SurfaceView.Presentation) -> Void)? = nil) -> Bool {
         let geometryChanged = surface.displayFrame?.width != image.width || surface.displayFrame?.height != image.height
         let modeChanged = self.mediaMode != mediaMode
-        surface.displayFrame = image; self.mediaMode = mediaMode
+        surface.present(image, onPresented: onPresented); self.mediaMode = mediaMode
         hasReceivedFrame = true
         let now = ProcessInfo.processInfo.systemUptime
         recentFrames.append(now)

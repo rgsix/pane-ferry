@@ -2,7 +2,43 @@ import Foundation
 import CoreGraphics
 
 @main struct AsyncVideoDecodeSmoke {
+    static func queuedReferences() throws {
+        let fixture = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+        let packets = (try JSONSerialization.jsonObject(with: fixture) as! [String: Any])["frames"] as! [String]
+        let ready = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        var credits: [Int] = [], displayed: [Int] = []
+        let queue = VideoDecodeQueue { job, result, _ in
+            let frame = try! result.get()
+            let id = job.object["frame_id"] as! Int
+            if id == 0 {
+                // Hold the lane after the IDR until all dependent P-frames are queued.
+                ready.signal()
+                precondition(resume.wait(timeout: .now() + 5) == .success)
+                return
+            }
+            credits.append(id)
+            precondition(job.skipDisplay == (id < 4))
+            if let frame {
+                precondition(frame.sample != nil && frame.width == 640 && frame.height == 480)
+                displayed.append(id)
+            }
+            if id == 5 { done.signal() }
+        }
+        defer { queue.close() }
+        for id in 0...5 {
+            try queue.submit(.init(window: 1, generation: 1, revision: id == 5 ? 2 : 1, stream: 1,
+                width: 640, height: 480, encodedWidth: 640, encodedHeight: 480,
+                data: Data(base64Encoded: packets[id])!, object: ["frame_id": id]))
+            if id == 0 { precondition(ready.wait(timeout: .now() + 5) == .success) }
+        }
+        resume.signal()
+        precondition(done.wait(timeout: .now() + 5) == .success)
+        precondition(credits == [1, 2, 3, 4, 5] && displayed == [4, 5])
+        print("PASS: four dependent P-frames decoded in order, only the latest per geometry creates a display sample")
+    }
     static func main() throws {
+        try queuedReferences()
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
         let other = DispatchSemaphore(value: 0), finished = DispatchSemaphore(value: 0)
         let lock = NSLock()
@@ -18,7 +54,7 @@ import CoreGraphics
             return nil
         }
         func job(_ window: UInt32, _ generation: UInt64, bytes: Int = 1) -> VideoDecodeQueue.Job {
-            .init(window: window, generation: generation, stream: 1, width: 2, height: 2, encodedWidth: 2, encodedHeight: 2,
+            .init(window: window, generation: generation, revision: 1, stream: 1, width: 2, height: 2, encodedWidth: 2, encodedHeight: 2,
                   data: Data(repeating: 0, count: bytes), object: [:])
         }
         try queue.submit(job(1, 1))

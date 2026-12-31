@@ -22,16 +22,15 @@ import AVFoundation
         surface.remoteWidth = 65; surface.remoteHeight = 49
         let window = NSWindow(contentRect: surface.bounds, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.contentView = surface; window.makeKeyAndOrderFront(nil); app.activate(ignoringOtherApps: true)
-        surface.displayFrame = frame
+        surface.present(frame)
         let deadline = Date().addingTimeInterval(5)
         while surface.displayedPixelBuffer() == nil && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
         precondition(surface.displayedPixelBuffer() != nil, "AVFoundation never displayed the surface")
         precondition(surface.displayFrame === frame)
         window.displayIfNeeded()
         let next = try VideoFrame(buffer: pixels, width: 65, height: 49)
-        surface.displayFrame = next
         var commits = 0
-        surface.didDrawFrame = { commits += 1 }
+        surface.present(next) { if $0 == .committed { commits += 1 } }
         surface.frameWasPresented(frame)
         precondition(commits == 0 && !surface.needsDisplay, "steady video must not invalidate the bitmap or credit an old frame")
         let committed = Date().addingTimeInterval(2)
@@ -55,7 +54,7 @@ import AVFoundation
         // A pending layout followed by another decoded frame uses the same
         // immediate geometry path, even before AppKit's next layout pass.
         window.setContentSize(NSSize(width: 500, height: 380))
-        surface.displayFrame = try VideoFrame(buffer: pixels, width: 65, height: 49)
+        surface.present(try VideoFrame(buffer: pixels, width: 65, height: 49))
         assertVideoPlacement()
         let stableBounds = surface.bounds
         for _ in 0..<3 {

@@ -1,4 +1,5 @@
 import AppKit
+import CoreVideo
 
 @main
 struct H264OnlySmoke {
@@ -165,6 +166,51 @@ struct H264OnlySmoke {
             "local timestamps must survive receive/presentation into negotiated feedback")
         host.surface.frameWasPresented(host.surface.displayFrame!)
         precondition(adaptiveSent.count == beforePresentation + 1, "a redraw cannot return duplicate credit")
+        func packet(_ id: UInt64, _ seq: UInt64, _ frame: VideoFrame?) -> Incoming {
+            Incoming(object: ["type": "frame", "session_id": "retained", "seq": seq, "window_id": host.id,
+                "geometry_revision": host.revision, "frame_id": id, "received_ns": received,
+                "decode_started_ns": received + 1_000_000, "decode_completed_ns": received + 2_000_000],
+                frame: frame, superseded: frame == nil)
+        }
+        adaptive.lastVideoFeedback = 0
+        let first = VideoFrame(image: image)
+        adaptive.receive(packet(172, 2, first))
+        adaptive.receive(packet(173, 3, VideoFrame(image: image)))
+        host.surface.frameWasPresented(first)
+        precondition(adaptiveSent.last?["frame_id"] as? UInt64 == 172 && adaptiveSent.last?["timing"] == nil,
+                     "a superseded draw must return credit without inventing presentation timing")
+        host.surface.frameWasPresented(host.surface.displayFrame!)
+        adaptive.flushVideoFeedback(now: adaptive.lastVideoFeedback + 0.02)
+        precondition(adaptiveSent.last?["frame_id"] as? UInt64 == 173)
+
+        var buffer: CVPixelBuffer?
+        precondition(CVPixelBufferCreate(kCFAllocatorDefault, 4, 4, kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer) == kCVReturnSuccess)
+        adaptive.capabilities.remove("video.feedback.timing.v1")
+        // Deliberately keep the main loop busy across multiple 60 Hz commits.
+        for id: UInt64 in 174...177 {
+            adaptive.lastVideoFeedback = 0
+            adaptive.receive(packet(id, id - 170, try VideoFrame(buffer: buffer!, width: 4, height: 4)))
+            precondition(adaptiveSent.last?["frame_id"] as? UInt64 == id, "a pending CA completion must not stall video")
+        }
+        adaptive.capabilities.insert("video.feedback.timing.v1")
+        let beforeBurst = adaptiveSent.count
+        for id: UInt64 in 178...181 {
+            adaptive.receive(packet(id, id - 170, try VideoFrame(buffer: buffer!, width: 4, height: 4)))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        precondition(adaptiveSent.count > beforeBurst && adaptiveSent.last?["frame_id"] as? UInt64 == 181)
+        let lastDisplay = host.surface.displayFrame
+        adaptive.receive(packet(184, 12, nil))
+        adaptive.receive(packet(183, 13, nil))
+        adaptive.receive(packet(185, 14, nil))
+        adaptive.receive(packet(182, 15, nil))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        precondition(host.surface.displayFrame === lastDisplay && adaptiveSent.last?["frame_id"] as? UInt64 == 185)
+        precondition(adaptiveSent.last?["timing"] == nil)
+        let credits = adaptiveSent.compactMap { $0["frame_id"] as? UInt64 }
+        precondition(zip(credits, credits.dropFirst()).allSatisfy { $0 < $1 }, "feedback must be cumulative and unique")
+        print("PASS: rapid layer commits, superseded draws and decode-only frames return monotonic cumulative feedback")
         Thread.sleep(forTimeInterval: 2.1)
         adaptive.refreshStatus()
         precondition(host.window.subtitle.contains("近 2 秒未收到新画面"), "an idle source must not retain an old fps")

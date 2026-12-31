@@ -104,7 +104,8 @@ final class H264Decoder {
     func decode(_ data: Data, streamID: UInt64, width: Int, height: Int, encodedWidth: Int, encodedHeight: Int) throws -> CGImage? {
         try decodeFrame(data, streamID: streamID, width: width, height: height, encodedWidth: encodedWidth, encodedHeight: encodedHeight)?.image
     }
-    func decodeFrame(_ data: Data, streamID: UInt64, width: Int, height: Int, encodedWidth: Int, encodedHeight: Int, colorMode: VideoColor = .compatible) throws -> VideoFrame? {
+    func decodeFrame(_ data: Data, streamID: UInt64, width: Int, height: Int, encodedWidth: Int, encodedHeight: Int,
+                     colorMode: VideoColor = .compatible, skipDisplay: Bool = false) throws -> VideoFrame? {
         let expected = try colorMode.dimensions(width: width, height: height)
         guard encodedWidth == expected.0, encodedHeight == expected.1,
               data.count <= 12 * 1024 * 1024 else { throw VideoDecodeError.invalidFrame }
@@ -124,11 +125,15 @@ final class H264Decoder {
         resultLock.lock(); output = nil; resultLock.unlock()
         status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], frameRefcon: nil, infoFlagsOut: nil)
         guard status == noErr else { throw VideoDecodeError.decoder(status) }
-        VTDecompressionSessionWaitForAsynchronousFrames(session)
+        status = VTDecompressionSessionWaitForAsynchronousFrames(session)
+        guard status == noErr else { throw VideoDecodeError.decoder(status) }
         resultLock.lock(); let pixelBuffer = output; output = nil; resultLock.unlock()
         guard let pixelBuffer = pixelBuffer,
               CVPixelBufferGetWidth(pixelBuffer) == encodedWidth, CVPixelBufferGetHeight(pixelBuffer) == encodedHeight
         else { throw VideoDecodeError.invalidFrame }
+        // The decoded picture is now available to subsequent P-frames. Avoid
+        // unpacking the atlas or building a display sample for obsolete pixels.
+        if skipDisplay { return nil }
         let display = colorMode.isFull ? try atlas.unpack(pixelBuffer, width: width, height: height, colorMode: colorMode) : pixelBuffer
         return try VideoFrame(buffer: display, width: width, height: height)
     }

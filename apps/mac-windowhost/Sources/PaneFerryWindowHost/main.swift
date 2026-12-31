@@ -80,12 +80,23 @@ enum HostError: Error { case message(String) }
 
 struct Incoming {
     let object: [String: Any]
-    let displayFrame: VideoFrame?
+    let decodeGeneration: UInt64?
+    var displayFrame: VideoFrame?
+    // Local only. Skipped pictures return cumulative credit without claiming
+    // presentation timing or accepting a feedback override from the wire.
+    var supersededFrameID: UInt64?
+    var pixels: Int { (displayFrame?.width ?? 0) * (displayFrame?.height ?? 0) }
     var image: CGImage? { displayFrame?.image }
     init(object: [String: Any], image: CGImage?) {
-        self.object = object; displayFrame = image.map { VideoFrame(image: $0) }
+        self.init(object: object, frame: image.map { VideoFrame(image: $0) })
     }
-    init(object: [String: Any], frame: VideoFrame?) { self.object = object; displayFrame = frame }
+    init(object: [String: Any], frame: VideoFrame?, generation: UInt64? = nil, superseded: Bool = false) {
+        self.object = object; displayFrame = frame; decodeGeneration = generation
+        if superseded { supersededFrameID = unsignedInteger(object["frame_id"]) }
+    }
+    var highestFrameID: UInt64 {
+        max(supersededFrameID ?? 0, unsignedInteger(object["frame_id"]) ?? 0)
+    }
 }
 struct TransportFailure {
     let message: String
@@ -126,7 +137,8 @@ final class RWPTransport {
             var lightweight = job.object
             lightweight["decode_completed_ns"] = DispatchTime.now().uptimeNanoseconds
             lightweight["hardware_decoder"] = hardware
-            try enqueueLocked(Incoming(object: lightweight, frame: image))
+            try enqueueLocked(Incoming(object: lightweight, frame: image, generation: job.generation,
+                                       superseded: job.skipDisplay))
             lock.unlock()
         } catch {
             lock.unlock(); fail("视频解码失败，已停止接收。", retryable: false); disconnect()
@@ -196,20 +208,27 @@ final class RWPTransport {
         lock.lock(); defer { lock.unlock() }
         try enqueueLocked(value)
     }
-    private func enqueueLocked(_ value: Incoming) throws {
-        // Frame coalescing preserves control-event ordering: remove older queued frame, append newest.
-        if value.object["type"] as? String == "frame", let id = value.object["window_id"] as? NSNumber {
-            inbox.removeAll { $0.object["type"] as? String == "frame" && ($0.object["window_id"] as? NSNumber) == id }
+    private func enqueueLocked(_ incoming: Incoming) throws {
+        var value = incoming
+        // Each generation belongs to one window lifetime. Append at the tail
+        // so intervening controls still precede the latest decoded picture.
+        if let generation = value.decodeGeneration,
+           let index = inbox.firstIndex(where: {
+               $0.decodeGeneration == generation &&
+               unsignedInteger($0.object["geometry_revision"]) == unsignedInteger(value.object["geometry_revision"])
+           }) {
+            let older = inbox.remove(at: index)
+            queuedPixels -= older.pixels
+            value.supersededFrameID = max(older.highestFrameID, value.supersededFrameID ?? 0)
         }
-        queuedPixels = inbox.reduce(0) { $0 + (($1.displayFrame?.width ?? 0) * ($1.displayFrame?.height ?? 0)) }
-        let pixels = (value.displayFrame?.width ?? 0) * (value.displayFrame?.height ?? 0)
-        while queuedPixels + pixels > 16_000_000 {
+        while queuedPixels + value.pixels > 16_000_000 {
             guard let index = inbox.firstIndex(where: { $0.displayFrame != nil }) else { break }
-            let removed = inbox.remove(at: index)
-            queuedPixels -= (removed.displayFrame?.width ?? 0) * (removed.displayFrame?.height ?? 0)
+            queuedPixels -= inbox[index].pixels
+            inbox[index].supersededFrameID = inbox[index].highestFrameID
+            inbox[index].displayFrame = nil
         }
         guard inbox.count < 256 else { throw HostError.message("事件队列超过上限，已断开以避免内存持续增长") }
-        inbox.append(value); queuedPixels += pixels
+        inbox.append(value); queuedPixels += value.pixels
         signalReadableLocked()
     }
     private func signalReadableLocked() {
@@ -252,6 +271,7 @@ final class RWPTransport {
                     else { throw HostError.message("无效或过大的视频尺寸") }
                     guard object["codec"] as? String == "h264",
                           let id = unsignedInteger(object["window_id"]), id <= UInt32.max,
+                          let revision = unsignedInteger(object["geometry_revision"]),
                               let stream = unsignedInteger(object["stream_id"]), stream > 0,
                               let ew = object["encoded_width"] as? Int, let eh = object["encoded_height"] as? Int,
                               let data = payload ?? (object["data"] as? String).flatMap({ Data(base64Encoded: $0) }),
@@ -268,7 +288,7 @@ final class RWPTransport {
                     guard let generation else { continue }
                     var lightweight = object; lightweight.removeValue(forKey: "data")
                     lightweight["received_ns"] = DispatchTime.now().uptimeNanoseconds
-                    try decodeQueue.submit(VideoDecodeQueue.Job(window: windowID, generation: generation, stream: stream,
+                    try decodeQueue.submit(VideoDecodeQueue.Job(window: windowID, generation: generation, revision: revision, stream: stream,
                         width: w, height: h, encodedWidth: ew, encodedHeight: eh, data: data, object: lightweight))
                 } else {
                     try enqueue(Incoming(object: object, image: nil))
@@ -357,6 +377,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var sentVideoActivity: VideoActivity?
     var videoActivityTimer: Timer?
     var lastVideoFeedback: TimeInterval = 0
+    private var lastSentVideoFeedbackID: UInt64 = 0
+    private var videoTimingDeadline: TimeInterval = 0
     var pendingVideoFeedbackID: UInt64?
     var pendingVideoFeedbackTiming: VideoFeedbackTiming?
     let controllerClipboard: NSPasteboard
@@ -591,12 +613,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             host.updateSubtitle()
         }
     }
-    // Return credit at presentation. A burst needs only one deadline, even
-    // when no more frames or transport events follow the last presentation.
+    // Feedback is cumulative across windows, whose decoders and display
+    // callbacks may complete out of order. Never move either watermark back.
+    private func advanceVideoFeedback(_ id: UInt64, timing: VideoFeedbackTiming? = nil, waitForCommit: Bool = false) {
+        guard id > lastSentVideoFeedbackID, id >= (pendingVideoFeedbackID ?? 0) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        // A negotiated timing report can wait briefly for Core Animation.
+        // A newer picture must not postpone an existing deadline.
+        if !waitForCommit { videoTimingDeadline = 0 }
+        else if pendingVideoFeedbackID == nil { videoTimingDeadline = now + 0.004 }
+        pendingVideoFeedbackID = id
+        pendingVideoFeedbackTiming = timing
+        flushVideoFeedback(now: now)
+    }
+    // One timer covers a burst, including its final still frame.
     func flushVideoFeedback(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard !stopping, connected, let id = pendingVideoFeedbackID else { return }
-        let remaining = 1.0 / 120.0 - (now - lastVideoFeedback)
-        if lastVideoFeedback != 0 && remaining > 0 {
+        let earliest = lastVideoFeedback == 0 ? 0 : lastVideoFeedback + 1.0 / 120.0
+        let remaining = max(earliest, videoTimingDeadline) - now
+        if remaining > 0 {
             guard feedbackTimer == nil else { return }
             let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
                 self?.feedbackTimer = nil
@@ -608,6 +643,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         feedbackTimer?.invalidate(); feedbackTimer = nil
         pendingVideoFeedbackID = nil
+        videoTimingDeadline = 0
+        lastSentVideoFeedbackID = id
         lastVideoFeedback = now
         var feedback: [String: Any] = ["type": "video.feedback", "frame_id": id]
         if capabilities.contains("video.feedback.timing.v1"),
@@ -620,8 +657,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
     private func resetVideoFeedback() {
         feedbackTimer?.invalidate(); feedbackTimer = nil
-        lastVideoFeedback = 0; pendingVideoFeedbackID = nil; pendingVideoFeedbackTiming = nil
-        for host in windows.values { host.surface.didDrawFrame = nil }
+        lastVideoFeedback = 0; lastSentVideoFeedbackID = 0; videoTimingDeadline = 0
+        pendingVideoFeedbackID = nil; pendingVideoFeedbackTiming = nil
+        for host in windows.values { host.surface.cancelPresentationFeedback() }
     }
     private func setStatusTitle(_ title: String) {
         if let button = statusItem?.button, button.title != title { button.title = title }
@@ -1086,28 +1124,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             attachParents()
             refreshVideoFPS()
         case "frame":
-            guard let host = windows[id], let image = incoming.displayFrame,
-                  let revision = unsignedInteger(object["geometry_revision"]), revision == host.revision,
+            guard let host = windows[id],
+                  let revision = unsignedInteger(object["geometry_revision"]), revision == host.revision else { return }
+            let feedback = capabilities.contains("video.qos")
+            if feedback, let skipped = incoming.supersededFrameID { advanceVideoFeedback(skipped) }
+            guard let image = incoming.displayFrame,
                   image.width == host.surface.remoteWidth, image.height == host.surface.remoteHeight else { return }
             let mediaMode = VideoColor(rawValue: object["color"] as? String ?? "420")?.isFull == true ? "4:4:4 色彩" : "H.264 视频"
-            let geometryChanged = host.present(image, mediaMode: mediaMode)
-            setStatusTitle("PaneFerry · \(mediaMode)")
-            if capabilities.contains("video.qos"), let frameID = unsignedInteger(object["frame_id"]), frameID > 0 {
-                host.surface.didDrawFrame = { [weak self, weak host] in
+            let frameID = feedback ? unsignedInteger(object["frame_id"]) : nil
+            let reportTiming = capabilities.contains("video.feedback.timing.v1")
+            var onPresented: ((SurfaceView.Presentation) -> Void)?
+            if let frameID, frameID > 0, image.sample == nil || reportTiming || VideoTiming.enabled {
+                onPresented = { [weak self, weak host] result in
                     guard let self=self, let host=host, self.connected, self.windows[id] === host, host.revision == revision else { return }
+                    guard result == .committed else { self.advanceVideoFeedback(frameID); return }
                     if let received = unsignedInteger(object["received_ns"]) { VideoTiming.record("mac.receive_to_commit", since: received) }
                     if let decoded = unsignedInteger(object["decode_completed_ns"]) { VideoTiming.record("mac.decode_to_commit", since: decoded) }
-                    if frameID >= (self.pendingVideoFeedbackID ?? 0) {
-                        self.pendingVideoFeedbackID = frameID
-                        self.pendingVideoFeedbackTiming = VideoFeedbackTiming(frameID: frameID,
-                            received: unsignedInteger(object["received_ns"]),
-                            decoding: unsignedInteger(object["decode_started_ns"]),
-                            decoded: unsignedInteger(object["decode_completed_ns"]),
-                            presented: DispatchTime.now().uptimeNanoseconds)
-                        self.flushVideoFeedback()
-                    }
+                    self.advanceVideoFeedback(frameID, timing: VideoFeedbackTiming(frameID: frameID,
+                        received: unsignedInteger(object["received_ns"]),
+                        decoding: unsignedInteger(object["decode_started_ns"]),
+                        decoded: unsignedInteger(object["decode_completed_ns"]),
+                        presented: DispatchTime.now().uptimeNanoseconds))
                 }
             }
+            let geometryChanged = host.present(image, mediaMode: mediaMode, onPresented: onPresented)
+            if image.sample != nil, let frameID {
+                advanceVideoFeedback(frameID, waitForCommit: reportTiming)
+            }
+            setStatusTitle("PaneFerry · \(mediaMode)")
             // Placement requires current pixels in both parent and child.
             if geometryChanged && !parents.isEmpty { attachParents() }
         default: break

@@ -11,4 +11,4 @@ with tempfile.TemporaryDirectory(prefix='paneferry-async-video-') as directory:
     subprocess.run(['swiftc', '-module-cache-path', str(scratch / 'modules'),
                     str(source / 'VideoFrame.swift'), str(source / 'VideoTiming.swift'), str(source / 'ChromaAtlas.swift'), str(source / 'H264Decoder.swift'), str(source / 'VideoDecodeQueue.swift'),
                     str(root / 'tests/swift/AsyncVideoDecodeSmoke.swift'), '-o', str(binary)], check=True, timeout=120)
-    subprocess.run([str(binary)], check=True, timeout=15)
+    subprocess.run([str(binary), str(root / 'tests/fixtures/native-video.json')], check=True, timeout=15)

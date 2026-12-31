@@ -71,7 +71,9 @@ import AppKit
         try checkLocalFrames()
         let directory = URL(fileURLWithPath: CommandLine.arguments[1])
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let burstDecoded = DispatchSemaphore(value: 0)
         let host = RWPTransport(decode: { job in
+            if job.object["frame_id"] as? Int == 7 { burstDecoded.signal() }
             if job.data.first == 0 {
                 precondition(job.data.count == 3 * 262144, "fragmented base64 must survive cursor compaction")
                 try Data().write(to: directory.appendingPathComponent("decoding"))
@@ -103,5 +105,11 @@ import AppKit
         events.append(contentsOf: host.drain().0)
         precondition(!events.contains { $0.object["frame_id"] as? Int == 1 }, "stale completion cannot resurrect destroyed window")
         print("PASS: real bridge reader delivers control during blocked decode and rejects destroyed/reused-window completion")
+        try Data().write(to: directory.appendingPathComponent("burst"))
+        precondition(burstDecoded.wait(timeout: .now() + 3) == .success)
+        let (burst, failure) = host.drain()
+        precondition(failure == nil && burst.count == 2 && burst[0].object["text"] as? String == "during burst")
+        precondition(burst[1].object["frame_id"] as? Int == 6 && burst[1].image != nil && burst[1].supersededFrameID == 5)
+        print("PASS: transport retains the latest picture, cumulative skipped credit and control order")
     }
 }

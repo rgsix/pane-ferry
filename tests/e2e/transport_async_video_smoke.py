@@ -24,6 +24,13 @@ for seq, text in enumerate(('https://example.org/pf', None), 2):
 send({'type':'window.destroyed','window_id':1})
 send(dict(w,type='window.created'))
 send(dict({k:v for k,v in w.items() if k!='visible'},type='frame',codec='h264',stream_id=2,encoded_width=2,encoded_height=2,data='AQ==',frame_id=2))
+end=time.monotonic()+4
+while not (p/'burst').exists() and time.monotonic()<end: time.sleep(.01)
+for frame in range(3,8):
+    if frame == 5: send({'type':'clipboard.data','text':'during burst'})
+    # A different revision at the tail is a decode barrier and cannot replace frame 6.
+    send(dict(w,type='frame',codec='h264',stream_id=2,encoded_width=2,encoded_height=2,
+              geometry_revision=2 if frame == 7 else 1,data='AQ==',frame_id=frame))
 time.sleep(8)
 ''')
     bridge.chmod(0o700)
