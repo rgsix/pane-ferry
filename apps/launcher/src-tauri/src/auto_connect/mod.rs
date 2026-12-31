@@ -12,6 +12,10 @@ use std::{
 };
 use tauri::Manager;
 
+const ACTIVE_POLL: Duration = Duration::from_millis(250);
+const IDLE_POLL: Duration = Duration::from_secs(1);
+const MIN_POLL_PAUSE: Duration = Duration::from_millis(50);
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Preference {
@@ -145,6 +149,7 @@ pub struct Peer {
     pub gate: tokio::sync::Mutex<()>,
     data: Mutex<Data>,
     clock: Instant,
+    wake: tokio::sync::Notify,
     forgotten: tokio::sync::watch::Sender<bool>,
 }
 impl Peer {
@@ -153,6 +158,7 @@ impl Peer {
             gate: tokio::sync::Mutex::new(()),
             data: Mutex::new(Data::default()),
             clock: Instant::now(),
+            wake: tokio::sync::Notify::new(),
             forgotten: tokio::sync::watch::Sender::default(),
         }
     }
@@ -163,7 +169,12 @@ impl Peer {
             Ok(())
         }
     }
-    async fn poll<F: std::future::Future<Output = ()>>(&self, mut tick: impl FnMut() -> F) {
+    async fn poll<F: std::future::Future<Output = ()>>(
+        &self,
+        service: &Service,
+        peer_id: &str,
+        mut tick: impl FnMut(u64) -> F,
+    ) {
         let mut cancelled = self.forgotten.subscribe();
         // Cancel both the sleep and any in-flight inventory/launch future.
         tokio::select! {
@@ -171,8 +182,23 @@ impl Peer {
             _ = cancelled.wait_for(|v| *v) => (),
             _ = async {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    tick().await;
+                    // Subscribe before inspecting the rules so a change cannot
+                    // get lost between the decision and the sleep.
+                    let changed = self.wake.notified();
+                    let revision = service.poll_revision(peer_id, &mut self.data.lock_recover());
+                    let delay = if let Some(revision) = revision {
+                        let started = tokio::time::Instant::now();
+                        tick(revision).await;
+                        // Count the inventory RTT toward the period. Never
+                        // overlap requests or catch up missed ticks in a burst.
+                        ACTIVE_POLL.saturating_sub(started.elapsed()).max(MIN_POLL_PAUSE)
+                    } else {
+                        IDLE_POLL
+                    };
+                    tokio::select! {
+                        _ = changed => (),
+                        _ = tokio::time::sleep(delay) => (),
+                    }
                 }
             } => (),
         }
@@ -232,6 +258,9 @@ impl Peer {
                 stop: None,
             },
         );
+        if data.waiting == 0 {
+            self.wake.notify_waiters();
+        }
         registration
     }
     pub fn set_stop(&self, session: &str, registration: u64, stop: std::sync::mpsc::Sender<()>) {
@@ -294,7 +323,12 @@ impl Drop for Manual {
     fn drop(&mut self) {
         // An interrupted/unknown launch keeps its target reserved until the
         // same idempotent request is resolved. It cannot be stolen by a scan.
-        self.peer.data.lock_recover().waiting -= 1;
+        let mut data = self.peer.data.lock_recover();
+        data.waiting -= 1;
+        // Registration can precede release of the manual launch reservation.
+        if data.waiting == 0 {
+            self.peer.wake.notify_waiters();
+        }
     }
 }
 
@@ -423,7 +457,11 @@ impl Service {
         peers.insert(endpoint.peer_id.clone(), peer.clone());
         let (handle, device, worker) = (app.clone(), endpoint.clone(), peer.clone());
         tauri::async_runtime::spawn(async move {
-            worker.poll(|| tick(&handle, &device, &worker)).await;
+            worker
+                .poll(&handle.state::<Service>(), &device.peer_id, |revision| {
+                    tick(&handle, &device, &worker, revision)
+                })
+                .await;
         });
         peer
     }
@@ -565,6 +603,7 @@ impl Service {
                 data.planner.disarm();
                 data.had_connection = false;
             }
+            peer.wake.notify_waiters();
         }
         Ok(())
     }
@@ -634,6 +673,7 @@ pub async fn set_device_window_takeover(
         data.planner.set_takeover(enabled);
         data.revision += 1;
     }
+    peer.wake.notify_waiters();
     Ok(service.status(&endpoint.peer_id))
 }
 
@@ -675,15 +715,12 @@ pub async fn set_automatic_window_rule(
     let (handle, owner) = (app.clone(), peer.clone());
     blocking(move || handle.state::<Service>().save(&owner, preference)).await?;
     peer.data.lock_recover().revision += 1;
+    peer.wake.notify_waiters();
     Ok(app.state::<Service>().status(&endpoint.peer_id))
 }
 
-async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>) {
+async fn tick(app: &tauri::AppHandle, endpoint: &Device, peer: &Arc<Peer>, revision: u64) {
     let service = app.state::<Service>();
-    let Some(revision) = service.poll_revision(&endpoint.peer_id, &mut peer.data.lock_recover())
-    else {
-        return;
-    };
     let target = match resolve_target(app, endpoint).await {
         Ok(target) => target,
         Err(error) => {
@@ -1136,12 +1173,120 @@ mod tests {
         assert!(loaded.configured_for(&other, "editor"));
         assert!(!loaded.configured_for(&other, "browser"));
     }
+
+    async fn check_poll(
+        peer: &Peer,
+        service: &Service,
+        check: impl AsyncFnOnce(tokio::sync::mpsc::UnboundedReceiver<u64>),
+    ) {
+        let (send, ticks) = tokio::sync::mpsc::unbounded_channel();
+        let poll = peer.poll(service, "device", |revision| {
+            send.send(revision).unwrap();
+            std::future::ready(())
+        });
+        tokio::select! {
+            biased;
+            _ = poll => panic!("unexpected cancellation"),
+            result = tokio::time::timeout(Duration::from_secs(5), check(ticks)) => result.unwrap(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_poll_stays_local_and_registration_wakes_it_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::load(dir.path().join("settings.json")).unwrap();
+        let p = peer();
+        check_poll(&p, &service, async |mut ticks| {
+            // poll_revision clears stale warnings on the idle housekeeping
+            // tick, without ever calling the network callback.
+            p.data.lock().unwrap().warning = "stale".into();
+            tokio::time::sleep(Duration::from_millis(999)).await;
+            assert_eq!(p.data.lock().unwrap().warning, "stale");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            assert!(p.data.lock().unwrap().warning.is_empty());
+            assert!(ticks.try_recv().is_err());
+
+            let now = tokio::time::Instant::now();
+            let registration = register_application(&p, "main", "editor");
+            assert_eq!(ticks.recv().await, Some(registration));
+            assert_eq!(now.elapsed(), Duration::ZERO);
+            assert_eq!(ticks.recv().await, Some(registration));
+            assert_eq!(now.elapsed(), Duration::from_millis(250));
+            p.closed("main", 42, registration);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(ticks.try_recv().is_err());
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_registration_waits_for_release_and_enabling_follow_wakes_idle_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::load(dir.path().join("settings.json")).unwrap();
+        let p = peer();
+        service
+            .peers
+            .lock()
+            .unwrap()
+            .insert("device".into(), p.clone());
+        check_poll(&p, &service, async |mut ticks| {
+            let intent = p.manual("request", "editor");
+            let registration = register_application(&p, "main", "editor");
+            tokio::time::sleep(Duration::from_millis(1_050)).await;
+            assert!(ticks.try_recv().is_err());
+            let now = tokio::time::Instant::now();
+            intent.resolve();
+            drop(intent);
+            assert_eq!(ticks.recv().await, Some(registration));
+            assert_eq!(now.elapsed(), Duration::ZERO);
+
+            service.save_follow_same_app(false).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(ticks.try_recv().is_err());
+            let now = tokio::time::Instant::now();
+            service.save_follow_same_app(true).unwrap();
+            assert!(ticks.recv().await.is_some());
+            assert_eq!(now.elapsed(), Duration::ZERO);
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takeover_counts_response_time_and_leaves_a_pause_after_slow_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::load(dir.path().join("settings.json")).unwrap();
+        let p = peer();
+        let id = uuid::Uuid::new_v4().to_string();
+        service
+            .save_device(
+                &p,
+                DevicePreference {
+                    peer_id: id.clone(),
+                    enabled: true,
+                    video_fps: 30,
+                },
+            )
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let mut starts = vec![];
+        let poll = p.poll(&service, &id, |_| {
+            starts.push(started.elapsed().as_millis());
+            let latency = if starts.len() == 1 { 80 } else { 400 };
+            tokio::time::sleep(Duration::from_millis(latency))
+        });
+        tokio::select! {
+            _ = poll => panic!("unexpected cancellation"),
+            _ = tokio::time::sleep(Duration::from_millis(725)) => (),
+        }
+        assert_eq!(starts, [0, 250, 700]);
+    }
+
     #[tokio::test]
     async fn forget_cancels_inflight_poll_and_retires_only_the_revoked_device() {
         let dir = tempfile::tempdir().unwrap();
         paneferry_platform::storage::private_directory(dir.path()).unwrap();
         let path = dir.path().join("rules.json");
-        let service = Service::open(path.clone());
+        let service = Arc::new(Service::open(path.clone()));
         let id = uuid::Uuid::new_v4().to_string();
         let other = uuid::Uuid::new_v4().to_string();
         let revoked = peer();
@@ -1164,11 +1309,13 @@ mod tests {
                 .unwrap();
         }
         let worker = revoked.clone();
+        let poll_service = service.clone();
+        let poll_id = id.clone();
         let started = Arc::new(tokio::sync::Notify::new());
         let ready = started.clone();
         let task = tokio::spawn(async move {
             worker
-                .poll(|| {
+                .poll(&poll_service, &poll_id, |_| {
                     ready.notify_one();
                     std::future::pending()
                 })
@@ -1205,11 +1352,14 @@ mod tests {
 
     #[tokio::test]
     async fn already_forgotten_peer_never_starts_polling() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::load(dir.path().join("settings.json")).unwrap();
         let p = peer();
+        register_application(&p, "main", "editor");
         p.forgotten.send_replace(true);
         tokio::time::timeout(
             Duration::from_millis(500),
-            p.poll(|| async { panic!("unexpected tick") }),
+            p.poll(&service, "device", |_| async { panic!("unexpected tick") }),
         )
         .await
         .unwrap();
