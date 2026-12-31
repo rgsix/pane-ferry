@@ -117,11 +117,19 @@ import AppKit
         let retained = scroll.contentView.bounds.origin
         tall.present(pixels(tall.surface.remoteWidth, tall.surface.remoteHeight), mediaMode: "fixture")
         app.attachParents()
+        // Finish pending layout before sending the wheel. A late placement
+        // can cancel AppKit's scroll before it moves the clip view.
+        drainMainQueue()
         precondition(scroll.contentView.bounds.origin == retained, "video frames must not reset local scrolling")
         let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -80, wheel2: 0, wheel3: 0)!
         messages.removeAll()
         tall.surface.scrollWheel(with: NSEvent(cgEvent: wheel)!)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        // AppKit can animate the wheel scroll on a later run-loop turn.
+        // Send the event once and wait for the clip view itself to move.
+        let wheelDeadline = Date().addingTimeInterval(1)
+        while scroll.contentView.bounds.minY <= retained.y && Date() < wheelDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         precondition(scroll.contentView.bounds.minY > retained.y,
                      "a real wheel event scrolls the local viewport: \(retained) -> \(scroll.contentView.bounds.origin), document=\(tall.surface.frame), viewport=\(scroll.contentSize)")
         precondition(!messages.contains { $0["type"] as? String == "input.pointer" }, "local scroll must not also scroll the remote menu")
