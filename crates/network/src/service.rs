@@ -296,9 +296,30 @@ impl Service {
         self.state.lock().unwrap().pending = pending;
         Ok(())
     }
-    fn save_peers(&self, peers: HashMap<String, Peer>) -> Result<()> {
+    fn save_peers(
+        &self,
+        peers: HashMap<String, Peer>,
+        updated_address: Option<(&str, SocketAddr)>,
+    ) -> Result<()> {
         identity::save(&self.config.state.join("peers.json"), &peers)?;
-        self.state.lock().unwrap().peers = peers;
+        let mut stale = Vec::new();
+        {
+            // Publish the new route and stop reusing old connections together.
+            // Failed writes must leave both the pin and live streams intact.
+            let mut state = self.state.lock().unwrap();
+            state.peers = peers;
+            if let Some((id, address)) = updated_address {
+                if let Some(list) = state.connections.get_mut(id) {
+                    stale.extend(list.extract_if(.., |c| c.remote_address() != address));
+                    if list.is_empty() {
+                        state.connections.remove(id);
+                    }
+                }
+            }
+        }
+        for connection in stale {
+            connection.close(0u32.into(), b"address updated");
+        }
         self.routes_changed.notify_one();
         Ok(())
     }
@@ -384,7 +405,7 @@ impl Service {
             self.save_pending(Some(pending))?;
         }
         peers.insert(peer.device_id.clone(), peer);
-        self.save_peers(peers)
+        self.save_peers(peers, None)
     }
     pub async fn update_address(self: &Arc<Self>, id: &str, address: SocketAddr) -> Result<()> {
         self.set_address(id, address, None).await
@@ -412,20 +433,23 @@ impl Service {
                 );
             }
             peer.address = address.to_string();
-            service.save_peers(peers)
+            service.save_peers(peers, Some((&id, address)))
         })
         .await
     }
     fn register(&self, id: &str, connection: &Connection) -> Result<()> {
         let certificate = identity::remote_certificate(connection)?;
         let mut state = self.state.lock().unwrap();
-        ensure!(
-            state
-                .peers
-                .get(id)
-                .is_some_and(|p| p.certificate == certificate),
-            "untrusted device"
-        );
+        let peer = state.peers.get(id).context("untrusted device")?;
+        ensure!(peer.certificate == certificate, "untrusted device");
+        // An edit can race outbound authentication, before this connection
+        // is in the list to be closed. Incoming peers may use a different port.
+        if connection.side() == quinn::Side::Client {
+            ensure!(
+                peer.address.parse::<SocketAddr>()? == connection.remote_address(),
+                "device changed"
+            );
+        }
         let list = state.connections.entry(id.into()).or_default();
         list.retain(|c| c.close_reason().is_none());
         ensure!(list.len() < 4, "device connection limit");
@@ -449,7 +473,7 @@ impl Service {
                 service.save_pending(None)?;
             }
             peers.remove(&id);
-            service.save_peers(peers)?;
+            service.save_peers(peers, None)?;
             let connections = {
                 let mut state = service.state.lock().unwrap();
                 state.quotas.remove(&id);

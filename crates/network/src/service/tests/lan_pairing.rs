@@ -211,6 +211,69 @@ async fn forged_announces_and_failed_auth_never_change_disk_or_memory() -> Resul
 }
 
 #[tokio::test]
+async fn address_edits_keep_matching_connections_and_redial_the_new_endpoint() -> Result<()> {
+    let (_a, server) = test_service();
+    let (_b, client) = test_service();
+    let mut tasks = JoinSet::new();
+    tasks.spawn(server.clone().run());
+    let peer = client
+        .pair(&server.invite().await?, &server.address().to_string())
+        .await?;
+    let old = client.connection(server.id()).await?;
+    let remote = server.connection(client.id()).await?;
+    client.update_address(server.id(), server.address()).await?;
+    assert!(old.close_reason().is_none());
+    assert_eq!(
+        client.connection(server.id()).await?.stable_id(),
+        old.stable_id()
+    );
+
+    // The same pinned server listens on another port, with the old one
+    // still reachable. Also hold back a completed dial during the edit.
+    let alternate = quinn::Endpoint::server(server.identity.server()?, "127.0.0.1:0".parse()?)?;
+    let address = alternate.local_addr()?;
+    let responder = server.clone();
+    tasks.spawn(async move {
+        let incoming = alternate.accept().await.context("endpoint closed")?;
+        responder.accept(incoming.await?, None).await;
+        Ok(())
+    });
+    let late = client
+        .dial(&peer, server.address(), None, Instant::now() + TEST_WAIT)
+        .await?;
+    client.update_address(server.id(), address).await?;
+    assert_eq!(
+        persisted(&client, server.id())?.address,
+        address.to_string()
+    );
+    assert!(!client
+        .state
+        .lock()
+        .unwrap()
+        .connections
+        .contains_key(server.id()));
+    assert!(client.activate(server.id(), late).is_err());
+    assert!(matches!(
+        old.close_reason(),
+        Some(quinn::ConnectionError::LocallyClosed)
+    ));
+    let quinn::ConnectionError::ApplicationClosed(close) =
+        timeout(TEST_WAIT, remote.closed()).await?
+    else {
+        bail!("remote did not receive the address update close");
+    };
+    assert_eq!(close.error_code, 0u32.into());
+    assert_eq!(close.reason.as_ref(), b"address updated");
+
+    let current = timeout(TEST_WAIT, client.connection(server.id())).await??;
+    assert_ne!(current.stable_id(), old.stable_id());
+    assert_eq!(current.remote_address(), address);
+    assert_eq!(identity::remote_certificate(&current)?, peer.certificate);
+    assert!(current.close_reason().is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn client_recovers_a_silent_port_and_respects_manual_edits() -> Result<()> {
     let (root, server) = test_service();
     let client = Service::new_client_only(root.path().join("phone"), "phone".into(), None)?;
