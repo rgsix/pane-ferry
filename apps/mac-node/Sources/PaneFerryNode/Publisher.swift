@@ -126,10 +126,10 @@ struct WindowListEntry {
     var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
     var hasTitle: Bool { !trimmedTitle.isEmpty }
 
-    @MainActor func publicValue(icons: AppIconCache, focusedWindowID: CGWindowID? = nil) -> [String: Any] {
+    @MainActor func publicValue(icons: AppIconCache?, focusedWindowID: CGWindowID? = nil) -> [String: Any] {
         ["id":id, "window_id":windowID, "app_id":app.id, "name":app.name, "title":String(title.prefix(512)),
          "width":Int(size.width.rounded()), "height":Int(size.height.rounded()),
-         "icon_png":icons.png(for:app.url) ?? NSNull(), "minimized":!isOnScreen,
+         "icon_png":icons?.png(for:app.url) ?? NSNull(), "minimized":!isOnScreen,
          "focused":isOnScreen && windowID == focusedWindowID,
          "controlled":controlled, "session_id":sessionID ?? NSNull()]
     }

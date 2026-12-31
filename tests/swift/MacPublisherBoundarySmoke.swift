@@ -679,6 +679,7 @@ private final class IsolationDisplay: ExtensionDisplay {
         }
         try await reject(.invalid_request, ["type":"desktop.list", "window_id":9])
         for bad: Any in [NSNull(), "true", 1, 0] {
+            try await reject(.invalid_request, ["type":"window.list", "include_icons":bad])
             try await reject(.invalid_request, ["type":"window.focus", "window_id":9, "activate":bad])
             try await reject(.invalid_request, ["type":"window.attach", "request_id":"attach", "id":"window-1-2-3", "isolated":bad])
         }
@@ -978,7 +979,7 @@ private final class IsolationDisplay: ExtensionDisplay {
                 precondition(hello["type"] as? String == "hello")
                 let capabilities = Set(hello["capabilities"] as! [String])
                 precondition(capabilities.isDisjoint(with:["app.launch_mode","window.concurrent.v1"]))
-                precondition(capabilities.isSuperset(of: ["desktop.list", "desktop.start", "window.list", "session.resume", "window.adaptive.v1"]))
+                precondition(capabilities.isSuperset(of: ["desktop.list", "desktop.start", "window.list", "window.list.lite.v1", "session.resume", "window.adaptive.v1"]))
                 for capability in ["display.extension.source.v1", "display.extension.mode.v1", "display.extension.touch.v1"] {
                     precondition(capabilities.contains(capability) == ScreenExtension.available)
                 }
@@ -1154,6 +1155,11 @@ private final class IsolationDisplay: ExtensionDisplay {
         var renders = 0
         let icons = AppIconCache { _ in renders += 1; return "icon\(renders)" }
         let app = PublishedApp(id: "fixture", name: "Fixture", url: bundle, bundleID: "test.fixture")
+        let entry = WindowListEntry(id: "w-42", windowID: 42, app: app, title: "Fixture", isOnScreen: true,
+                                    size: CGSize(width: 800, height: 600), sessionID: nil, controlled: false)
+        let lite = entry.publicValue(icons: nil, focusedWindowID: 42)
+        precondition(lite["icon_png"] is NSNull && lite["focused"] as? Bool == true && renders == 0)
+        precondition(entry.publicValue(icons: icons)["icon_png"] as? String == "icon1")
         precondition(app.publicValue(icons: icons)["icon_png"] as? String == "icon1")
         precondition(app.publicValue(icons:icons)["launch_modes"] == nil)
         precondition(app.publicValue(icons:icons, concurrent:true)["launch_modes"] as? [String] == ["desktop", "isolated"])

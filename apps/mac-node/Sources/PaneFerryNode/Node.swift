@@ -122,7 +122,7 @@ final class Client {
         var values = ["local.binary_frame.v1","native.h264","video.keyframe","video.qos","node.info","platform.macos",
                       "audio.system.opus.v1","audio.takeover.v1","audio.low_latency.v1",
                       "input.key.logical","input.text.commit","clipboard.inline","session.resume","session.list",
-                      "app.discovery","window.list","window.adaptive.v1","desktop.list","desktop.start"]
+                      "app.discovery","window.list","window.list.lite.v1","window.adaptive.v1","desktop.list","desktop.start"]
         if ScreenExtension.available {
             values += ["display.extension.source.v1", "display.extension.feedback.v1", "display.extension.resume.v1",
                        "display.extension.mode.v1", "display.extension.touch.v1"]
@@ -414,7 +414,7 @@ final class Client {
             "display.extension.input":["peer_id","offer","allow_input"],
             "display.extension.attach":["peer_id","offer","receiver_id","attempt","width","height","scale"],
             "display.extension.release":["peer_id","offer","receiver_id"],
-            "node.info":[],"node.shutdown":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":[],"session.list":[],
+            "node.info":[],"node.shutdown":[],"permissions.request":[],"sharing.set":["enabled"],"app.list":[],"window.list":["include_icons"],"session.list":[],
             "isolation.set":["enabled"],"isolation.reclaim":[],
             "audio.subscribe":["mode","frame_samples"],"audio.reclaim":[],
             "desktop.list":[], "desktop.start":["monitor_id","request_id"],
@@ -426,7 +426,7 @@ final class Client {
             "input.text.commit":["window_id","text"],"clipboard.paste":["window_id","text"],"clipboard.copy":["window_id","request_id"],
             "clipboard.cut":["window_id","request_id"],"clipboard.inline.paste":["window_id","bundle"],"clipboard.inline.copy":["window_id","request_id","cut"]]
         guard let schema=schemas[type],Set(request.keys).subtracting(["type","version"]).isSubset(of:schema) else { throw NodeError.invalid_request }
-        for key in ["attach","isolated","activate"] where request[key] != nil && wireBoolean(request[key]) == nil {
+        for key in ["attach","isolated","activate","include_icons"] where request[key] != nil && wireBoolean(request[key]) == nil {
             throw NodeError.invalid_request
         }
         if type == "window.focus" {
@@ -569,7 +569,8 @@ final class Client {
             publisher.listedWindows = Dictionary(uniqueKeysWithValues:
                 targets.filter { listedIDs.contains($0.id) }.map { ($0.id, $0) })
             let focusedWindowID = axSnapshot.focusedWindowID()
-            let windows = listed.map { $0.publicValue(icons:icons, focusedWindowID:focusedWindowID) }
+            let windowIcons = wireBoolean(request["include_icons"]) == false ? nil : icons
+            let windows = listed.map { $0.publicValue(icons:windowIcons, focusedWindowID:focusedWindowID) }
             client.wire.send(["type":"window.list","windows":windows,"unavailable_reason":NSNull()])
         case "desktop.list":
             let monitors = try desktopMonitors().map(\.publicValue)
