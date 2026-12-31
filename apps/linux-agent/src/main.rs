@@ -2040,7 +2040,8 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                             }
                             current.desktop_apps.clone()
                         });
-                        let sources = discovery::desktops(&desktop, &configured);
+                        let (sources, graphical) =
+                            discovery::inventory_desktops(&desktop, &configured);
                         let excluded: Vec<_> = sessions
                             .values()
                             .filter_map(|session| {
@@ -2054,7 +2055,6 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                         let native = wayland::compositor_inventory(&desktop_apps);
                         let native_connected = native.is_ok();
                         let all_compositor = native.unwrap_or_default();
-                        let graphical = discovery::desktops(&desktop, &[]).into_iter().next();
                         let x11_scenes: HashMap<_, _> = all_compositor
                             .iter()
                             .filter(|t| !t.info.native)

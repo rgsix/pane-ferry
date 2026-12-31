@@ -15,6 +15,7 @@ use std::{
     os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -195,11 +196,13 @@ pub struct Desktop {
 }
 fn desktop(display: &str, authority: PathBuf) -> Option<Desktop> {
     let number = display.strip_prefix(':')?.split('.').next()?.parse().ok()?;
-    let metadata = fs::metadata(&authority).ok()?;
-    (metadata.is_file() && metadata.uid() == unsafe { libc::geteuid() }).then_some(Desktop {
+    valid_authority(&authority).then_some(Desktop {
         display: number,
         authority,
     })
+}
+fn valid_authority(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.uid() == unsafe { libc::geteuid() })
 }
 pub fn environment() -> Option<Desktop> {
     let display = std::env::var("DISPLAY").ok()?;
@@ -208,33 +211,69 @@ pub fn environment() -> Option<Desktop> {
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".Xauthority")))?;
     desktop(&display, authority)
 }
-pub fn desktops(explicit: &Option<Desktop>, configured: &[App]) -> Vec<Desktop> {
-    if let Some(value) = explicit {
-        if value.authority.exists() {
-            return vec![value.clone()];
-        }
-    }
-    let mut values = Vec::new();
+fn login_desktop() -> Option<Desktop> {
     // Ask the user manager for exactly the graphical login's display/cookie.
     // Never enumerate /proc environments or change global XAUTHORITY.
-    if let Ok(output) = Command::new("/usr/bin/systemctl")
+    let output = Command::new("/usr/bin/systemctl")
         .args(["--user", "show-environment"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-    {
-        if output.stdout.len() <= 1024 * 1024 {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let fields: HashMap<_, _> = text.lines().filter_map(|s| s.split_once('=')).collect();
-            if let (Some(display), Some(authority)) =
-                (fields.get("DISPLAY"), fields.get("XAUTHORITY"))
-            {
-                if let Some(value) = desktop(display, PathBuf::from(authority)) {
-                    values.push(value);
-                }
-            }
+        .ok()?;
+    if !output.status.success() || output.stdout.len() > 1024 * 1024 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let fields: HashMap<_, _> = text.lines().filter_map(|s| s.split_once('=')).collect();
+    desktop(
+        fields.get("DISPLAY")?,
+        PathBuf::from(fields.get("XAUTHORITY")?),
+    )
+}
+
+pub fn desktops(explicit: &Option<Desktop>, configured: &[App]) -> Vec<Desktop> {
+    desktop_sources(explicit, configured, login_desktop).0
+}
+
+// Cache only list lookups. Launch, input and recovery checks use a fresh login.
+pub fn inventory_desktops(
+    explicit: &Option<Desktop>,
+    configured: &[App],
+) -> (Vec<Desktop>, Option<Desktop>) {
+    static LOGIN: Mutex<Option<(Instant, Desktop)>> = Mutex::new(None);
+    desktop_sources(explicit, configured, || {
+        cached_login(&mut LOGIN.lock().unwrap(), Instant::now(), login_desktop)
+    })
+}
+
+fn cached_login(
+    cache: &mut Option<(Instant, Desktop)>,
+    now: Instant,
+    lookup: impl FnOnce() -> Option<Desktop>,
+) -> Option<Desktop> {
+    if let Some((at, login)) = cache {
+        if now.duration_since(*at) < Duration::from_secs(5) && valid_authority(&login.authority) {
+            return Some(login.clone());
         }
     }
+    let login = lookup();
+    *cache = login.clone().map(|value| (now, value));
+    login
+}
+
+fn desktop_sources(
+    explicit: &Option<Desktop>,
+    configured: &[App],
+    lookup: impl FnOnce() -> Option<Desktop>,
+) -> (Vec<Desktop>, Option<Desktop>) {
+    if let Some(value) = explicit {
+        if value.authority.exists() {
+            return (vec![value.clone()], Some(value.clone()));
+        }
+    }
+    // A configured display alone never identifies the graphical login.
+    let graphical = lookup();
+    let mut values: Vec<_> = graphical.iter().cloned().collect();
     for app in configured {
         if let Some(existing) = &app.existing {
             if let Some(value) = desktop(
@@ -248,7 +287,7 @@ pub fn desktops(explicit: &Option<Desktop>, configured: &[App]) -> Vec<Desktop> 
         }
     }
     values.truncate(8);
-    values
+    (values, graphical)
 }
 
 #[derive(Clone)]
@@ -382,6 +421,59 @@ pub fn is_receiver(identity: &ProcessIdentity) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_rechecks_expired_or_missing_authority_and_never_caches_a_miss() {
+        let login = Desktop {
+            display: 1,
+            authority: std::env::temp_dir().join(crate::random_id().unwrap()),
+        };
+        fs::write(&login.authority, []).unwrap();
+        let now = Instant::now();
+        let mut cache = None;
+        assert!(cached_login(&mut cache, now, || None).is_none());
+        let lookup = || Some(login.clone());
+        assert_eq!(cached_login(&mut cache, now, lookup), lookup());
+        assert_eq!(
+            cached_login(&mut cache, now + Duration::from_secs(4), || panic!(
+                "cached"
+            )),
+            lookup()
+        );
+        let expired = now + Duration::from_secs(5);
+        assert!(cached_login(&mut cache, expired, || None).is_none());
+        assert_eq!(cached_login(&mut cache, expired, lookup), lookup());
+        fs::remove_file(&login.authority).unwrap();
+        assert!(cached_login(&mut cache, expired, || None).is_none());
+    }
+
+    #[test]
+    fn configured_display_is_never_promoted_to_graphical_login() {
+        let authority = std::env::temp_dir().join(crate::random_id().unwrap());
+        fs::write(&authority, []).unwrap();
+        let configured = [serde_json::from_value(json!({
+            "id":"configured","name":"fixture","executable":"/bin/fixture",
+            "existing":{"display":42,"xauthority":authority,"process_id":2}
+        }))
+        .unwrap()];
+        let (sources, graphical) = desktop_sources(&None, &configured, || None);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].display, 42);
+        assert!(graphical.is_none());
+        let login = Desktop {
+            display: 1,
+            authority: authority.clone(),
+        };
+        let (sources, graphical) = desktop_sources(&None, &configured, || Some(login.clone()));
+        assert_eq!(sources.len(), 2);
+        assert_eq!(graphical.as_ref(), Some(&login));
+        let (sources, graphical) =
+            desktop_sources(&Some(login.clone()), &configured, || panic!("explicit"));
+        assert_eq!(sources, std::slice::from_ref(&login));
+        assert_eq!(graphical, Some(login));
+        fs::remove_file(authority).unwrap();
+    }
+
     #[test]
     fn application_preferences_use_catalog_or_executable_not_window_title_or_pid() {
         assert_eq!(
