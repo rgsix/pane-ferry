@@ -101,6 +101,31 @@ impl Refinement {
 mod tests {
     use super::*;
     #[test]
+    fn a_single_degraded_still_repairs_after_quiet_and_feedback() {
+        let start = Instant::now();
+        let mut qos = crate::video_qos::VideoQos::new(start);
+        qos.configure(60, true, start);
+        qos.sent(start);
+        let resumed = start + Duration::from_secs(1);
+        qos.interval(resumed);
+        assert_eq!(qos.bitrate_percent(), 50);
+        let mut repair = Refinement::default();
+        repair.changed(resumed, qos.bitrate_percent() < 100, qos.cap());
+        let frame = qos.sent(resumed).unwrap();
+        let due = resumed + Duration::from_millis(300);
+        assert_eq!(repair.deadline(), Some(due));
+        assert!(!qos.can_refine(due));
+        repair.defer(due);
+        qos.acknowledge(frame, due + Duration::from_millis(10));
+        let retry = due + Duration::from_millis(100);
+        assert!(qos.can_refine(retry) && repair.take(retry));
+        let permit = qos.reserve_encode().unwrap();
+        assert!(!qos.can_refine(retry));
+        drop(permit);
+        assert_eq!(repair.deadline(), Some(retry + Duration::from_millis(120)));
+    }
+
+    #[test]
     fn motion_repairs_once_but_cursor_blinks_stay_idle() {
         let start = Instant::now();
         let mut state = Refinement::default();

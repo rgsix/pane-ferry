@@ -616,8 +616,16 @@ pub struct Packet {
 }
 
 fn bitrate(width: u32, height: u32, fps: u8) -> u32 {
-    (u64::from(width) * u64::from(height) * 6 * u64::from(fps) / 60).clamp(4_000_000, 48_000_000)
+    (u64::from(width) * u64::from(height) * 8 * u64::from(fps) / 60).clamp(6_000_000, 48_000_000)
         as u32
+}
+
+fn x264_vbv_ms(percent: u8) -> u32 {
+    if percent < 100 {
+        300
+    } else {
+        600
+    }
 }
 
 /// Bound the encoded desktop independently of physical capture. Ordinary
@@ -689,7 +697,7 @@ fn pipeline_for_format(
         // recovery requests force an IDR explicitly.
         EncoderKind::X264 => format!("x264enc name=encoder speed-preset=ultrafast tune=zerolatency \
             threads=4 sliced-threads=true bframes=0 rc-lookahead=0 sync-lookahead=0 \
-            cabac=true bitrate={} vbv-buf-capacity=600 key-int-max=2147483647 option-string=scenecut=0:chroma-qp-offset=-2 byte-stream=true ! video/x-h264,profile=high", bitrate.div_ceil(1000)),
+            cabac=true bitrate={} vbv-buf-capacity={} key-int-max=2147483647 option-string=scenecut=0:chroma-qp-offset=-2 byte-stream=true ! video/x-h264,profile=high", bitrate.div_ceil(1000), x264_vbv_ms(100)),
         EncoderKind::OpenH264 => format!("openh264enc name=encoder usage-type=screen complexity=low rate-control=bitrate \
             bitrate={bitrate} max-bitrate={} gop-size=2147483647 scene-change-detection=false multi-thread=4 enable-frame-skip=false", bitrate * 2),
         EncoderKind::Va => format!("vah264lpenc name=encoder rate-control=cbr bitrate={} key-int-max=1024 cabac=true b-frames=0 ref-frames=1 target-usage=4 ! video/x-h264,profile=high", bitrate.div_ceil(1000)),
@@ -777,6 +785,8 @@ impl Encoder {
         }
     }
     pub fn set_bitrate_percent(&mut self, percent: u8) {
+        // Live QoS stops at 50%. Keep the lower setting available to the
+        // offline motion-quality probe and the encoder reconfiguration test.
         let percent = percent.clamp(25, 100);
         if percent == self.bitrate_percent {
             return;
@@ -809,11 +819,7 @@ impl Encoder {
                 set(encoder, c"max-bitrate", bits * 2);
             }
             if self.kind == EncoderKind::X264 {
-                set(
-                    encoder,
-                    c"vbv-buf-capacity",
-                    if percent < 75 { 100 } else { 600 },
-                );
+                set(encoder, c"vbv-buf-capacity", x264_vbv_ms(percent));
             }
             if self.kind == EncoderKind::Va {
                 set(
@@ -1557,6 +1563,21 @@ mod tests {
         );
         drop(capture);
         assert!(originals.iter().all(|image| Arc::strong_count(image) == 1));
+    }
+
+    #[test]
+    fn desktop_video_budget_preserves_text_and_bounds_x264_bursts() {
+        assert_eq!(bitrate(640, 480, 30), 6_000_000);
+        assert_eq!(bitrate(1920, 1080, 60), 16_588_800);
+        assert_eq!(bitrate(1920, 1080, 30), 8_294_400);
+        assert_eq!(bitrate(4000, 2000, 90), 48_000_000);
+        let description = pipeline(1920, 1080, 60, EncoderKind::X264);
+        assert!(description.contains("bitrate=16589 vbv-buf-capacity=600"));
+        assert!(description.contains("tune=zerolatency"));
+        assert!(description.contains("chroma-qp-offset=-2"));
+        assert_eq!(x264_vbv_ms(50), 300);
+        assert_eq!(x264_vbv_ms(90), 300);
+        assert_eq!(x264_vbv_ms(100), 600);
     }
 
     #[test]
