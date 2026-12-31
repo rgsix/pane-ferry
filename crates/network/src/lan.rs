@@ -9,7 +9,20 @@ use std::{
 
 pub const DEFAULT_PORT: u16 = 42424;
 
-fn ranked(interfaces: impl IntoIterator<Item = (String, Ifv4Addr, bool)>) -> Vec<Ifv4Addr> {
+pub(crate) struct LocalLink {
+    addr: Ifv4Addr,
+    virtual_link: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AddressTier {
+    DirectPhysicalLan,
+    Other,
+    VirtualTunnel,
+    Loopback,
+}
+
+fn ranked(interfaces: impl IntoIterator<Item = (String, Ifv4Addr, bool)>) -> Vec<LocalLink> {
     let mut links = Vec::new();
     for (name, mut addr, point_to_point) in interfaces {
         let ip = addr.ip;
@@ -48,20 +61,14 @@ fn ranked(interfaces: impl IntoIterator<Item = (String, Ifv4Addr, bool)>) -> Vec
         } else {
             None
         };
-        links.push((virtual_link, addr));
+        links.push(LocalLink { addr, virtual_link });
     }
-    links.sort_unstable_by_key(|(virtual_link, addr)| {
-        (*virtual_link, !addr.ip.is_private(), addr.ip)
-    });
-    let mut seen = HashSet::new();
     links
-        .into_iter()
-        .map(|(_, addr)| addr)
-        .filter(|a| seen.insert(a.ip))
-        .collect()
+        .sort_unstable_by_key(|link| (link.virtual_link, !link.addr.ip.is_private(), link.addr.ip));
+    links
 }
 
-pub(crate) fn interfaces() -> Vec<Ifv4Addr> {
+pub(crate) fn local_links() -> Vec<LocalLink> {
     ranked(
         if_addrs::get_if_addrs()
             .unwrap_or_default()
@@ -72,6 +79,47 @@ pub(crate) fn interfaces() -> Vec<Ifv4Addr> {
                 IfAddr::V6(_) => None,
             }),
     )
+}
+
+fn unique_addresses(links: Vec<LocalLink>) -> Vec<Ifv4Addr> {
+    let mut seen = HashSet::new();
+    links
+        .into_iter()
+        .map(|link| link.addr)
+        .filter(|a| seen.insert(a.ip))
+        .collect()
+}
+
+pub(crate) fn interfaces() -> Vec<Ifv4Addr> {
+    unique_addresses(local_links())
+}
+
+pub(crate) fn address_tier_with_links(addr: IpAddr, links: &[LocalLink]) -> AddressTier {
+    let addr = addr.to_canonical();
+    if addr.is_loopback() {
+        return AddressTier::Loopback;
+    }
+    let IpAddr::V4(ip) = addr else {
+        return AddressTier::Other;
+    };
+    if ip.is_link_local() || !unicast(addr) {
+        return AddressTier::Other;
+    }
+    let mut tier = AddressTier::Other;
+    for link in links {
+        let mask = link.addr.netmask;
+        if ip & mask == link.addr.ip & mask {
+            if !link.virtual_link {
+                return AddressTier::DirectPhysicalLan;
+            }
+            tier = AddressTier::VirtualTunnel;
+        }
+    }
+    tier
+}
+
+pub(crate) fn address_tier(addr: IpAddr) -> AddressTier {
+    address_tier_with_links(addr, &local_links())
 }
 
 pub fn invitation_address(listen: SocketAddr) -> SocketAddr {
@@ -129,8 +177,62 @@ pub async fn resolve_ipv4(input: &str) -> Result<SocketAddr> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    fn link(name: &str, ip: &str, prefixlen: u8) -> (String, Ifv4Addr, bool) {
+        (
+            name.into(),
+            Ifv4Addr {
+                ip: ip.parse().unwrap(),
+                netmask: Ipv4Addr::from(
+                    u32::MAX.checked_shl(32 - u32::from(prefixlen)).unwrap_or(0),
+                ),
+                prefixlen,
+                broadcast: None,
+            },
+            false,
+        )
+    }
+
+    pub(crate) fn test_links() -> Vec<LocalLink> {
+        ranked([
+            link("en0", "192.168.1.3", 24),
+            link("utun5", "192.168.8.2", 24),
+        ])
+    }
+
+    #[test]
+    fn local_subnets_distinguish_physical_tunnels_routed_and_loopback() {
+        use AddressTier::*;
+        let links = test_links();
+        for (ip, expected) in [
+            ("192.168.1.254", DirectPhysicalLan),
+            ("192.168.8.66", VirtualTunnel),
+            ("192.168.2.1", Other),
+            ("2001:db8::1", Other),
+            ("127.0.0.1", Loopback),
+            ("::1", Loopback),
+        ] {
+            assert_eq!(
+                address_tier_with_links(ip.parse().unwrap(), &links),
+                expected,
+                "{ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn physical_match_wins_even_after_an_overlapping_tunnel() {
+        use AddressTier::*;
+        let mut links = ranked([link("en0", "192.168.1.3", 32), link("wg0", "10.1.1.1", 0)]);
+        links.reverse();
+        let tier = |ip: &str| address_tier_with_links(ip.parse().unwrap(), &links);
+        assert_eq!(tier("192.168.1.3"), DirectPhysicalLan);
+        assert_eq!(tier("192.168.1.4"), VirtualTunnel);
+        assert_eq!(tier("169.254.1.2"), Other);
+        assert_eq!(tier("127.0.0.1"), Loopback);
+    }
 
     #[test]
     fn prefers_physical_private_links_and_omits_unusable_or_duplicate_ips() {
@@ -148,18 +250,10 @@ mod tests {
             ("en3", "255.255.255.255", false),
             ("en4", "224.0.0.1", false),
         ];
-        let links = ranked(input.map(|(name, ip, p2p)| {
-            (
-                name.into(),
-                Ifv4Addr {
-                    ip: ip.parse().unwrap(),
-                    netmask: Ipv4Addr::new(255, 255, 255, 0),
-                    prefixlen: 24,
-                    broadcast: None,
-                },
-                p2p,
-            )
-        }));
+        let links = unique_addresses(ranked(input.map(|(name, ip, p2p)| {
+            let (name, addr, _) = link(name, ip, 24);
+            (name, addr, p2p)
+        })));
         assert_eq!(
             links.iter().map(|a| a.ip.to_string()).collect::<Vec<_>>(),
             [

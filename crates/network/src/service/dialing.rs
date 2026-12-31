@@ -1,7 +1,8 @@
 //! Race only authenticated QUIC connections. Discovery can nominate an
 //! address, but cannot provide any identity, credential or persistent state.
 use super::*;
-use std::net::IpAddr;
+use lan::AddressTier::DirectPhysicalLan;
+use std::{collections::HashSet, future::Future, net::IpAddr};
 
 const MAX_CANDIDATES: usize = 8;
 const STAGGER: Duration = Duration::from_millis(150);
@@ -45,6 +46,90 @@ fn candidates(
         }
     }
     addresses
+}
+
+struct DialPlan<'a> {
+    peer: &'a Peer,
+    primary: Option<SocketAddr>,
+    extras: &'a [String],
+    invitation: Option<SocketAddr>,
+    // Only reconnects to a non-LAN address give direct links a head start.
+    prefer_lan: Option<Vec<lan::LocalLink>>,
+}
+
+impl DialPlan<'_> {
+    async fn race<T, F>(
+        self,
+        cache: &discovery::Cache,
+        deadline: Instant,
+        probe: impl Future<Output = ()>,
+        dial: impl Fn(SocketAddr) -> F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let mut attempts = JoinSet::new();
+        let mut attempted = HashSet::new();
+        let mut start = |attempts: &mut JoinSet<_>, addr, delay: bool| {
+            if attempted.len() == MAX_CANDIDATES || !attempted.insert(addr) {
+                return;
+            }
+            let attempt = dial(addr);
+            attempts.spawn(async move {
+                if delay {
+                    tokio::time::sleep(STAGGER).await;
+                }
+                attempt.await
+            });
+        };
+        if let Some(addr) = self.primary {
+            // Reserve a slot even when discovery fills the budget before t+150ms.
+            start(&mut attempts, addr, self.prefer_lan.is_some());
+        }
+        let lookup = async {
+            if self.primary.is_some() && self.prefer_lan.is_none() {
+                tokio::time::sleep(STAGGER).await;
+            }
+            probe.await;
+        };
+        tokio::pin!(lookup);
+        // Probe collects for longer than STAGGER. Subscribe before reading
+        // the cache so both existing and newly announced LAN hints can win.
+        let mut changes = cache.subscribe();
+        changes.mark_changed();
+        let mut searching = true;
+        let mut error = None;
+        while searching || !attempts.is_empty() {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => bail!("peer dial timed out"),
+                result = attempts.join_next(), if !attempts.is_empty() => {
+                    match result.context("missing dial")?? {
+                        // Dropping JoinSet aborts all other attempts.
+                        Ok(pending) => return Ok(pending),
+                        Err(err) => error = Some(err),
+                    }
+                }
+                _ = changes.changed(), if searching && self.prefer_lan.is_some() => {
+                    let links = self.prefer_lan.as_deref().unwrap();
+                    for addr in cache.addresses_with_links(self.peer, links)? {
+                        if lan::address_tier_with_links(addr.ip(), links) != DirectPhysicalLan {
+                            break;
+                        }
+                        start(&mut attempts, addr, false);
+                    }
+                }
+                _ = &mut lookup, if searching => {
+                    searching = false;
+                    let addresses = candidates(self.primary, cache.addresses(self.peer)?, self.extras, self.invitation);
+                    for (i, addr) in addresses.into_iter().enumerate() {
+                        start(&mut attempts, addr, self.primary.is_none() && i > 0);
+                    }
+                }
+            }
+        }
+        Err(error.unwrap_or_else(|| anyhow::anyhow!("no usable peer address")))
+    }
 }
 
 impl Service {
@@ -126,56 +211,22 @@ impl Service {
         deadline: Instant,
     ) -> Result<PendingConnection> {
         let primary = primary.filter(|addr| addr.port() != 0 && lan::unicast(addr.ip()));
-        let mut attempts = JoinSet::new();
-        let start = |addr, delay| {
+        let prefer_lan = token.is_none()
+            && primary.is_some_and(|addr| lan::address_tier(addr.ip()) != DirectPhysicalLan);
+        let plan = DialPlan {
+            peer,
+            primary,
+            extras,
+            invitation: token.and_then(|_| literal(&peer.address)),
+            prefer_lan: prefer_lan.then(lan::local_links),
+        };
+        plan.race(&self.discovery, deadline, self.probe(PROBE_WAIT), |addr| {
             let service = self.clone();
             let peer = peer.clone();
             let token = token.map(str::to_owned);
-            async move {
-                if delay {
-                    tokio::time::sleep(STAGGER).await;
-                }
-                service.dial(&peer, addr, token.as_deref(), deadline).await
-            }
-        };
-        if let Some(addr) = primary {
-            attempts.spawn(start(addr, false));
-        }
-        // A good explicit/saved address needs no LAN round trip. An old IP
-        // silently dropping UDP must not consume the whole setup deadline.
-        let lookup = async {
-            if primary.is_some() {
-                tokio::time::sleep(STAGGER).await;
-            }
-            self.probe(PROBE_WAIT).await;
-        };
-        tokio::pin!(lookup);
-        let mut searching = true;
-        let mut error = None;
-        while searching || !attempts.is_empty() {
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => bail!("peer dial timed out"),
-                result = attempts.join_next(), if !attempts.is_empty() => {
-                    match result.context("missing dial")?? {
-                        // Dropping JoinSet aborts the other attempts. Only the
-                        // returned connection can be persisted or registered.
-                        Ok(pending) => return Ok(pending),
-                        Err(err) => error = Some(err),
-                    }
-                }
-                _ = &mut lookup, if searching => {
-                    searching = false;
-                    let addresses = candidates(primary, self.discovery.addresses(peer)?, extras,
-                        token.and_then(|_| literal(&peer.address)));
-                    for (i, addr) in addresses.into_iter().enumerate() {
-                        if Some(addr) != primary {
-                            attempts.spawn(start(addr, primary.is_none() && i > 0));
-                        }
-                    }
-                }
-            }
-        }
-        Err(error.unwrap_or_else(|| anyhow::anyhow!("no usable peer address")))
+            async move { service.dial(&peer, addr, token.as_deref(), deadline).await }
+        })
+        .await
     }
 
     pub(super) async fn dial(
@@ -243,6 +294,101 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use discovery::tests::{announce_at, test_peer};
+
+    fn reconnect(peer: &Peer) -> DialPlan<'_> {
+        DialPlan {
+            peer,
+            primary: Some(peer.address.parse().unwrap()),
+            extras: &[],
+            invitation: None,
+            prefer_lan: Some(lan::tests::test_links()),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cached_and_fresh_lan_hints_both_beat_a_working_vpn() -> Result<()> {
+        let peer = test_peer();
+        let vpn = peer.address.parse()?;
+        let direct = literal("192.168.1.254").unwrap();
+        for cached in [true, false] {
+            let cache = discovery::Cache::default();
+            if cached {
+                announce_at(&cache, &peer, direct);
+            }
+            announce_at(&cache, &peer, vpn);
+            let started = Instant::now();
+            let probe = async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                announce_at(&cache, &peer, direct);
+                tokio::time::sleep(PROBE_WAIT).await;
+            };
+            let winner = reconnect(&peer)
+                .race(&cache, started + TIMEOUT, probe, |addr| async move {
+                    Ok((addr, started.elapsed()))
+                })
+                .await?;
+            let expected = if cached {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(20)
+            };
+            assert_eq!(winner, (direct, expected));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_lan_does_not_delay_saved_vpn_past_the_stagger() -> Result<()> {
+        let cache = discovery::Cache::default();
+        let peer = test_peer();
+        let vpn = peer.address.parse()?;
+        announce_at(&cache, &peer, literal("192.168.1.254").unwrap());
+        let started = Instant::now();
+        let probe = tokio::time::sleep(PROBE_WAIT);
+        let winner = reconnect(&peer)
+            .race(&cache, started + TIMEOUT, probe, |addr| async move {
+                if addr != vpn {
+                    std::future::pending::<()>().await;
+                }
+                Ok((addr, started.elapsed()))
+            })
+            .await?;
+        assert_eq!(winner, (vpn, STAGGER));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_hints_and_probe_completion_never_redial_an_address() -> Result<()> {
+        let cache = discovery::Cache::default();
+        let peer = test_peer();
+        let vpn = peer.address.parse()?;
+        let direct = literal("192.168.1.254").unwrap();
+        announce_at(&cache, &peer, direct);
+        let started = Instant::now();
+        let probe = async {
+            for addr in [vpn, direct, direct, vpn] {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                announce_at(&cache, &peer, addr);
+            }
+        };
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let result: Result<()> = reconnect(&peer)
+            .race(&cache, started + TIMEOUT, probe, |addr| {
+                let attempts = attempts.clone();
+                async move {
+                    attempts.lock().unwrap().push((addr, started.elapsed()));
+                    bail!("unreachable")
+                }
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            [(direct, Duration::ZERO), (vpn, STAGGER)]
+        );
+        Ok(())
+    }
 
     #[test]
     fn ordered_unique_unicast_endpoints_only_with_loopback_as_last_resort() {

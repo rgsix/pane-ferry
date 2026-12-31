@@ -11,7 +11,7 @@ use std::{
     sync::Mutex,
     time::Duration,
 };
-use tokio::{net::UdpSocket, time::Instant};
+use tokio::{net::UdpSocket, sync::watch, time::Instant};
 
 pub const MAGIC: &str = "paneferry.discover.v1";
 pub const PORT: u16 = 42425;
@@ -93,9 +93,16 @@ pub(crate) fn short_fingerprint(certificate: &str) -> Result<String> {
 }
 
 #[derive(Default)]
-pub(crate) struct Cache(Mutex<VecDeque<(Instant, DiscoveredPeer)>>);
+pub(crate) struct Cache {
+    entries: Mutex<VecDeque<(Instant, DiscoveredPeer)>>,
+    changed: watch::Sender<()>,
+}
 
 impl Cache {
+    pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
     // Only a valid probe warrants a reply. An announce can add a hint, never
     // change a paired address. Keep distinct NICs even for the same device.
     pub(crate) fn receive(&self, local: &str, source: SocketAddr, bytes: &[u8]) -> bool {
@@ -113,7 +120,7 @@ impl Cache {
             }) if device_id != local => {
                 let address = SocketAddr::new(source.ip(), port);
                 let fingerprint = fingerprint.to_ascii_lowercase();
-                let mut entries = self.0.lock().unwrap();
+                let mut entries = self.entries.lock().unwrap();
                 entries.retain(|(_, e)| {
                     e.device_id != device_id || e.address != address || e.fingerprint != fingerprint
                 });
@@ -128,6 +135,8 @@ impl Cache {
                     },
                 ));
                 entries.truncate(MAX_ENTRIES);
+                drop(entries);
+                let _ = self.changed.send(());
             }
             _ => {}
         }
@@ -135,12 +144,20 @@ impl Cache {
     }
 
     fn recent(&self) -> Vec<DiscoveredPeer> {
-        let mut entries = self.0.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap();
         entries.retain(|(seen, _)| seen.elapsed() < TTL);
         entries.iter().map(|(_, e)| e.clone()).collect()
     }
 
     pub(crate) fn devices(&self, peers: &HashMap<String, identity::Peer>) -> Vec<DiscoveredPeer> {
+        self.devices_with_links(peers, &lan::local_links())
+    }
+
+    fn devices_with_links(
+        &self,
+        peers: &HashMap<String, identity::Peer>,
+        links: &[lan::LocalLink],
+    ) -> Vec<DiscoveredPeer> {
         let mut devices = self.recent();
         for entry in &mut devices {
             entry.paired = peers
@@ -148,21 +165,36 @@ impl Cache {
                 .and_then(|peer| short_fingerprint(&peer.certificate).ok())
                 .is_some_and(|fp| fp == entry.fingerprint);
         }
-        // Prefer matching pins over conflicting hints, then most recent.
-        devices.sort_by_key(|entry| !entry.paired);
+        // Stable sorts keep the newest hint first within each tier.
+        devices.sort_by_key(|entry| {
+            (
+                !entry.paired,
+                lan::address_tier_with_links(entry.address.ip(), links),
+            )
+        });
         let mut seen = HashSet::new();
         devices.retain(|entry| seen.insert(entry.device_id.clone()));
         devices
     }
 
     pub(crate) fn addresses(&self, peer: &identity::Peer) -> Result<Vec<SocketAddr>> {
+        self.addresses_with_links(peer, &lan::local_links())
+    }
+
+    pub(crate) fn addresses_with_links(
+        &self,
+        peer: &identity::Peer,
+        links: &[lan::LocalLink],
+    ) -> Result<Vec<SocketAddr>> {
         let fingerprint = short_fingerprint(&peer.certificate)?;
-        Ok(self
+        let mut addresses: Vec<_> = self
             .recent()
             .into_iter()
             .filter(|entry| entry.device_id == peer.device_id && entry.fingerprint == fingerprint)
             .map(|entry| entry.address)
-            .collect())
+            .collect();
+        addresses.sort_by_key(|address| lan::address_tier_with_links(address.ip(), links));
+        Ok(addresses)
     }
 }
 
@@ -324,7 +356,7 @@ pub(crate) async fn listen(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{json, Value};
 
@@ -338,6 +370,77 @@ mod tests {
             port: 42424,
             fingerprint: "0123456789abcdef".into(),
         }
+    }
+
+    pub(crate) fn test_peer() -> identity::Peer {
+        identity::Peer {
+            device_id: REMOTE.into(),
+            name: "desktop".into(),
+            address: "192.168.8.66:42424".into(),
+            certificate: "AQID".into(),
+        }
+    }
+
+    pub(crate) fn announce_at(cache: &Cache, peer: &identity::Peer, addr: SocketAddr) {
+        let bytes = Message::Announce {
+            magic: MAGIC.into(),
+            device_id: peer.device_id.clone(),
+            name: peer.name.clone(),
+            port: addr.port(),
+            fingerprint: short_fingerprint(&peer.certificate).unwrap(),
+        }
+        .encode()
+        .unwrap();
+        cache.receive("local", addr, &bytes);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn later_tunnel_reply_does_not_hide_a_direct_link() -> Result<()> {
+        let cache = Cache::default();
+        let links = lan::tests::test_links();
+        let peer = test_peer();
+        let peers = HashMap::from([(peer.device_id.clone(), peer.clone())]);
+        let [older, direct, routed, vpn, local] = [
+            "192.168.1.10",
+            "192.168.1.254",
+            "10.10.10.1",
+            "192.168.8.66",
+            "127.0.0.1",
+        ]
+        .map(|ip| SocketAddr::from((ip.parse::<Ipv4Addr>().unwrap(), 42424)));
+        for addr in [older, direct, routed, vpn, local] {
+            announce_at(&cache, &peer, addr);
+            tokio::time::advance(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            cache.addresses_with_links(&peer, &links)?,
+            [direct, older, routed, vpn, local]
+        );
+        for pins in [&HashMap::new(), &peers] {
+            let devices = cache.devices_with_links(pins, &links);
+            assert_eq!(devices.len(), 1);
+            assert_eq!(devices[0].address, direct);
+            assert_eq!(devices[0].paired, !pins.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn matching_pin_outranks_an_untrusted_direct_link() {
+        let cache = Cache::default();
+        let peer = test_peer();
+        let vpn = peer.address.parse().unwrap();
+        announce_at(&cache, &peer, vpn);
+        cache.receive(
+            "local",
+            "192.168.1.254:42425".parse().unwrap(),
+            &announce().encode().unwrap(),
+        );
+        let peers = HashMap::from([(peer.device_id.clone(), peer)]);
+        let devices = cache.devices_with_links(&peers, &lan::tests::test_links());
+        assert_eq!(devices.len(), 1);
+        assert!(devices[0].paired);
+        assert_eq!(devices[0].address, vpn);
     }
 
     #[test]
