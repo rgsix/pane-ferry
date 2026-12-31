@@ -1370,32 +1370,37 @@ fn takeover_switches_on_one_quic_stream_and_yields_across_reconnect() -> Result<
     };
     event("connected", "takeover", None)?;
     let packets = tone()?;
-    source.audio_packet(1, &packets[0]);
-    handle.set_audio_mode(AudioMode::Listen)?;
-    source.audio_mode("listen");
-    source.audio_state("listen", None);
-    event("mode_changed", "listen", None)?;
-    source.audio_packet(2, &packets[1]);
-    handle.set_audio_mode(AudioMode::Takeover)?;
-    source.audio_mode("takeover");
-    source.audio_state("takeover", None);
-    event("mode_changed", "takeover", None)?;
-    source.audio_packet(3, &packets[2]);
-    // Compare the continuous decoder output across both transitions, including
-    // any frames still queued when the state event was processed.
+    // An ACK returns transport credit before playout. The callback
+    // clock skips expired frames if the worker stalls during a mode change.
+    // Wait for each rendered frame and keep one reference decoder throughout.
     let mut decoder = paneferry_audio::Decoder::new()?;
     let mut reference = Vec::new();
-    for (i, packet) in packets.iter().take(3).enumerate() {
-        decoder.decode(i as u64 + 1, packet, false, &mut reference)?;
+    let start = std::time::Instant::now();
+    let mut check_frame = |sequence: u64, packet: &[u8]| -> Result<()> {
+        source.audio_packet_at(sequence, start.elapsed().as_millis() as u64, packet);
+        decoder.decode(sequence, packet, false, &mut reference)?;
         let pcm = frames.recv_timeout(WAIT)?;
         assert_eq!(pcm.len(), 1920);
         for (sample, bytes) in reference.iter().zip(pcm.as_chunks::<2>().0) {
             assert_eq!(
                 i16::from_le_bytes(*bytes),
-                (sample * 32768.0).round() as i16
+                (sample * 32768.0).round() as i16,
+                "audio frame {sequence}"
             );
         }
-    }
+        Ok(())
+    };
+    check_frame(1, &packets[0])?;
+    handle.set_audio_mode(AudioMode::Listen)?;
+    source.audio_mode("listen");
+    source.audio_state("listen", None);
+    event("mode_changed", "listen", None)?;
+    check_frame(2, &packets[1])?;
+    handle.set_audio_mode(AudioMode::Takeover)?;
+    source.audio_mode("takeover");
+    source.audio_state("takeover", None);
+    event("mode_changed", "takeover", None)?;
+    check_frame(3, &packets[2])?;
     // A late confirmation of the first tap must not overwrite the second
     // intent if the connection then drops.
     handle.set_audio_mode(AudioMode::Listen)?;
