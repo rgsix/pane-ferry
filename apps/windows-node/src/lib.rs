@@ -619,7 +619,7 @@ impl Client {
                         .find(|(_, s)| s.target.id == target.id);
                     windows.push(json!({
                         "id":target.id,"window_id":windows.len()+1,"name":target.name,"title":g.title,
-                        "icon_png":target.icon_png.take(),"minimized":g.minimized,
+                        "icon_png":target.icon_png.take(),"minimized":g.minimized,"focused":g.focused,
                         "width":g.width,"height":g.height,
                         "controlled":existing.is_some_and(|(_,s)|s.controller.is_some()),
                         "session_id":existing.map(|(id,_)|id),"application_key":target.application_key,
@@ -1366,6 +1366,7 @@ mod geometry_tests {
                 height: 480,
                 visible: true,
                 minimized: false,
+                focused: false,
             })
         }
         fn attach(&mut self, _: &Target, _: u32) -> Result<()> {

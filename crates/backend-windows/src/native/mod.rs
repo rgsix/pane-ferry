@@ -303,6 +303,10 @@ fn window_dimensions(target: &Target) -> Result<(u32, u32, bool)> {
     Ok((width, height, iconic))
 }
 
+fn window_focused(target: &Target, visible: bool) -> bool {
+    visible && target.monitor.is_none() && unsafe { GetForegroundWindow() == hwnd(target) }
+}
+
 fn window_geometry(target: &Target) -> Result<Geometry> {
     validate(target)?;
     if target.monitor.is_some() {
@@ -314,10 +318,12 @@ fn window_geometry(target: &Target) -> Result<Geometry> {
             height,
             visible: true,
             minimized: false,
+            focused: false,
         });
     }
     let (width, height, iconic) = window_dimensions(target)?;
     let shown = unsafe { IsWindowVisible(hwnd(target)).as_bool() };
+    let visible = shown && !iconic;
     let current = title(hwnd(target));
     Ok(Geometry {
         content_revision: 0,
@@ -328,8 +334,9 @@ fn window_geometry(target: &Target) -> Result<Geometry> {
         },
         width,
         height,
-        visible: shown && !iconic,
+        visible,
         minimized: shown && iconic,
+        focused: window_focused(target, visible),
     })
 }
 

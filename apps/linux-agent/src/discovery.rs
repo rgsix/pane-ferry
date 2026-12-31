@@ -261,6 +261,7 @@ pub struct RunningWindow {
     pub title: String,
     pub name: String,
     pub minimized: bool,
+    pub focused: bool,
     pub icon_png: Option<String>,
 }
 /// An application preference survives process/window recreation. Window IDs
@@ -293,7 +294,8 @@ impl RunningWindow {
     }
     pub fn public(&self, controlled: bool, session_id: Option<String>) -> Value {
         json!({"id":self.id,"app_id":self.app_id,"window_id":self.window_id,"name":self.name,"title":self.title,
-            "icon_png":self.icon_png,"minimized":self.minimized,"controlled":controlled,"session_id":session_id,
+            "icon_png":self.icon_png,"minimized":self.minimized,"focused":self.focused,
+            "controlled":controlled,"session_id":session_id,
             "application_scene":false,"auto_connectable":true,
             "application_key":application_key(self.app_id.as_deref(), &self.identity.executable)})
     }
@@ -347,6 +349,7 @@ pub fn running(
                 title: window.title,
                 name,
                 minimized: window.minimized,
+                focused: window.focused,
                 icon_png,
             };
             values.insert(id, value);

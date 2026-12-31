@@ -173,6 +173,11 @@ try:
         windows = {value['title']: value for value in listed['windows']}
         assert set(windows) == set(before), (windows, 'WM status', wm.poll(), wm_log.read_text())
         assert all(value['icon_png'] for value in windows.values()), windows
+        active = subprocess.check_output(['xprop', '-root', '_NET_ACTIVE_WINDOW'], env=env, text=True)
+        xid = active.split()[-1]
+        active_id = int(xid, 16) if xid.startswith('0x') else None
+        for value in windows.values():
+            assert value['focused'] == (value['window_id'] == active_id and not value['minimized']), value
         assert json.loads(state.read_text()) == before, 'listing changed window geometry or text'
         again = {value['title']: value['id'] for value in peer.request('window.list')['windows']}
         assert again == {title:value['id'] for title,value in windows.items()}, 'unstable running IDs'

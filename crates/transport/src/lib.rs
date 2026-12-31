@@ -41,6 +41,9 @@ pub struct DesktopWindowInfo {
     pub title: String,
     pub icon_png: Option<String>,
     pub minimized: bool,
+    /// Focus on the publishing desktop, when reported by the publisher.
+    #[serde(default)]
+    pub focused: bool,
     pub controlled: bool,
     #[serde(default)]
     pub session_id: Option<String>,
@@ -1033,14 +1036,16 @@ mod unified_transport_tests {
         let value = json!({"id":"window-1","window_id":1,"name":"Editor","title":"Document",
             "icon_png":null,"minimized":false,"controlled":false});
         let window: DesktopWindowInfo = serde_json::from_value(value.clone()).unwrap();
+        assert!(!window.focused);
         assert!(!window.auto_connectable);
         assert!(window.application_key.is_none());
         let window: DesktopWindowInfo = serde_json::from_value(json!({
-            "application_key":"desktop-editor","auto_connectable":true,
+            "application_key":"desktop-editor","auto_connectable":true,"focused":true,
             "id":value["id"],"window_id":1,"name":"Editor","title":"Document",
             "icon_png":null,"minimized":false,"controlled":false
         }))
         .unwrap();
+        assert!(window.focused);
         assert!(window.auto_connectable);
         assert_eq!(window.application_key.as_deref(), Some("desktop-editor"));
     }

@@ -269,6 +269,7 @@ export default class PaneFerry extends Extension {
             capture_size: [monitor.width, monitor.height],
             max_width: monitor.width - (buffer.width - frame.width), max_height: monitor.height - (buffer.height - frame.height),
             parent_id: parent?.get_stable_sequence() ?? null, minimized: w.minimized,
+            focused: !w.minimized && global.display.focus_window === w,
             scale: w.get_compositor_private()?.get_resource_scale() ?? 1};
     }
     scope(root, composed = false) {

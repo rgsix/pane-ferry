@@ -285,6 +285,7 @@ impl WindowSystem for Fixture {
             },
             visible: !minimized && !hidden,
             minimized,
+            focused: t.id == "win-fixture" && !minimized,
         })
     }
     fn restore_for_attach(&mut self, t: &Target) -> Result<()> {
@@ -728,6 +729,8 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
     let list = read(&mut rd, "window.list").await;
     assert_eq!(list["windows"][0]["id"], "win-fixture");
     assert_eq!(list["windows"][0]["icon_png"], WINDOW_ICON);
+    assert_eq!(list["windows"][0]["focused"], true);
+    assert_eq!(list["windows"][1]["focused"], false);
     assert_eq!(list["windows"][1].get("icon_png"), Some(&Value::Null));
     // Exercise the same transport decoder used by the Mac takeover planner.
     let windows = paneferry_transport::desktop_windows(&paneferry_transport::Target {
@@ -742,6 +745,8 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
     assert_eq!(windows.windows[0].icon_png.as_deref(), Some(WINDOW_ICON));
     assert_eq!(windows.windows[1].icon_png, None);
     assert!(windows.windows[0].auto_connectable);
+    assert!(windows.windows[0].focused);
+    assert!(!windows.windows[1].focused);
     assert_eq!(
         windows.windows[1].application_key,
         windows.windows[0].application_key

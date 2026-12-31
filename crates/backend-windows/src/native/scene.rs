@@ -330,6 +330,7 @@ impl Scene {
         Ok(self.current_geometry())
     }
     pub fn current_geometry(&self) -> Geometry {
+        let visible = !self.layout.surfaces.is_empty();
         Geometry {
             content_revision: self.revision,
             title: if self.anchor.monitor.is_some() {
@@ -339,9 +340,10 @@ impl Scene {
             },
             width: self.layout.width,
             height: self.layout.height,
-            visible: !self.layout.surfaces.is_empty(),
+            visible,
+            focused: window_focused(&self.anchor, visible),
             minimized: self.anchor.monitor.is_none()
-                && self.layout.surfaces.is_empty()
+                && !visible
                 && unsafe {
                     IsWindowVisible(hwnd(&self.anchor)).as_bool()
                         && IsIconic(hwnd(&self.anchor)).as_bool()

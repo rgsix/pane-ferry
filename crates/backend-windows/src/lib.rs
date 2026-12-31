@@ -81,6 +81,8 @@ pub struct Geometry {
     pub visible: bool,
     #[serde(default)]
     pub minimized: bool,
+    #[serde(default)]
+    pub focused: bool,
 }
 
 pub struct VideoFrame {

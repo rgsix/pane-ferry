@@ -17,6 +17,7 @@ pub struct DesktopWindow {
     pub title: String,
     pub class: String,
     pub minimized: bool,
+    pub focused: bool,
     pub icon_png: Option<Vec<u8>>,
 }
 
@@ -29,6 +30,15 @@ pub fn desktop_windows(display: u16, authority: &Path) -> Result<Vec<DesktopWind
     let atom =
         |name: &str| -> Result<u32> { Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom) };
     let list = atom("_NET_CLIENT_LIST")?;
+    // Focus is optional, including on Xwayland without a compositor bridge.
+    let active = atom("_NET_ACTIVE_WINDOW").ok().and_then(|property| {
+        conn.get_property(false, root, property, AtomEnum::WINDOW, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?
+            .value32()?
+            .next()
+    });
     let title_atom = atom("_NET_WM_NAME")?;
     let utf8 = atom("UTF8_STRING")?;
     let icon_atom = atom("_NET_WM_ICON")?;
@@ -103,6 +113,7 @@ pub fn desktop_windows(display: u16, authority: &Path) -> Result<Vec<DesktopWind
                 .get_property(false, id, icon_atom, AtomEnum::CARDINAL, 0, 262_144)?
                 .reply()?;
             let icon: Vec<_> = icon.value32().into_iter().flatten().collect();
+            let minimized = attrs.map_state != MapState::VIEWABLE;
             Ok(Some(DesktopWindow {
                 window_id: id,
                 process_id: pid,
@@ -116,7 +127,8 @@ pub fn desktop_windows(display: u16, authority: &Path) -> Result<Vec<DesktopWind
                     .filter(|ch| !ch.is_control())
                     .take(128)
                     .collect(),
-                minimized: attrs.map_state != MapState::VIEWABLE,
+                minimized,
+                focused: active == Some(id) && !minimized,
                 icon_png: icon_png(&icon),
             }))
         })();

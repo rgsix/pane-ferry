@@ -126,10 +126,11 @@ struct WindowListEntry {
     var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
     var hasTitle: Bool { !trimmedTitle.isEmpty }
 
-    @MainActor func publicValue(icons: AppIconCache) -> [String: Any] {
+    @MainActor func publicValue(icons: AppIconCache, focusedWindowID: CGWindowID? = nil) -> [String: Any] {
         ["id":id, "window_id":windowID, "app_id":app.id, "name":app.name, "title":String(title.prefix(512)),
          "width":Int(size.width.rounded()), "height":Int(size.height.rounded()),
          "icon_png":icons.png(for:app.url) ?? NSNull(), "minimized":!isOnScreen,
+         "focused":isOnScreen && windowID == focusedWindowID,
          "controlled":controlled, "session_id":sessionID ?? NSNull()]
     }
 }
@@ -180,6 +181,17 @@ func matchAXWindowIndex(
 final class AXWindowSnapshot {
     private let trusted = AXIsProcessTrusted()
     private var candidatesByPID = [pid_t: [AXWindowCandidate]]()
+
+    // Only the frontmost application's exact AX window ID establishes focus.
+    @MainActor func focusedWindowID() -> CGWindowID? {
+        guard trusted, let frontmost = NSWorkspace.shared.frontmostApplication else { return nil }
+        let app = AXUIElementCreateApplication(frontmost.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return axWindowID(value as! AXUIElement)
+    }
 
     func isOpenable(pid: pid_t, windowID: UInt32, frame: CGRect, title: String?) -> Bool {
         guard trusted else { return true }

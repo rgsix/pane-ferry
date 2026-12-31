@@ -884,10 +884,15 @@ private final class IsolationDisplay: ExtensionDisplay {
         for order in [list, Array(list.reversed())] {
             let entries = filterDisplayableWindows(order)
             precondition(entries.map(\.windowID) == [8, 10, 9, 11, 3])
-            let value = entries[3].publicValue(icons: AppIconCache { _ in nil })
+            let icons = AppIconCache { _ in nil }
+            precondition(entries[0].publicValue(icons: icons)["focused"] as? Bool == false)
+            precondition(entries[0].publicValue(icons: icons, focusedWindowID: 8)["focused"] as? Bool == true)
+            precondition(entries[1].publicValue(icons: icons, focusedWindowID: 8)["focused"] as? Bool == false)
+            let value = entries[3].publicValue(icons: icons, focusedWindowID: 11)
             precondition(value["app_id"] as? String == "Copy" && value["session_id"] as? String == "session")
             precondition(value["width"] as? Int == 334 && value["height"] as? Int == 220)
             precondition(value["minimized"] as? Bool == true)
+            precondition(value["focused"] as? Bool == false)
         }
         // Off-screen unopenable splash windows and off-screen duplicates of on-screen
         // titles are dropped when they have no active session; real unique minimized

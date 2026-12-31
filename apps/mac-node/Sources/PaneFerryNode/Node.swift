@@ -568,7 +568,8 @@ final class Client {
             let listedIDs = Set(listed.map(\.id))
             publisher.listedWindows = Dictionary(uniqueKeysWithValues:
                 targets.filter { listedIDs.contains($0.id) }.map { ($0.id, $0) })
-            let windows = listed.map { $0.publicValue(icons:icons) }
+            let focusedWindowID = axSnapshot.focusedWindowID()
+            let windows = listed.map { $0.publicValue(icons:icons, focusedWindowID:focusedWindowID) }
             client.wire.send(["type":"window.list","windows":windows,"unavailable_reason":NSNull()])
         case "desktop.list":
             let monitors = try desktopMonitors().map(\.publicValue)

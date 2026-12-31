@@ -51,6 +51,7 @@ function fixture(native = false, VirtualOutput, ClickCopy) {
     const ShellBridge = vm.runInNewContext(source + '\nPaneFerry;', {
         Extension: class {}, Gio, GLib, BridgeTimers, St, LocalPointer: class {destroy() {}}, TextInput: class {destroy() {}},
         Meta: {WindowClientType: {WAYLAND: 1, X11: 2}, WindowType: types},
+        Shell: {WindowTracker: {get_default: () => ({get_window_app: () => null})}},
         Clutter: {PickMode: {REACTIVE: 1}}, TextEncoder,
         Main: main, global: {get_window_actors: () => windows.map(meta_window => ({meta_window})), display, stage},
         windowKind, preservesPopupFocus, VirtualOutput, ClickCopy, applicationOutputSize: [4352, 2432], console,
@@ -68,6 +69,21 @@ function fixture(native = false, VirtualOutput, ClickCopy) {
         return {promise, replies};
     }
     return {bridge, lease, root, main, display, stage, activations, windows, call, timers, reads};
+}
+{
+    const {bridge, root, display, call, activations} = fixture(true);
+    delete bridge.describe; // Exercise the real inventory metadata.
+    display.get_monitor_geometry = root.get_work_area_current_monitor;
+    root.get_buffer_rect = root.get_frame_rect;
+    root.get_wm_class = root.get_title = () => 'Preview';
+    for (const [focus, minimized, expected] of [[null, false, false], [root, false, true], [root, true, false]]) {
+        display.focus_window = focus;
+        root.minimized = minimized;
+        const request = call('list');
+        await request.promise;
+        assert.equal(request.replies[0].result[0].focused, expected);
+    }
+    assert.equal(activations.length, 0);
 }
 for (const native of [false, true]) {
     const f = fixture(native);

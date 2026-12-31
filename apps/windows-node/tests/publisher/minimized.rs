@@ -3,11 +3,12 @@ use paneferry_platform::storage;
 use paneferry_windows::State;
 
 #[test]
-fn legacy_geometry_defaults_to_not_minimized() -> Result<()> {
+fn legacy_geometry_defaults_to_not_minimized_or_focused() -> Result<()> {
     let geometry: Geometry = serde_json::from_value(json!({
         "title":"old", "width":800, "height":600, "visible":false
     }))?;
     assert!(!geometry.minimized);
+    assert!(!geometry.focused);
     Ok(())
 }
 
@@ -40,6 +41,7 @@ async fn list_is_read_only_and_desktop_attach_and_resume_restore_before_capture(
             let entry = &list["windows"][0];
             assert_eq!(entry["id"], "win-fixture");
             assert_eq!(entry["minimized"], true);
+            assert_eq!(entry["focused"], false);
             assert_eq!(entry["width"], 1000);
             assert_eq!(entry["height"], 760);
             assert!(host.lock().unwrap().minimized);

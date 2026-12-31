@@ -52,6 +52,8 @@ pub struct Info {
     pub max_height: u32,
     pub parent_id: Option<u32>,
     pub minimized: bool,
+    #[serde(default)]
+    pub focused: bool,
     pub scale: f64,
 }
 impl Info {
@@ -177,6 +179,7 @@ impl Target {
         json!({"id":self.id(), "app_id":self.catalog_id, "window_id":self.info.window_id,
             "name":self.info.name,"title":self.info.title,"icon_png":self.icon,
             "minimized":self.info.minimized,"controlled":controlled,"session_id":session,
+            "focused":self.info.focused && !self.info.minimized,
             "application_scene":self.info.bridge_version >= 4,
             "auto_connectable":!self.info.is_popup(),
             "application_key":crate::discovery::application_key(self.catalog_id.as_deref(), &self.identity.executable)})
@@ -1808,14 +1811,41 @@ mod tests {
             None
         );
     }
-    #[test]
-    fn validates_frame_offsets_without_overflow_or_clipping() {
-        let info: Info = serde_json::from_value(json!({
+    fn window_info() -> Value {
+        json!({
             "id":"42", "window_id":1, "pid":123, "app_id":"fixture.desktop", "name":"Fixture", "title":"Fixture",
             "native":true, "x":10, "y":20, "width":700, "height":450,
             "buffer_x":-16, "buffer_y":-6, "buffer_width":752, "buffer_height":502,
             "max_width":1548, "max_height":848, "parent_id":null, "minimized":false, "scale":2.0
-        })).unwrap();
+        })
+    }
+    #[test]
+    fn inventory_focus_is_optional_and_never_set_for_minimized_windows() {
+        let mut value = window_info();
+        value["window_kind"] = json!("window");
+        for version in [17, 18] {
+            value["bridge_version"] = json!(version);
+            let legacy: Info = serde_json::from_value(value.clone()).unwrap();
+            assert!(!legacy.focused);
+        }
+        value["focused"] = json!(true);
+        let mut target = Target {
+            info: serde_json::from_value(value).unwrap(),
+            identity: ProcessIdentity {
+                pid: 123,
+                started: 1,
+                executable: "/bin/fixture".into(),
+            },
+            catalog_id: None,
+            icon: None,
+        };
+        assert_eq!(target.public(false, None)["focused"], true);
+        target.info.minimized = true;
+        assert_eq!(target.public(false, None)["focused"], false);
+    }
+    #[test]
+    fn validates_frame_offsets_without_overflow_or_clipping() {
+        let info: Info = serde_json::from_value(window_info()).unwrap();
         assert!(info.validate().is_ok());
         let mut popup = info.clone();
         popup.bridge_version = 3;
