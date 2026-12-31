@@ -342,11 +342,19 @@ impl Service {
         let Ok(snapshot) = transport::desktop_windows(&target).await else {
             return;
         };
+        self.record_launch_inventory(&endpoint.peer_id, peer, snapshot);
+    }
+    fn record_launch_inventory(
+        &self,
+        peer_id: &str,
+        peer: &Peer,
+        snapshot: transport::DesktopWindows,
+    ) {
         if snapshot.unavailable_reason.is_none() {
             let mut data = peer.data.lock_recover();
-            // A second app may already have windows opened since the last poll.
-            // Record them before it joins, preserving pending work for the first.
-            let current = self.rules_for(&endpoint.peer_id, &data, true);
+            // Record existing windows and focus before the new app joins.
+            // Only already connected apps can contribute pending work here.
+            let current = self.rules_for(peer_id, &data, true);
             data.planner
                 .observe(&snapshot.windows, &current, peer.now());
             data.windows = snapshot.windows;
@@ -891,6 +899,78 @@ mod tests {
             },
         }
     }
+    fn window(id: &str, key: &str) -> DesktopWindowInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "window_id": 1, "application_key": key, "auto_connectable": true,
+            "name": key, "title": "test", "minimized": false, "controlled": false
+        }))
+        .unwrap()
+    }
+    #[test]
+    fn manual_launch_records_existing_focus_before_adding_the_new_app_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = Service::load(dir.path().join("settings.json")).unwrap();
+        let id = "device";
+        for already_armed in [false, true] {
+            let p = peer();
+            let mut preview = window("preview", "feishu");
+            if already_armed {
+                register_application(&p, "browser", "browser");
+                let mut data = p.data.lock().unwrap();
+                data.connected.insert("browser".into());
+                data.planner.baseline(std::slice::from_ref(&preview));
+            }
+            let intent = p.manual("request", "feishu");
+            preview.focused = true;
+            let mut windows = vec![preview, window("browser-new", "browser")];
+            service.record_launch_inventory(
+                id,
+                &p,
+                transport::DesktopWindows {
+                    windows: windows.clone(),
+                    concurrent_window: false,
+                    unavailable_reason: None,
+                },
+            );
+            // A failed read must not look like loss of focus or an unmap.
+            service.record_launch_inventory(
+                id,
+                &p,
+                transport::DesktopWindows {
+                    windows: vec![],
+                    concurrent_window: false,
+                    unavailable_reason: Some("desktop_unavailable".into()),
+                },
+            );
+            register_application(&p, "main", "feishu");
+            intent.resolve();
+            drop(intent);
+            let mut data = p.data.lock().unwrap();
+            data.connected.insert("main".into());
+            let rules = service.rules_for(id, &data, true);
+            let planner = &mut data.planner;
+            let now = p.now();
+            planner.observe(&windows, &rules, now);
+            if already_armed {
+                let (w, _) = planner
+                    .candidate(&windows, &rules, std::iter::empty(), now)
+                    .unwrap();
+                assert_eq!(w.id, "browser-new");
+                planner.finish(&w.id, false, now);
+            }
+            assert!(planner
+                .candidate(&windows, &rules, std::iter::empty(), now)
+                .is_none());
+            windows[0].focused = false;
+            planner.observe(&windows, &rules, now + 1);
+            windows[0].focused = true;
+            planner.observe(&windows, &rules, now + 2);
+            let (w, _) = planner
+                .candidate(&windows, &rules, std::iter::empty(), now + 2)
+                .unwrap();
+            assert_eq!(w.id, "preview");
+        }
+    }
     #[test]
     fn default_only_polls_with_a_host_and_follows_new_windows_of_connected_apps_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -899,14 +979,7 @@ mod tests {
         let p = peer();
         assert!(service.status(id).follow_same_app);
         assert!(service.configured_for(id, "feishu"));
-        let window = |id: &str, key: &str| -> DesktopWindowInfo {
-            serde_json::from_value(serde_json::json!({
-                "id": id, "window_id": 1, "application_key": key, "auto_connectable": true,
-                "name": key, "title": "test", "minimized": false, "controlled": false
-            }))
-            .unwrap()
-        };
-        let windows = [
+        let mut windows = [
             window("old", "feishu"),
             window("other", "browser"),
             window("preview", "feishu"),
@@ -926,6 +999,7 @@ mod tests {
         let main = register_application(&p, "main", "feishu");
         intent.resolve();
         drop(intent);
+        windows[2].focused = true;
         {
             let mut data = p.data.lock().unwrap();
             assert!(service.poll_revision(id, &mut data).is_some());
@@ -946,11 +1020,23 @@ mod tests {
         {
             let mut data = p.data.lock().unwrap();
             let rules = service.rules_for(id, &data, true);
-            data.planner.observe(&windows, &rules, 10_000);
+            // Even if polling paused until the cooldown expired, the same
+            // focused preview must stay closed until it loses and regains focus.
+            let now = p.now() + policy::CLOSE_COOLDOWN_MS;
+            data.planner.observe(&windows, &rules, now);
             assert!(data
                 .planner
-                .candidate(&windows, &rules, std::iter::empty(), 10_000)
+                .candidate(&windows, &rules, std::iter::empty(), now)
                 .is_none());
+            windows[2].focused = false;
+            data.planner.observe(&windows, &rules, now + 1);
+            windows[2].focused = true;
+            data.planner.observe(&windows, &rules, now + 2);
+            let (candidate, _) = data
+                .planner
+                .candidate(&windows, &rules, std::iter::empty(), now + 2)
+                .unwrap();
+            assert_eq!(candidate.id, "preview");
         }
         p.closed("main", 42, main);
         assert!(service

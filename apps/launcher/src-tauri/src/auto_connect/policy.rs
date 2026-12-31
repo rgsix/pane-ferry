@@ -67,6 +67,8 @@ struct Pending {
 pub struct Planner {
     pub armed: bool,
     seen: HashSet<String>,
+    focused_last: HashSet<String>,
+    missing_scans: HashMap<String, u8>,
     pending: HashMap<String, Pending>,
     closed: HashMap<String, u64>,
     closed_sessions: HashMap<String, u64>,
@@ -87,9 +89,9 @@ impl Planner {
         if enabled {
             // A new explicit takeover is a new request to import every window,
             // including receivers closed during an earlier takeover. Repeated
-            // enabled ticks return above, so closing a receiver still suppresses
-            // it for the remainder of the current takeover.
+            // enabled ticks must not reset the close cooldown or dismissals.
             self.dismissed.clear();
+            self.missing_scans.clear();
             self.closed.clear();
             self.closed_sessions.clear();
             self.armed = true;
@@ -101,15 +103,27 @@ impl Planner {
     pub fn disarm(&mut self) {
         self.armed = false;
         self.seen.clear();
+        self.focused_last.clear();
+        self.missing_scans.clear();
         self.pending.clear();
         // Preserve recent dismissals across a rapid disconnect/reconnect.
     }
     pub fn baseline(&mut self, windows: &[DesktopWindowInfo]) {
         self.seen = windows.iter().map(|w| w.id.clone()).collect();
+        self.record_focus(windows);
+        self.missing_scans.clear();
         self.pending.clear();
         self.armed = true;
     }
+    fn record_focus(&mut self, windows: &[DesktopWindowInfo]) {
+        self.focused_last = windows
+            .iter()
+            .filter(|w| w.focused)
+            .map(|w| w.id.clone())
+            .collect();
+    }
     pub fn dismiss(&mut self, windows: &[String], session: &str, now: u64) {
+        // Closing a receiver does not take focus away from its remote window.
         for id in windows {
             self.pending.remove(id);
             self.seen.insert(id.clone());
@@ -119,6 +133,31 @@ impl Planner {
         self.closed_sessions
             .insert(session.into(), now + CLOSE_COOLDOWN_MS);
     }
+    fn in_cooldown(&self, window: &DesktopWindowInfo) -> bool {
+        self.closed.contains_key(&window.id)
+            || window
+                .session_id
+                .as_ref()
+                .is_some_and(|s| self.closed_sessions.contains_key(s))
+    }
+    fn forget_missing(&mut self, present: &HashSet<&str>) {
+        // A single incomplete inventory must not turn a known ID into a new
+        // window. A dismissal can outlive the baseline that first saw it.
+        for id in self.seen.union(&self.dismissed) {
+            if !present.contains(id.as_str()) {
+                *self.missing_scans.entry(id.clone()).or_default() += 1;
+            }
+        }
+        self.missing_scans.retain(|id, scans| {
+            if *scans < 2 {
+                return !present.contains(id.as_str());
+            }
+            self.seen.remove(id);
+            self.dismissed.remove(id);
+            self.focused_last.remove(id);
+            false
+        });
+    }
     pub fn observe(&mut self, windows: &[DesktopWindowInfo], rules: &[Rule], now: u64) {
         self.closed.retain(|_, until| *until > now);
         self.closed_sessions.retain(|_, until| *until > now);
@@ -126,41 +165,36 @@ impl Planner {
             self.baseline(windows);
             return;
         }
+        let present: HashSet<_> = windows.iter().map(|w| w.id.as_str()).collect();
+        self.forget_missing(&present);
+        self.pending.retain(|id, _| present.contains(id.as_str()));
         for window in windows {
             let fresh = self.seen.insert(window.id.clone());
-            let dismissed = self.dismissed.contains(&window.id)
-                || self.closed.contains_key(&window.id)
-                || window
-                    .session_id
-                    .as_ref()
-                    .is_some_and(|s| self.closed_sessions.contains_key(s));
-            if window.controlled || dismissed {
+            let blocked = window.controlled || self.in_cooldown(window);
+            let activated = !blocked
+                && window.focused
+                && !window.minimized
+                && !self.focused_last.contains(&window.id);
+            if blocked || (!activated && self.dismissed.contains(&window.id)) {
                 self.pending.remove(&window.id);
-            } else if (fresh || self.import_existing)
+            } else if (fresh || self.import_existing || activated)
                 && (!window.minimized || self.takeover)
                 && rules.iter().any(|r| r.matches(window))
             {
-                self.pending.insert(
-                    window.id.clone(),
-                    Pending {
+                self.dismissed.remove(&window.id);
+                // Refocusing a pending window must preserve its idempotent retry.
+                self.pending
+                    .entry(window.id.clone())
+                    .or_insert_with(|| Pending {
                         request_id: uuid::Uuid::new_v4().to_string(),
                         retry_at: now,
                         background: self.import_existing,
-                    },
-                );
+                    });
             }
         }
+        // Consume even blocked transitions so cooldown expiry cannot replay one.
+        self.record_focus(windows);
         self.import_existing = false;
-        // Keep seen identities through incomplete inventories and transient
-        // reconnects. Disappearing and reappearing is not itself a new window.
-        // A fresh baseline at the bound avoids unbounded lifetime accumulation.
-        if self.seen.len() > 8192 {
-            self.dismissed
-                .retain(|id| windows.iter().any(|w| &w.id == id));
-            self.baseline(windows);
-        }
-        self.pending
-            .retain(|id, _| windows.iter().any(|w| w.id == *id));
     }
     pub fn candidate(
         &self,
@@ -176,10 +210,7 @@ impl Planner {
                 || w.controlled
                 || w.minimized && !self.takeover
                 || self.dismissed.contains(&w.id)
-                || self.closed.contains_key(&w.id)
-                || w.session_id
-                    .as_ref()
-                    .is_some_and(|s| self.closed_sessions.contains_key(s))
+                || self.in_cooldown(w)
                 || manual.contains(&w.id)
                 || w.app_id.as_ref().is_some_and(|id| manual.contains(id))
                 || w.session_id.as_ref().is_some_and(|id| manual.contains(id))
@@ -232,6 +263,147 @@ mod tests {
         now: u64,
     ) -> Option<(DesktopWindowInfo, String)> {
         p.candidate(w, r, std::iter::empty(), now)
+    }
+    #[test]
+    fn existing_preview_requires_a_new_focus_transition_after_baseline() {
+        let rules = [Rule::same_app("feishu")];
+        for initially_focused in [false, true] {
+            let mut p = Planner::default();
+            let mut preview = window("preview", "feishu");
+            preview.focused = initially_focused;
+            p.observe(from_ref(&preview), &rules, 0);
+            p.observe(from_ref(&preview), &rules, 1);
+            assert!(next(&p, from_ref(&preview), &rules, 1).is_none());
+
+            preview.focused = false;
+            p.observe(from_ref(&preview), &rules, 2);
+            preview.focused = true;
+            p.observe(from_ref(&preview), &rules, 3);
+            let (candidate, _) = next(&p, from_ref(&preview), &rules, 3).unwrap();
+            assert_eq!(candidate.id, preview.id);
+            assert!(!p.background(&preview.id));
+            p.finish(&preview.id, false, 3);
+            p.observe(from_ref(&preview), &rules, 4);
+            assert!(next(&p, from_ref(&preview), &rules, 4).is_none());
+        }
+    }
+    #[test]
+    fn closing_a_focused_preview_waits_for_refocus_even_after_cooldown() {
+        let mut p = Planner::default();
+        let rules = [Rule::same_app("feishu")];
+        let mut preview = window("preview", "feishu");
+        preview.session_id = Some("session".into());
+        preview.focused = true;
+        preview.controlled = true;
+        p.baseline(from_ref(&preview));
+        p.dismiss(from_ref(&preview.id), "session", 0);
+        preview.controlled = false;
+        for now in [1, CLOSE_COOLDOWN_MS, 10_000] {
+            p.observe(from_ref(&preview), &rules, now);
+            assert!(next(&p, from_ref(&preview), &rules, now).is_none());
+        }
+        preview.focused = false;
+        p.observe(from_ref(&preview), &rules, 11_000);
+        preview.focused = true;
+        p.observe(from_ref(&preview), &rules, 12_000);
+        assert!(next(&p, from_ref(&preview), &rules, 12_000).is_some());
+        assert!(!p.dismissed.contains(&preview.id));
+    }
+    #[test]
+    fn a_focus_transition_during_window_or_session_cooldown_is_not_deferred() {
+        let rules = [Rule::same_app("feishu")];
+        for (id, session) in [("preview", "new-session"), ("other", "session")] {
+            let mut p = Planner::default();
+            let mut preview = window(id, "feishu");
+            preview.session_id = Some(session.into());
+            p.baseline(from_ref(&preview));
+            p.dismiss(&["preview".into()], "session", 0);
+            preview.focused = true;
+            for now in [CLOSE_COOLDOWN_MS - 1, CLOSE_COOLDOWN_MS] {
+                p.observe(from_ref(&preview), &rules, now);
+                assert!(next(&p, from_ref(&preview), &rules, now).is_none());
+            }
+            preview.focused = false;
+            p.observe(from_ref(&preview), &rules, 6_000);
+            preview.focused = true;
+            p.observe(from_ref(&preview), &rules, 7_000);
+            assert!(next(&p, from_ref(&preview), &rules, 7_000).is_some());
+        }
+    }
+    #[test]
+    fn remapping_the_same_id_requires_two_consecutive_missing_inventories() {
+        let rules = [Rule::same_app("feishu")];
+        let windows = [window("preview", "feishu")];
+        for dismissed in [false, true] {
+            let mut p = Planner::default();
+            p.baseline(&windows);
+            if dismissed {
+                p.dismiss(from_ref(&windows[0].id), "session", 0);
+            }
+            // Legacy publishers can report a remap without any focus data.
+            for now in [6_000, 8_000] {
+                p.observe(&[], &rules, now);
+                p.observe(&windows, &rules, now + 1_000);
+                assert!(next(&p, &windows, &rules, now + 1_000).is_none());
+                assert!(p.seen.contains("preview"));
+                assert_eq!(p.dismissed.contains("preview"), dismissed);
+            }
+            p.observe(&[], &rules, 10_000);
+            p.observe(&[], &rules, 11_000);
+            assert!(!p.seen.contains("preview"));
+            assert!(!p.dismissed.contains("preview"));
+            assert!(p.missing_scans.is_empty());
+            p.observe(&windows, &rules, 12_000);
+            assert!(next(&p, &windows, &rules, 12_000).is_some());
+        }
+    }
+    #[test]
+    fn disarming_resets_missing_counts_but_remaps_still_respect_close_cooldown() {
+        let mut p = Planner::default();
+        let mut preview = window("preview", "feishu");
+        let rules = [Rule::same_app("feishu")];
+        p.baseline(from_ref(&preview));
+        p.dismiss(from_ref(&preview.id), "session", 0);
+        p.observe(&[], &rules, 1);
+        p.disarm();
+        assert!(p.missing_scans.is_empty());
+        p.observe(&[], &rules, 2); // New baseline, only the dismissal persists.
+        p.observe(&[], &rules, 3);
+        assert!(p.dismissed.contains(&preview.id));
+        p.observe(&[], &rules, 4);
+        assert!(!p.dismissed.contains(&preview.id));
+        preview.focused = true;
+        for now in [5, CLOSE_COOLDOWN_MS] {
+            p.observe(from_ref(&preview), &rules, now);
+            assert!(next(&p, from_ref(&preview), &rules, now).is_none());
+        }
+    }
+    #[test]
+    fn focus_cannot_bypass_window_eligibility_or_clear_an_unmatched_dismissal() {
+        let mut p = Planner::default();
+        let rules = [Rule::same_app("feishu")];
+        let mut windows = [
+            window("controlled", "feishu"),
+            window("minimized", "feishu"),
+            window("popup", "feishu"),
+            window("other", "browser"),
+        ];
+        p.baseline(&windows);
+        p.dismiss(from_ref(&windows[3].id), "session", 0);
+        windows[0].controlled = true;
+        windows[1].minimized = true;
+        windows[2].auto_connectable = false;
+        for w in &mut windows {
+            w.focused = true;
+        }
+        p.observe(&windows, &rules, 6_000);
+        assert!(p.dismissed.contains("other"));
+        assert!(p.pending.is_empty());
+        windows[0].controlled = false;
+        windows[1].minimized = false;
+        windows[2].auto_connectable = true;
+        p.observe(&windows, &[all()], 7_000);
+        assert!(next(&p, &windows, &[all()], 7_000).is_none());
     }
     #[test]
     fn same_app_binds_only_the_owner_key_and_obeys_the_existing_window_boundary() {
@@ -348,10 +520,12 @@ mod tests {
     fn retry_keeps_request_id_and_legacy_popups_minimized_windows_are_not_opened() {
         let mut p = Planner::default();
         p.baseline(&[]);
-        let w = window("new", "chooser");
+        let mut w = window("new", "chooser");
         p.observe(from_ref(&w), &[all()], 0);
         let (_, first) = next(&p, from_ref(&w), &[all()], 0).unwrap();
         p.finish(&w.id, true, 0);
+        w.focused = true;
+        p.observe(from_ref(&w), &[all()], 1);
         assert!(next(&p, from_ref(&w), &[all()], 4999).is_none());
         assert_eq!(next(&p, &[w], &[all()], 5000).unwrap().1, first);
         let mut unsupported = window("tooltip", "editor");
