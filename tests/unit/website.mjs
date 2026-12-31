@@ -79,7 +79,11 @@ for (const route of [...routes, '404.html']) {
       assert.equal(version, tag);
       assert.ok(name === 'SHA256SUMS' || name.includes(app.softwareVersion), name);
     }
-    assert.equal(downloads.match(/<code>[a-f\d]{64}<\/code>/g)?.length, 4);
+    const filenames = packages.map(([, , name]) => name).filter(name => name !== 'SHA256SUMS');
+    const checksums = [...downloads.matchAll(/<code>(paneferry[^<]+)<\/code>\s*<code>([a-f\d]{64})<\/code>/g)];
+    assert.equal(new Set(filenames).size, 5);
+    assert.deepEqual(checksums.map(([, name]) => name).sort(), filenames.sort());
+    assert.equal(new Set(checksums.map(([, , hash]) => hash)).size, 5);
   }
 }
 

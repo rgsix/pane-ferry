@@ -86,7 +86,7 @@
       <div class="wrap">
         <nav class="crumb" aria-label="面包屑"><a href="../">首页</a><span aria-hidden="true">/</span><span aria-current="page">常见问题</span></nav>
         <h1>常见问题</h1>
-        <p>这里按 v0.2.0 正式版整理。第一次连接设备，可以从<a href="../guide/">快速开始</a>逐步操作。</p>
+        <p>这里按 v0.3.0 正式版整理。第一次连接设备，可以从<a href="../guide/">快速开始</a>逐步操作。</p>
       </div>
     </div>
     <div class="wrap document">
@@ -101,7 +101,7 @@
           <h2>网络与配对</h2>
           <details>
             <summary>能通过公网连接家里的电脑吗？</summary>
-            <p>窗渡 v0.2.0 面向可互访的局域网，使用原生 QUIC，默认端口为 UDP 42424（局域网发现使用 UDP 42425）。它不提供公网穿透服务，也不会自动修改防火墙。</p>
+            <p>窗渡 v0.3.0 面向可互访的局域网，使用原生 QUIC，默认端口为 UDP 42424（局域网发现使用 UDP 42425）。它不提供公网穿透服务，也不会自动修改防火墙。</p>
           </details>
           <details>
             <summary>邀请还在有效期内，为什么仍然配对失败？</summary>
@@ -128,33 +128,33 @@
           </details>
           <details>
             <summary>原桌面和独立运行有什么区别？</summary>
-            <p>原桌面模式优先接入已有窗口，也可以在原桌面启动应用。两端操作同一个窗口，本机前台操作优先。Ubuntu 的「独立运行」会在单独的虚拟桌面中启动或恢复受支持的应用，便于两人分别工作。</p>
+            <p>原桌面模式优先接入已有窗口，也可以在原桌面启动应用。两端操作同一个窗口，本机前台操作优先。Ubuntu 的「独立运行」在单独的虚拟桌面中启动或恢复受支持的应用。Mac 和 Windows 的「双人并发隔离屏」可把远端窗口移到另一块虚拟屏，仍共用本机账户和系统剪贴板。</p>
           </details>
         </section>
         <section id="media">
           <h2>文件、画面与声音</h2>
           <details>
             <summary>文件保存在哪里？剪贴板会自动同步吗？</summary>
-            <p>文件保存在运行应用的电脑上。跨设备剪贴板只在主动复制或粘贴时传输。Mac 与 Ubuntu 的 X11 / XWayland 窗口支持双向复制文本、截图、文件和文件夹，Windows 窗口使用远端剪贴板。<a href="https://github.com/rgsix/pane-ferry/blob/v0.2.0/docs/clipboard.md">查看格式与大小限制</a></p>
+            <p>文件保存在运行应用的电脑上。跨设备剪贴板只在主动复制或粘贴时传输。Mac 与 Ubuntu 的 X11 / XWayland 窗口支持双向复制文本、截图、文件和文件夹，Windows 窗口使用远端剪贴板。<a href="https://github.com/rgsix/pane-ferry/blob/v0.3.0/docs/clipboard.md">查看格式与大小限制</a></p>
           </details>
           <details>
             <summary>可以连接整个桌面吗？</summary>
-            <p>可以。可在「整桌面」选择物理显示器，连接 Ubuntu GNOME / Wayland、Windows 或 macOS 已登录的桌面。调整接收窗口只改变本机画面大小。<a href="https://github.com/rgsix/pane-ferry/blob/v0.2.0/docs/desktop-mode.md">整桌面使用说明</a></p>
+            <p>可以。可在「整桌面」选择物理显示器，连接 Ubuntu GNOME / Wayland、Windows 或 macOS 已登录的桌面。调整接收窗口只改变本机画面大小。<a href="https://github.com/rgsix/pane-ferry/blob/v0.3.0/docs/desktop-mode.md">整桌面使用说明</a></p>
           </details>
           <details>
             <summary>为什么连接后没有声音？</summary>
-            <p>系统声音默认关闭。接收 Windows 或 Ubuntu 的系统播放声音时，在「设备管理」开启「接收这台设备的系统声音」。声音开关独立于应用窗口，关掉画面后要停止收听，请关闭此开关。<a href="https://github.com/rgsix/pane-ferry/blob/v0.2.0/docs/system-audio.md">系统声音说明</a></p>
+            <p>系统声音默认关闭。在桌面端的「设备管理」打开「接收这台设备的系统声音」，在 Android 上打开「电脑声音」。Mac、Windows 和 Ubuntu 都可提供声音，Mac 和 Ubuntu 还支持接管并暂时静音。关掉画面后仍可收听。要停止收听，请关闭声音开关。Android 应用切到后台时也会停止收听。<a href="https://github.com/rgsix/pane-ferry/blob/v0.3.0/docs/system-audio.md">系统声音说明</a></p>
           </details>
         </section>
         <section id="license">
           <h2>下载与许可</h2>
           <details>
             <summary>如何升级到新版本？</summary>
-            <p>先保存独立会话中的工作，断开接收窗口并退出旧启动器。下载与原安装方式一致的软件包，核对 SHA-256 后再升级。<a href="../download/">选择安装包</a></p>
+            <p>v0.3.0 起，桌面端和 Android 支持手动检查更新并校验 SHA-256。旧版本请从下载页选择对应的安装包并核对校验值。桌面端升级前请保存工作、断开接收窗口并退出旧启动器。<a href="../download/">选择安装包</a></p>
           </details>
           <details>
             <summary>窗渡可以用于商业项目吗？</summary>
-            <p>窗渡 PaneFerry 采用 <a href="https://github.com/rgsix/pane-ferry/blob/v0.2.0/LICENSE">PolyForm Noncommercial 1.0.0</a> 源码可用许可证。请核对原文中有关许可用途、个人用途和非商业机构的条款。超出许可范围的商业用途须事先取得单独书面授权。可通过<a href="https://github.com/rgsix/pane-ferry">项目仓库</a>联系维护者。</p>
+            <p>窗渡 PaneFerry 采用 <a href="https://github.com/rgsix/pane-ferry/blob/v0.3.0/LICENSE">PolyForm Noncommercial 1.0.0</a> 源码可用许可证。请核对原文中有关许可用途、个人用途和非商业机构的条款。超出许可范围的商业用途须事先取得单独书面授权。可通过<a href="https://github.com/rgsix/pane-ferry">项目仓库</a>联系维护者。</p>
           </details>
         </section>
         <div class="continuation">
@@ -178,7 +178,7 @@
         </nav>
       </div>
       <div class="fine">
-        <span>在 <a href="https://github.com/rgsix/pane-ferry/blob/v0.2.0/LICENSE">PolyForm Noncommercial 1.0.0</a> 许可范围内免费使用。</span>
+        <span>在 <a href="https://github.com/rgsix/pane-ferry/blob/v0.3.0/LICENSE">PolyForm Noncommercial 1.0.0</a> 许可范围内免费使用。</span>
         <div><a href="../llms.txt">项目概要</a><a href="../sitemap.xml">站点地图</a></div>
       </div>
     </div>
