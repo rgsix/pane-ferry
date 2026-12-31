@@ -641,7 +641,32 @@ fn serve() -> Result<()> {
         runtime: dir,
     }));
     eprintln!("paneferry-agent listening on private user socket");
-    while wait_for_connection(&listener, &stop)? {
+    let result = accept_clients(&listener, &stop, &state);
+    STOP.store(true, Ordering::SeqCst);
+    wayland::stop_inventory();
+    result?;
+    takeover.set_sharing(false);
+    {
+        let mut st = state.lock().unwrap();
+        for session in st.sessions.values() {
+            let mut s = session.lock().unwrap();
+            s.restore_windows();
+            for mut c in s.children.drain(..).rev() {
+                stop_child(&mut c);
+            }
+        }
+        st.sessions.clear();
+    }
+    fs::remove_file(sock)?;
+    Ok(())
+}
+
+fn accept_clients(
+    listener: &UnixListener,
+    stop: &UnixStream,
+    state: &Arc<Mutex<State>>,
+) -> Result<()> {
+    while wait_for_connection(listener, stop)? {
         match listener.accept() {
             Ok((s, _)) => {
                 // Leave discovery/control slots available when all 16 video
@@ -675,20 +700,6 @@ fn serve() -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    STOP.store(true, Ordering::SeqCst);
-    takeover.set_sharing(false);
-    {
-        let mut st = state.lock().unwrap();
-        for session in st.sessions.values() {
-            let mut s = session.lock().unwrap();
-            s.restore_windows();
-            for mut c in s.children.drain(..).rev() {
-                stop_child(&mut c);
-            }
-        }
-        st.sessions.clear();
-    }
-    fs::remove_file(sock)?;
     Ok(())
 }
 

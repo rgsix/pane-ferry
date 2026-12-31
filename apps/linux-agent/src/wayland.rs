@@ -17,7 +17,7 @@ use std::{
     io::{BufReader, Write},
     os::{fd::OwnedFd, unix::net::UnixStream},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -236,6 +236,13 @@ impl Rpc {
         }
         Ok(answer["result"].clone())
     }
+    fn list(&mut self) -> Result<Vec<Info>> {
+        let windows: Vec<Info> = serde_json::from_value(self.call(json!({"op":"list"}))?)?;
+        if windows.len() > 128 {
+            bail!("wayland_bridge_failed")
+        }
+        Ok(windows)
+    }
 }
 impl Drop for Rpc {
     fn drop(&mut self) {
@@ -277,21 +284,48 @@ impl ApplicationDiscovery {
         }
     }
     pub fn inventory(&mut self, apps: &[crate::discovery::DesktopApp]) -> Result<Vec<Target>> {
-        Ok(list_windows(self.rpc()?, apps)?
+        Ok(list_targets(self.rpc()?.list()?, apps)
             .into_iter()
             .filter(|target| target.info.native)
             .collect())
     }
 }
-pub fn compositor_inventory(apps: &[crate::discovery::DesktopApp]) -> Result<Vec<Target>> {
-    list_windows(&mut Rpc::new()?, apps)
+
+// Only list requests may share a D-Bus name. Launches and compositor leases
+// each keep their own Rpc, with lifetimes independent of this helper.
+static LIST_RPC: Mutex<Option<Rpc>> = Mutex::new(None);
+
+pub fn stop_inventory() {
+    // Statics are not dropped at exit. Close the socket and reap the helper.
+    LIST_RPC.lock().unwrap().take();
 }
-fn list_windows(rpc: &mut Rpc, apps: &[crate::discovery::DesktopApp]) -> Result<Vec<Target>> {
-    let value = rpc.call(json!({"op":"list"}))?;
-    let windows: Vec<Info> = serde_json::from_value(value)?;
-    if windows.len() > 128 {
-        bail!("wayland_bridge_failed")
+
+fn cached_list(cache: &mut Option<Rpc>, spawn: impl FnOnce() -> Result<Rpc>) -> Result<Vec<Info>> {
+    if let Some(rpc) = cache {
+        if let Ok(windows) = rpc.list() {
+            return Ok(windows);
+        }
+        // Never reuse a possibly desynchronized socket, even if respawn fails.
+        *cache = None;
     }
+    let mut rpc = spawn()?;
+    let windows = rpc.list()?;
+    *cache = Some(rpc);
+    Ok(windows)
+}
+
+pub fn compositor_inventory(apps: &[crate::discovery::DesktopApp]) -> Result<Vec<Target>> {
+    let windows = {
+        let mut cache = LIST_RPC.lock().unwrap();
+        if crate::STOP.load(Ordering::SeqCst) {
+            bail!("agent stopping")
+        }
+        cached_list(&mut cache, Rpc::new)?
+    };
+    Ok(list_targets(windows, apps))
+}
+
+fn list_targets(windows: Vec<Info>, apps: &[crate::discovery::DesktopApp]) -> Vec<Target> {
     let windows = windows.into_iter().filter(|info| info.validate().is_ok());
     let mut result = Vec::new();
     for (mut info, identity, app) in
@@ -307,7 +341,7 @@ fn list_windows(rpc: &mut Rpc, apps: &[crate::discovery::DesktopApp]) -> Result<
             icon: app.and_then(|a| a.icon_png.clone()),
         });
     }
-    Ok(result)
+    result
 }
 /// A compositor XID alone is insufficient: pair it with the OS-pinned X11
 /// process and the current graphical display before granting scene capture.
@@ -1689,6 +1723,66 @@ impl paneferry_backend_x11::DesktopGeometry for X11Geometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn list_fixture(
+        answers: &'static [&str],
+    ) -> Result<(Rpc, std::thread::JoinHandle<Result<()>>)> {
+        let (client, server) = UnixStream::pair()?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        server.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let fixture = std::thread::spawn(move || -> Result<()> {
+            let mut wire = BufReader::new(server);
+            for answer in answers {
+                let line = read_line_limit(&mut wire, 4096)?.context("missing request")?;
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&line)?,
+                    json!({"op":"list"})
+                );
+                if answer.is_empty() {
+                    wire.get_mut().shutdown(std::net::Shutdown::Write)?;
+                } else {
+                    writeln!(wire.get_mut(), "{answer}")?;
+                }
+            }
+            assert!(read_line_limit(&mut wire, 4096)?.is_none());
+            Ok(())
+        });
+        Ok((
+            Rpc {
+                child: Command::new("sleep").arg("3").spawn()?,
+                wire: BufReader::new(client),
+            },
+            fixture,
+        ))
+    }
+
+    #[test]
+    fn list_helper_reuses_only_healthy_connections_and_retries_cached_failure_once() -> Result<()> {
+        const OK: &str = r#"{"result":[]}"#;
+        const ERROR: &str = r#"{"error":"wayland_bridge_unavailable"}"#;
+        let mut cache = None;
+        let (first, first_wire) = list_fixture(&[OK, OK, ""])?;
+        cached_list(&mut cache, || Ok(first))?;
+        cached_list(&mut cache, || panic!("unnecessary respawn"))?;
+        let (second, second_wire) = list_fixture(&[OK, ERROR])?;
+        cached_list(&mut cache, || Ok(second))?;
+        first_wire.join().unwrap()?;
+
+        let (failed, failed_wire) = list_fixture(&[ERROR])?;
+        let result = cached_list(&mut cache, || Ok(failed));
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "wayland_bridge_unavailable"
+        );
+        assert!(cache.is_none());
+        second_wire.join().unwrap()?;
+        failed_wire.join().unwrap()?;
+        let (last, last_wire) = list_fixture(&[OK])?;
+        cached_list(&mut cache, || Ok(last))?;
+        drop(cache);
+        last_wire.join().unwrap()
+    }
+
     #[test]
     fn launch_and_repeated_inventory_share_the_same_helper() -> Result<()> {
         let (client, server) = UnixStream::pair()?;
