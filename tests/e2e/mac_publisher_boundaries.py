@@ -14,8 +14,12 @@ def probe_opus():
     # Reuse the independent decoder built by the Rust audio tests. A standalone
     # probe can also use a local Homebrew installation. No publisher dependency.
     target = Path(os.environ.get('CARGO_TARGET_DIR', root / 'target')).resolve()
-    builds = sorted(target.glob('debug/build/opusic-sys-*/out'),
-                    key=lambda path: path.stat().st_mtime, reverse=True)
+    # Cargo can put the build hash beside the package name or one level below it.
+    build = target / 'debug/build'
+    builds = sorted(
+        [*build.glob('opusic-sys-*/out'), *build.glob('opusic-sys/*/out')],
+        key=lambda path: path.stat().st_mtime, reverse=True,
+    )
     for prefix in [*builds, Path('/opt/homebrew/opt/opus'), Path('/usr/local/opt/opus')]:
         header, library = prefix / 'include/opus/opus.h', prefix / 'lib/libopus.a'
         if header.is_file() and library.is_file():
