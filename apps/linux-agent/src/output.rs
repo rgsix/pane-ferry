@@ -1,5 +1,5 @@
 //! Bounded H.264 output worker: a slow reader must not stall input.
-use crate::video_qos::VideoQos;
+use crate::video_qos::{EncodePermit, VideoQos};
 use anyhow::{bail, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 #[cfg(test)]
@@ -28,13 +28,13 @@ enum Pending {
     KeyFrame(u32),
     Message(Value, String),
     Frame(Window, Arc<crate::video::Frame>, String),
-    Encoded(worker::Encoded),
+    Encoded(worker::Encoded, EncodePermit),
     EncoderFailed { window: u32, generation: u64 },
 }
 impl Pending {
     fn encoded_bytes(&self) -> usize {
         match self {
-            Self::Encoded(packet) => packet.payload.len(),
+            Self::Encoded(packet, _) => packet.payload.len(),
             _ => 0,
         }
     }
@@ -364,13 +364,15 @@ fn write_loop(
                 })?;
                 continue;
             }
-            Pending::Encoded(mut encoded) => {
+            Pending::Encoded(mut encoded, permit) => {
                 // Metadata/destroy can overtake an encoder. A fresh generation
                 // restarts with IDR; its predecessor can never appear afterward.
                 if suspended || generations.get(&encoded.window) != Some(&encoded.generation) {
                     continue;
                 }
-                if let Some(id) = qos.lock().unwrap().sent(Instant::now()) {
+                let mut state = qos.lock().unwrap();
+                drop(permit);
+                if let Some(id) = state.sent(Instant::now()) {
                     encoded.value["frame_id"] = json!(id);
                 }
                 payload = Some(encoded.payload);
@@ -425,15 +427,18 @@ mod tests {
         let output = Output::new(writer)?;
         let payload = b"\0\n\xff{\0PFB";
         let encoded = || {
-            Pending::Encoded(worker::Encoded {
-                window: 7,
-                generation: 1,
-                session: "fixture".into(),
-                value: json!({"type":"frame","codec":"h264","window_id":7,"geometry_revision":1,
+            Pending::Encoded(
+                worker::Encoded {
+                    window: 7,
+                    generation: 1,
+                    session: "fixture".into(),
+                    value: json!({"type":"frame","codec":"h264","window_id":7,"geometry_revision":1,
                 "width":32,"height":24,"encoded_width":32,"encoded_height":24,"stream_id":4,
                 "key_frame":true,"color":"420"}),
-                payload: payload.to_vec(),
-            })
+                    payload: payload.to_vec(),
+                },
+                output.qos.lock().unwrap().reserve_encode().unwrap(),
+            )
         };
         let mut queue = Queue::default();
         queue.push(encoded())?;
@@ -603,7 +608,7 @@ mod tests {
         output.enable_video(60, true).unwrap();
         output.message(json!({"type":"barrier"}), "").unwrap();
         read();
-        for _ in 0..6 {
+        for _ in 0..3 {
             output.qos.lock().unwrap().sent(Instant::now());
         }
         output.push(frame(1)).unwrap();
@@ -617,7 +622,7 @@ mod tests {
             vec![7],
             "an already damage-acknowledged static source needs recapture"
         );
-        output.video_feedback(6);
+        output.video_feedback(3);
         output.push(frame(1)).unwrap();
         assert_eq!(read()["type"], "frame");
         assert_eq!(count.load(Ordering::Relaxed), 1);

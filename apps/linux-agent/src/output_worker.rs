@@ -434,12 +434,20 @@ impl Pool {
                         }
                         Work::Refine => {
                             let now = Instant::now();
-                            if !qos.lock().unwrap().can_refine(now) {
+                            let permit = {
+                                let mut state = qos.lock().unwrap();
+                                if state.can_refine(now) {
+                                    state.reserve_encode()
+                                } else {
+                                    None
+                                }
+                            };
+                            let Some(permit) = permit else {
                                 codec.defer_refinement(now);
                                 continue;
-                            }
+                            };
                             match codec.refine(now) {
-                                Ok(Some(encoded)) => Pending::Encoded(encoded),
+                                Ok(Some(encoded)) => Pending::Encoded(encoded, permit),
                                 Ok(None) => continue,
                                 Err(_) => {
                                     eprintln!("PF_VIDEO refinement_failed");
@@ -448,24 +456,31 @@ impl Pool {
                             }
                         }
                         Work::Frame(mut job) => {
-                            if !qos.lock().unwrap().can_encode() {
+                            let permit = {
+                                let mut state = qos.lock().unwrap();
+                                job.bitrate_percent = state.bitrate_percent();
+                                state.reserve_encode()
+                            };
+                            let Some(permit) = permit else {
                                 let _ = output
                                     .0
                                     .lock()
                                     .unwrap()
                                     .request_refresh(job.window.window_id);
                                 continue;
-                            }
-                            job.bitrate_percent = qos.lock().unwrap().bitrate_percent();
+                            };
                             let result = codec.encode(&job);
                             match result {
-                                Ok(Some((value, payload))) => Pending::Encoded(Encoded {
-                                    window: job.window.window_id,
-                                    generation: job.generation,
-                                    value,
-                                    payload,
-                                    session: job.session,
-                                }),
+                                Ok(Some((value, payload))) => Pending::Encoded(
+                                    Encoded {
+                                        window: job.window.window_id,
+                                        generation: job.generation,
+                                        value,
+                                        payload,
+                                        session: job.session,
+                                    },
+                                    permit,
+                                ),
                                 Ok(None) => continue,
                                 Err(_) => {
                                     // Backend errors may contain paths or application data.

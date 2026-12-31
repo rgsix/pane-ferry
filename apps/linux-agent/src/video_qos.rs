@@ -1,14 +1,29 @@
-//! Per-controller video pacing. Feedback is an acknowledgement of a frame
-//! actually presented by the client, so it includes encoding and queue delay.
+//! Per-controller pacing. Cumulative feedback includes transport, receiver
+//! queueing and decode, even for pictures superseded before presentation.
 use paneferry_protocol::{VideoActivity, DEFAULT_VIDEO_FPS};
 use std::{
     collections::VecDeque,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
 const MIN_FPS: u8 = 15;
+const MIN_BITRATE_PERCENT: u8 = 50;
+const MAX_IN_FLIGHT: usize = 3;
 const HISTORY: usize = 24;
 const MAX_PENDING: usize = 128;
+
+// Both encoder workers share the same budget. Keep a slot until the writer
+// records the sent ID, or return it on deduplication, failure or retirement.
+pub struct EncodePermit(Arc<AtomicUsize>);
+impl Drop for EncodePermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub struct VideoQos {
     cap: u8,
@@ -17,6 +32,7 @@ pub struct VideoQos {
     feedback: bool,
     next_id: u64,
     pending: VecDeque<(u64, Instant)>,
+    encoding: Arc<AtomicUsize>,
     delays: VecDeque<Duration>,
     good: u8,
     bad: u8,
@@ -34,6 +50,7 @@ impl VideoQos {
             feedback: false,
             next_id: 1,
             pending: VecDeque::new(),
+            encoding: Arc::default(),
             delays: VecDeque::new(),
             good: 0,
             bad: 0,
@@ -70,12 +87,20 @@ impl VideoQos {
         self.bitrate_percent
     }
     pub fn can_encode(&self) -> bool {
-        !self.feedback || self.pending.len() < 6
+        !self.feedback || self.pending.len() + self.encoding.load(Ordering::Relaxed) < MAX_IN_FLIGHT
+    }
+    pub fn reserve_encode(&mut self) -> Option<EncodePermit> {
+        if !self.can_encode() {
+            return None;
+        }
+        self.encoding.fetch_add(1, Ordering::Relaxed);
+        Some(EncodePermit(self.encoding.clone()))
     }
     pub fn can_refine(&self, now: Instant) -> bool {
         self.activity == VideoActivity::Foreground
             && (!self.feedback
                 || (self.pending.is_empty()
+                    && self.encoding.load(Ordering::Relaxed) == 0
                     && now.saturating_duration_since(self.last_feedback) < Duration::from_secs(1)))
     }
     pub fn set_activity(&mut self, activity: VideoActivity, now: Instant) {
@@ -119,6 +144,7 @@ impl VideoQos {
             return;
         };
         self.last_feedback = now;
+        let full = self.pending.len() >= MAX_IN_FLIGHT;
         let delay = now.saturating_duration_since(self.pending[position].1);
         for _ in 0..=position {
             self.pending.pop_front();
@@ -129,14 +155,18 @@ impl VideoQos {
         }
         let baseline = *self.delays.iter().min().unwrap_or(&delay);
         let excess = delay.saturating_sub(baseline);
-        if excess > Duration::from_millis(100) || self.pending.len() > 4 {
+        // A full flight is normal on a steady 30–60 Hz software stream.
+        // Require consecutive increases above this connection's latency floor.
+        if excess > Duration::from_millis(120) || (full && excess > Duration::from_millis(80)) {
             self.good = 0;
             self.bad = self.bad.saturating_add(1);
             if self.bad >= 2
                 && now.saturating_duration_since(self.last_change) >= Duration::from_millis(500)
             {
-                if self.bitrate_percent > 25 {
-                    self.bitrate_percent = (u16::from(self.bitrate_percent) * 3 / 4).max(25) as u8;
+                if self.bitrate_percent > MIN_BITRATE_PERCENT {
+                    self.bitrate_percent = (u16::from(self.bitrate_percent) * 3 / 4)
+                        .max(u16::from(MIN_BITRATE_PERCENT))
+                        as u8;
                 } else {
                     self.target = ((u16::from(self.target) * 3) / 4)
                         .max(u16::from(MIN_FPS.min(self.cap)))
@@ -145,17 +175,15 @@ impl VideoQos {
                 self.last_change = now;
                 self.bad = 0;
             }
-        } else if excess < Duration::from_millis(35) && self.pending.len() <= 2 {
+        } else if excess < Duration::from_millis(45) {
             self.bad = 0;
             self.good = self.good.saturating_add(1);
-            if self.good >= 4
-                && now.saturating_duration_since(self.last_change) >= Duration::from_millis(500)
+            if self.good >= 3
+                && (self.bitrate_percent < 100 || self.target < self.cap)
+                && now.saturating_duration_since(self.last_change) >= Duration::from_millis(300)
             {
-                if self.target < self.cap {
-                    self.target = self.target.saturating_add(5).min(self.cap);
-                } else {
-                    self.bitrate_percent = self.bitrate_percent.saturating_add(10).min(100);
-                }
+                self.bitrate_percent = self.bitrate_percent.saturating_add(20).min(100);
+                self.target = self.target.saturating_add(10).min(self.cap);
                 self.last_change = now;
                 self.good = 0;
             }
@@ -176,7 +204,7 @@ impl VideoQos {
             return;
         }
         self.target = (self.target / 2).max(MIN_FPS.min(self.cap));
-        self.bitrate_percent = (self.bitrate_percent / 2).max(25);
+        self.bitrate_percent = (self.bitrate_percent / 2).max(MIN_BITRATE_PERCENT);
         self.last_change = now;
         self.good = 0;
         self.bad = 0;
@@ -187,6 +215,70 @@ impl VideoQos {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn three_slots_cover_workers_and_sent_frames_until_cumulative_feedback() {
+        let start = Instant::now();
+        let mut qos = VideoQos::new(start);
+        qos.configure(60, true, start);
+        let first = qos.sent(start).unwrap();
+        let second = qos.sent(start).unwrap();
+        let encoding = qos.reserve_encode().unwrap();
+        assert!(!qos.can_encode());
+        assert!(qos.reserve_encode().is_none());
+        drop(encoding);
+        assert!(qos.can_encode(), "dedup or retirement releases the slot");
+        let third = qos.sent(start).unwrap();
+        assert!(!qos.can_encode());
+        qos.acknowledge(third + 1, start);
+        assert!(!qos.can_encode(), "unknown credits do not open the gate");
+        qos.acknowledge(second, start + Duration::from_millis(40));
+        qos.acknowledge(first, start + Duration::from_millis(41));
+        assert_eq!(qos.pending.len(), 1);
+        assert!(qos.can_encode());
+        qos.configure(60, false, start);
+        let legacy: Vec<_> = (0..6).map(|_| qos.reserve_encode().unwrap()).collect();
+        assert!(qos.can_encode());
+        drop(legacy);
+    }
+
+    #[test]
+    fn full_flight_needs_sustained_excess_delay_before_backoff() {
+        let start = Instant::now();
+        let mut qos = VideoQos::new(start);
+        qos.configure(60, true, start);
+        for (i, delay) in [45, 90, 125, 130, 60, 130, 130].into_iter().enumerate() {
+            let sent = start + Duration::from_millis(i as u64 * 200);
+            qos.sent(sent);
+            qos.sent(sent);
+            let id = qos.sent(sent).unwrap();
+            qos.acknowledge(id, sent + Duration::from_millis(delay));
+            assert_eq!(qos.bitrate_percent(), if i < 6 { 100 } else { 75 });
+            assert_eq!(qos.target(), 60);
+        }
+    }
+
+    #[test]
+    fn stalled_stream_restores_sharpness_and_cadence_in_three_clean_intervals() {
+        let start = Instant::now();
+        let mut qos = VideoQos::new(start);
+        qos.configure(60, true, start);
+        for _ in 0..3 {
+            qos.sent(start);
+        }
+        let resumed = start + Duration::from_secs(1);
+        qos.interval(resumed);
+        assert!(qos.can_encode());
+        assert_eq!((qos.bitrate_percent(), qos.target()), (50, 30));
+        for i in 1..=9 {
+            let now = resumed + Duration::from_millis(i * 100);
+            let id = qos.sent(now - Duration::from_millis(30)).unwrap();
+            qos.acknowledge(id, now);
+            let steps = (i / 3) as u8;
+            assert_eq!(qos.bitrate_percent(), (50 + 20 * steps).min(100));
+            assert_eq!(qos.target(), 30 + 10 * steps);
+        }
+    }
+
     #[test]
     fn idle_repair_requires_foreground_acknowledged_and_recent_progress() {
         let now = Instant::now();
@@ -268,6 +360,8 @@ mod tests {
         qos.sent(start + Duration::from_secs(2));
         qos.interval(start + Duration::from_secs(4));
         assert_eq!(qos.target(), MIN_FPS);
+        assert_eq!(qos.bitrate_percent(), 50);
+        assert!(qos.can_encode());
     }
 
     #[test]
