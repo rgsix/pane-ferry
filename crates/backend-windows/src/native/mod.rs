@@ -723,6 +723,12 @@ impl WindowSystem for Desktop {
         }));
         Ok(entries.into_iter().map(|(target, _)| target).collect())
     }
+    fn window_metadata(&mut self) -> Result<Vec<Target>> {
+        Ok(window_catalog()?
+            .into_iter()
+            .map(|(target, _)| target)
+            .collect())
+    }
     fn geometry(&mut self, target: &Target) -> Result<Geometry> {
         let _timing = crate::metrics::span("scene.geometry");
         if let Some(scene) = self.scene.as_mut().filter(|s| s.anchor.id == target.id) {

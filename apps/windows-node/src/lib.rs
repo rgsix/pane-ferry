@@ -599,10 +599,14 @@ impl Client {
                 };
                 self.send(write,json!({"type":"session.started","session_id":id,"backend":"native","display":0,"scale_factor":1,"mode":"desktop","monitor_id":monitor_id})).await?;
             }
-            Request::Windows => {
+            Request::Windows { include_icons } => {
                 self.shared()?;
                 self.retire_exited();
-                let targets = self.system.windows()?;
+                let targets = if include_icons {
+                    self.system.windows()?
+                } else {
+                    self.system.window_metadata()?
+                };
                 let mut windows = Vec::new();
                 let mut approved = HashMap::new();
                 for mut target in targets.into_iter().take(128) {
@@ -1050,7 +1054,7 @@ pub async fn client(
             "display.extension.source.v1","display.extension.resume.v1","display.extension.feedback.v1",
             "display.extension.mode.v1","display.extension.touch.v1",
             "desktop.list","desktop.start","node.info","input.key.logical","input.text.commit",
-            "clipboard.remote-only","window.list","session.list","session.resume",
+            "clipboard.remote-only","window.list",paneferry_protocol::WINDOW_LIST_LITE,"session.list","session.resume",
         ],
         "video_max_fps":paneferry_protocol::MAX_VIDEO_FPS
     });

@@ -752,6 +752,14 @@ async fn paired_receivers_single_window_input_disconnect_and_same_session_resume
         windows.windows[0].application_key
     );
     assert!(!windows.windows[1].auto_connectable);
+    let lite = paneferry_transport::desktop_windows_lite(&paneferry_transport::Target {
+        socket: route.clone(),
+    })
+    .await
+    .unwrap();
+    let mut expected = serde_json::to_value(&windows).unwrap();
+    expected["windows"][0]["icon_png"] = Value::Null;
+    assert_eq!(serde_json::to_value(&lite).unwrap(), expected);
     send(&mut wr,json!({"type":"app.launch","app_id":"not-approved","request_id":"bad","backend":"native","attach":false})).await;
     assert_eq!(read(&mut rd, "error").await["code"], "app_not_approved");
     let catalog = paneferry_transport::catalog(&paneferry_transport::Target {

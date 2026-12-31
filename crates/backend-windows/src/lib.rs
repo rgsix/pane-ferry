@@ -178,6 +178,14 @@ pub trait WindowSystem {
         anyhow::bail!("launch_mode_unavailable")
     }
     fn windows(&mut self) -> Result<Vec<Target>>;
+    /// Enumerate the same approved targets without resolving artwork.
+    fn window_metadata(&mut self) -> Result<Vec<Target>> {
+        let mut targets = self.windows()?;
+        for target in &mut targets {
+            target.icon_png = None;
+        }
+        Ok(targets)
+    }
     fn geometry(&mut self, target: &Target) -> Result<Geometry>;
     /// Only an authorized desktop attachment may restore into the foreground.
     fn restore_for_attach(&mut self, _target: &Target) -> Result<()> {

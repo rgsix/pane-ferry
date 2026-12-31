@@ -48,7 +48,10 @@ pub enum Request {
     #[serde(rename = "app.list")]
     Apps,
     #[serde(rename = "window.list")]
-    Windows,
+    Windows {
+        #[serde(default = "yes")]
+        include_icons: bool,
+    },
     #[serde(rename = "desktop.list")]
     Desktops,
     #[serde(rename = "desktop.start")]
@@ -301,6 +304,20 @@ impl Request {
 mod tests {
     use super::*;
     use paneferry_backend_windows::color::ColorMode;
+    #[test]
+    fn window_list_icons_are_optional_and_strict() {
+        use serde_json::json;
+        assert!(matches!(
+            parse(json!({"version":1,"type":"window.list"})).unwrap(),
+            Request::Windows {
+                include_icons: true
+            }
+        ));
+        for bad in [json!(null), json!(0), json!("false")] {
+            assert!(parse(json!({"version":1,"type":"window.list","include_icons":bad})).is_err());
+        }
+        assert!(parse(json!({"version":1,"type":"window.list","extra":1})).is_err());
+    }
     #[test]
     fn isolation_controls_and_mode_are_strict() {
         use serde_json::json;

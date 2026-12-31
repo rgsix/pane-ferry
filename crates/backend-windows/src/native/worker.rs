@@ -195,6 +195,9 @@ impl WindowSystem for PublishingDesktop {
     fn windows(&mut self) -> Result<Vec<Target>> {
         self.control.windows()
     }
+    fn window_metadata(&mut self) -> Result<Vec<Target>> {
+        self.control.window_metadata()
+    }
     fn geometry(&mut self, target: &Target) -> Result<Geometry> {
         if let Some(worker) = self.worker.as_ref().filter(|w| w.target.id == target.id) {
             // The window may have been minimized after the last frame was queued.
