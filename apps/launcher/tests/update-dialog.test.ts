@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createApp, nextTick, type App } from "vue";
+import { version as packageVersion } from "../package.json";
 import UpdateDialog from "../src/UpdateDialog.vue";
 
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
@@ -81,7 +82,7 @@ it("reads only local state at startup, on focus and while offline", async () => 
 it("shows the checking and current states, opens the release page and explicitly checks again", async () => {
   const result = Promise.withResolvers<typeof current>();
   await mount({ app_version: () => Promise.reject("unavailable"), check_for_updates: () => result.promise });
-  expect(document.body.textContent).toContain("正式版 0.2.0");
+  expect(document.body.textContent).toContain(`正式版 ${packageVersion}`);
   await click("检查更新");
   expect(panel()?.textContent).toContain("正在从 GitHub Releases 检查更新…");
   result.resolve(current);

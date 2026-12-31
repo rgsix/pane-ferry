@@ -21,7 +21,7 @@ internal fun Context.installedVersion(): String {
     } catch (_: PackageManager.NameNotFoundException) {
         null
     }
-    return version?.takeIf { it.isNotBlank() } ?: "0.2.0"
+    return version?.takeIf { it.isNotBlank() } ?: "0.3.0"
 }
 
 // Called only on an explicit install tap, immediately after the fresh on-disk check.

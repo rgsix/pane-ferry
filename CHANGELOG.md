@@ -1,5 +1,15 @@
 # 版本记录
 
+## v0.3.0 正式版（新年版）
+
+- Mac 和 Windows 支持双人并发隔离。Windows 可收发无线副屏，按需使用 Parsec VDD 创建虚拟屏，不占用物理副屏。Windows 和 Android 接收端支持 HiDPI、触控授权和锁定纯显。
+- Android 新增手机自适应、单指惯性滚动、底部导航和可拖动的操控手柄。Windows 和 Android 显示真实应用及窗口图标。修复 Windows 10 采集边框和最小化窗口隔离还原时的闪现。
+- Mac 新增系统声音共享，Android 新增收听。桌面和手机可设置默认声音模式，Mac 和 Linux 支持静音接管与本机收回。新增 5 ms Opus 协商、QUIC 音频数据报和 Android AAudio 播放。
+- 桌面启动器默认跟随同应用新窗口。改善 Mac 最新帧显示和 Ubuntu 显卡编码，优先在局域网直连，修改设备地址后断开旧连接。Ubuntu 随附 GNOME 扩展 v18。
+- 桌面端和 Android 支持手动检查 GitHub 正式版，下载后校验 SHA-256。后台不自动检查更新。
+
+[安装包及升级说明](docs/releases/v0.3.0.md)
+
 ## v0.2.0 — 2026-12-28（正式版）
 
 - 新增 Android 8.0 及以上 arm64-v8a 接收端。支持触控板和直触、双指缩放与滚动、横屏操作，也可作为 Mac 的只读无线副屏。

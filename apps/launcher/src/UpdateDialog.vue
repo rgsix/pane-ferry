@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { version as packageVersion } from "../package.json";
 
 type Kind = "zip" | "exe" | "msi" | "deb" | "tar.gz";
 type UpdateInfo = {
@@ -31,7 +32,7 @@ type DownloadStatus = {
 };
 type Action = "check_for_updates" | "download_update" | "cancel_update_download" | "open_downloaded_update" | "open_release_page";
 
-const appVersion = ref("0.2.0");
+const appVersion = ref(packageVersion);
 const dialog = ref<HTMLDialogElement>();
 const visible = ref(false);
 const info = ref<UpdateInfo>();

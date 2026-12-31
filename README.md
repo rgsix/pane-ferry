@@ -10,16 +10,16 @@
 
 ### 在两台设备上安装
 
-Mac、Windows 和 Ubuntu 可以同时共享本机应用和接收远端窗口。Android 手机和平板可作为接收端。在 [v0.2.0 正式版](https://github.com/rgsix/pane-ferry/releases/tag/v0.2.0) 发布页展开 **Assets**，下载两端对应的安装包，用同一版本的 `SHA256SUMS` 核对文件。
+Mac、Windows 和 Ubuntu 可以同时共享本机应用和接收远端窗口。Android 手机和平板可作为接收端。在 [v0.3.0 正式版（新年版）](https://github.com/rgsix/pane-ferry/releases/tag/v0.3.0) 发布页展开 **Assets**，下载两端对应的安装包，用同一版本的 `SHA256SUMS` 核对文件。
 
 | 设备 | 安装方式 |
 | --- | --- |
 | Apple Silicon Mac（macOS 13 及以上） | 解压以 `-macos-arm64.zip` 结尾的安装包，将“窗渡 PaneFerry.app”拖入“应用程序”。 |
 | Windows x86_64 | 运行以 `-windows-x86_64-setup.exe` 结尾的安装程序，按当前用户安装。共享窗口时保持 Windows 桌面已登录并解锁。 |
 | Ubuntu x86_64 | 双击以 `_amd64.deb` 结尾的安装包，用“应用中心”或“软件安装”安装，然后从应用菜单打开窗渡。用户目录安装可选 `-linux-x86_64.tar.gz`。[脚本安装步骤](docs/usage.md#ubuntu脚本安装包保留兼容) |
-| Android 8.0 及以上（arm64-v8a） | 下载开发签名的 `paneferry-v0.2.0-android-arm64-v8a.apk`，核对来源后按系统提示允许安装未知来源应用。 |
+| Android 8.0 及以上（arm64-v8a） | 下载开发签名的 `paneferry-v0.3.0-android-arm64-v8a.apk`，核对来源后按系统提示允许安装未知来源应用。 |
 
-Ubuntu 安装包 `paneferry_0.2.0-1_amd64.deb` 随附 GNOME 扩展 v17。在 GNOME 50 上接管本机已有的 Wayland 窗口时，请在“扩展”中启用“窗渡 PaneFerry”。首次安装后若找不到扩展，先保存工作，再注销并重新登录 Ubuntu 桌面。
+Ubuntu 安装包 `paneferry_0.3.0-1_amd64.deb` 随附 GNOME 扩展 v18。在 GNOME 50 上接管本机已有的 Wayland 窗口时，请在“扩展”中启用“窗渡 PaneFerry”。首次安装后若找不到扩展，先保存工作，再注销并重新登录 Ubuntu 桌面。
 
 ### 在 Mac 上打开 Ubuntu 的应用窗口
 
@@ -38,7 +38,7 @@ Ubuntu 安装包 `paneferry_0.2.0-1_amd64.deb` 随附 GNOME 扩展 v17。在 GNO
 
 ### 在 Android 上连接电脑
 
-在电脑的“设备管理”点击“生成本机邀请”。在 Android 的“设备”页点“扫码配对”，扫描电脑上的二维码，核对来源后点“配对设备”。扫码在本机完成，也可直接粘贴邀请码。到工作台的“窗口”栏连接已有窗口，或在“应用”栏搜索并打开应用。[Android 操作说明](apps/android/README.md#操作)
+在电脑的“设备管理”点击“生成本机邀请”。在 Android 底部点“设备 → 扫码配对”，扫描电脑上的二维码，核对来源后点“配对设备”。扫码在本机完成，也可直接粘贴邀请码。到工作台的“窗口”栏连接已有窗口，或在“应用”栏搜索并打开应用。点画面边缘的“操控”手柄，可切换手势或开启“手机自适应”。[Android 操作说明](apps/android/README.md#操作)
 
 ## 产品功能
 
@@ -46,14 +46,16 @@ Ubuntu 安装包 `paneferry_0.2.0-1_amd64.deb` 随附 GNOME 扩展 v17。在 GNO
 | --- | --- |
 | 应用工作台 | 按名称搜索所选设备的应用或窗口。点星号收藏常用应用，也可从“最近使用”再次打开。切换设备后，已打开的窗口仍连接原设备。 |
 | Ubuntu 独立运行 | 两人需要分别操作时，可在支持的应用条目上点“独立运行”，在独立虚拟桌面启动或恢复该应用。本机使用者可继续操作原桌面。 |
+| 双人并发隔离 | 在 Mac 或 Windows 的“本机共享”开启隔离，将远端应用窗口放到单独的虚拟屏。本机可随时收回。两人仍共用登录账户和系统剪贴板。 |
 | 多窗口接管 | 桌面启动器默认接入已连接应用的新窗口，可在“新窗口自动接入”中统一关闭或按应用配置。“接管全部窗口”默认关闭，开启后会连接这台设备已有和新出现的可接管窗口。 |
 | 整桌面（实验功能） | 在“整桌面”选中显示器，可操作 Mac、Ubuntu GNOME/Wayland 或 Windows 当前已登录的桌面。Mac 只列出物理显示器，操作会影响本机前台。[整桌面说明](docs/usage.md#6-整桌面模式实验功能) |
 | 输入与剪贴板 | 中文由本机输入法组合后提交。跨设备剪贴板仅在主动复制或粘贴时传输。Mac 控制 Ubuntu 的 X11/XWayland 窗口时可双向传递文本、截图、文件和文件夹。控制 Windows 窗口时使用远端剪贴板。[剪贴板格式与上限](docs/clipboard.md) |
 | 窗口尺寸 | 在“显示设置”选择“适配本机窗口”或“保持源窗口尺寸”。Mac 接收窗口的“显示”菜单还可切换全屏或指定固定分辨率。[窗口显示设置](docs/usage.md#4-窗口显示和帧率) |
 | 帧率与画质 | 帧率上限可选 30 或 60 帧/秒，默认 60，实际帧率随画面和连接状态变化。Mac 已打开的窗口可从“显示 → 帧率”即时切换。发布端支持时，Mac 和 Ubuntu 接收端还可试用 4:4:4 清晰色彩，改善彩色文字和细线的显示。 |
-| 系统声音 | 可收听 Windows 或 Ubuntu 的系统播放声音。在“设备管理”为指定设备开启“接收这台设备的系统声音”。声音默认关闭，关闭画面后仍可收听，关闭声音开关即停止。[系统声音说明](docs/system-audio.md) |
+| 系统声音 | 桌面端和 Android 可收听 Mac、Windows 或 Ubuntu 的系统输出。声音默认关闭，关掉画面仍可收听。Mac 和 Linux 可让接收端接管声音并暂时静音本机。[系统声音说明](docs/system-audio.md) |
+| 手动更新 | 在桌面侧栏或 Android 的“版本与更新”点“检查更新”。仅在手动操作时访问 GitHub Releases，下载后校验 SHA-256。[升级说明](docs/usage.md#手动检查更新) |
 
-**屏幕扩展**可以把 Mac 桌面扩展到已配对的 Ubuntu、Windows 或 Android 设备。接收端只显示画面，用 Mac 的键鼠操作。Ubuntu 已通过双机实测，Windows 接收端尚待真机验收。[桌面端使用说明](docs/screen-extension.md)
+**屏幕扩展**可以把 Mac 或 Windows 桌面扩展到已配对的 Ubuntu、Windows 或 Android 设备。默认只显示画面。源端授权后，支持触控的接收端可点击、拖动和滚动，也可锁定纯显。Windows 发起扩展需要 Parsec VDD 或空闲的虚拟屏，不会占用物理副屏。[屏幕扩展说明](docs/screen-extension.md)
 
 ## 运行链路
 
