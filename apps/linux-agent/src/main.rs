@@ -815,7 +815,14 @@ fn running_application(
             (s.existing.is_none() && s.desktop_monitor.is_none()).then_some(s.display)
         })
         .collect::<Vec<_>>();
-    let x11 = discovery::running(&sources, &st.desktop_apps, &excluded, &st.inventory.x11)?.0;
+    let x11 = discovery::running(
+        &sources,
+        &st.desktop_apps,
+        &excluded,
+        &st.inventory.x11,
+        false,
+    )?
+    .0;
     let native_inventory = discovery.inventory(&st.desktop_apps);
     let native_error = native_inventory.as_ref().err().map(ToString::to_string);
     let wayland = native_inventory
@@ -1620,6 +1627,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
         "session.list",
         "app.discovery",
         "window.list",
+        paneferry_protocol::WINDOW_LIST_LITE,
         "desktop.monitor",
         "node.info",
         "peer.reverse",
@@ -2015,7 +2023,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                             "",
                         )?;
                     }
-                    Request::Windows {} => {
+                    Request::Windows { include_icons } => {
                         let (desktop, configured, sessions, catalog, previous) = {
                             let st = state.lock().unwrap();
                             if !st.sharing {
@@ -2051,9 +2059,14 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                                     .then_some(session.display)
                             })
                             .collect();
-                        let (running, connected) =
-                            discovery::running(&sources, &desktop_apps, &excluded, &previous.x11)?;
-                        let native = wayland::compositor_inventory(&desktop_apps);
+                        let (running, connected) = discovery::running(
+                            &sources,
+                            &desktop_apps,
+                            &excluded,
+                            &previous.x11,
+                            include_icons,
+                        )?;
+                        let native = wayland::compositor_inventory(&desktop_apps, include_icons);
                         let native_connected = native.is_ok();
                         let all_compositor = native.unwrap_or_default();
                         let x11_scenes: HashMap<_, _> = all_compositor
@@ -2096,6 +2109,7 @@ fn client(out: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
                                         .as_ref()
                                         .is_some_and(|(_, controlled)| *controlled),
                                     existing_session.map(|(id, _)| id),
+                                    include_icons,
                                 );
                                 value["application_scene"] =
                                     json!(compositor.is_some_and(|t| t.info.bridge_version >= 7));
@@ -2811,6 +2825,10 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!(paneferry_protocol::ADAPTIVE_WINDOW)));
+        assert!(hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(paneferry_protocol::WINDOW_LIST_LITE)));
         assert!(hello["capabilities"]
             .as_array()
             .unwrap()

@@ -11,6 +11,7 @@ pub use local_frame::{
 };
 pub use video_color::ColorMode;
 pub const ADAPTIVE_WINDOW: &str = "window.adaptive.v1";
+pub const WINDOW_LIST_LITE: &str = "window.list.lite.v1";
 pub const MAX_LINE: usize = 16 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 8_000_000;
 pub const MAX_TEXT_BYTES: usize = 8 * 1024;
@@ -125,7 +126,10 @@ pub enum Request {
     #[serde(rename = "app.list")]
     List {},
     #[serde(rename = "window.list")]
-    Windows {},
+    Windows {
+        #[serde(default = "default_true")]
+        include_icons: bool,
+    },
     #[serde(rename = "desktop.list")]
     Desktops {},
     #[serde(rename = "desktop.start")]
@@ -138,7 +142,7 @@ pub enum Request {
         app_id: String,
         request_id: String,
         backend: LaunchBackend,
-        #[serde(default = "attach_by_default")]
+        #[serde(default = "default_true")]
         attach: bool,
         #[serde(default = "default_scale")]
         scale_factor: u8,
@@ -216,7 +220,7 @@ fn present_frame_samples<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Opti
         _ => Err(serde::de::Error::custom("frame_samples must be 240 or 480")),
     }
 }
-fn attach_by_default() -> bool {
+fn default_true() -> bool {
     true
 }
 fn default_video_fps() -> u8 {
@@ -358,7 +362,7 @@ pub struct Window {
     #[serde(default = "default_scale")]
     pub scale_factor: u8,
     pub geometry_revision: u64,
-    #[serde(default = "attach_by_default")]
+    #[serde(default = "default_true")]
     pub visible: bool,
 }
 pub fn dimensions(w: u32, h: u32) -> Result<()> {
@@ -598,6 +602,28 @@ mod tests {
             r#"{"type":"hello","version":1,"command":"id"}"#,
         ] {
             assert!(parse_request(data.as_bytes()).is_err());
+        }
+    }
+    #[test]
+    fn window_icons_default_on_and_accept_only_an_explicit_boolean() {
+        for (suffix, expected) in [
+            ("", true),
+            (r#","include_icons":true"#, true),
+            (r#","include_icons":false"#, false),
+        ] {
+            let request = format!(r#"{{"version":1,"type":"window.list"{suffix}}}"#);
+            assert!(matches!(
+                parse_request(request.as_bytes()).unwrap(),
+                Request::Windows { include_icons } if include_icons == expected
+            ));
+        }
+        for invalid in [
+            r#"{"version":1,"type":"window.list","include_icons":null}"#,
+            r#"{"version":1,"type":"window.list","include_icons":0}"#,
+            r#"{"version":1,"type":"window.list","include_icons":"false"}"#,
+            r#"{"version":1,"type":"window.list","include_icons":false,"extra":true}"#,
+        ] {
+            assert!(parse_request(invalid.as_bytes()).is_err());
         }
     }
     #[test]

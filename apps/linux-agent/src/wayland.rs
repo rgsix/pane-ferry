@@ -284,7 +284,7 @@ impl ApplicationDiscovery {
         }
     }
     pub fn inventory(&mut self, apps: &[crate::discovery::DesktopApp]) -> Result<Vec<Target>> {
-        Ok(list_targets(self.rpc()?.list()?, apps)
+        Ok(list_targets(self.rpc()?.list()?, apps, false)
             .into_iter()
             .filter(|target| target.info.native)
             .collect())
@@ -314,7 +314,10 @@ fn cached_list(cache: &mut Option<Rpc>, spawn: impl FnOnce() -> Result<Rpc>) -> 
     Ok(windows)
 }
 
-pub fn compositor_inventory(apps: &[crate::discovery::DesktopApp]) -> Result<Vec<Target>> {
+pub fn compositor_inventory(
+    apps: &[crate::discovery::DesktopApp],
+    include_icons: bool,
+) -> Result<Vec<Target>> {
     let windows = {
         let mut cache = LIST_RPC.lock().unwrap();
         if crate::STOP.load(Ordering::SeqCst) {
@@ -322,10 +325,14 @@ pub fn compositor_inventory(apps: &[crate::discovery::DesktopApp]) -> Result<Vec
         }
         cached_list(&mut cache, Rpc::new)?
     };
-    Ok(list_targets(windows, apps))
+    Ok(list_targets(windows, apps, include_icons))
 }
 
-fn list_targets(windows: Vec<Info>, apps: &[crate::discovery::DesktopApp]) -> Vec<Target> {
+fn list_targets(
+    windows: Vec<Info>,
+    apps: &[crate::discovery::DesktopApp],
+    include_icons: bool,
+) -> Vec<Target> {
     let windows = windows.into_iter().filter(|info| info.validate().is_ok());
     let mut result = Vec::new();
     for (mut info, identity, app) in
@@ -338,7 +345,9 @@ fn list_targets(windows: Vec<Info>, apps: &[crate::discovery::DesktopApp]) -> Ve
             info,
             identity,
             catalog_id: app.map(|a| a.id.clone()),
-            icon: app.and_then(|a| a.icon_png.clone()),
+            icon: app
+                .filter(|_| include_icons)
+                .and_then(|a| a.icon_png.clone()),
         });
     }
     result
@@ -359,7 +368,7 @@ pub fn x11_scene_target(
     if !x11.is_xwayland()? {
         bail!("application_scene_unavailable")
     }
-    compositor_inventory(apps)?
+    compositor_inventory(apps, false)?
         .into_iter()
         .find(|target| {
             !target.info.native

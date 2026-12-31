@@ -16,7 +16,7 @@ use std::{
     os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -293,11 +293,12 @@ fn desktop_sources(
 
 // Preserve the wire's string/null representation while keeping the source
 // local. A catalog refresh must never cause a stale catalog icon to be reused.
-#[derive(Clone, serde::Serialize)]
-#[serde(untagged)]
+#[derive(Clone)]
 enum WindowIcon {
     Catalog(String),
-    X11(Option<String>),
+    X11(Option<Arc<str>>),
+    // A lite poll must not cache an unread property as a missing icon.
+    Unrequested,
 }
 
 #[derive(Clone)]
@@ -331,6 +332,7 @@ impl RunningWindow {
         identity: ProcessIdentity,
         matching: Option<&DesktopApp>,
         previous: &HashMap<String, Self>,
+        include_icons: bool,
         read_icon: impl FnOnce(u32) -> Result<Option<Vec<u8>>>,
     ) -> Result<Self> {
         // The last inventory is already bounded to 128 live windows. Its key
@@ -339,7 +341,10 @@ impl RunningWindow {
             "window-{}-{}-{}-{}",
             desktop.display, identity.pid, identity.started, window.window_id
         );
-        let icon_png = if let Some(icon) = matching.and_then(|app| app.icon_png.as_ref()) {
+        let icon_png = if let Some(icon) = matching
+            .filter(|_| include_icons)
+            .and_then(|app| app.icon_png.as_ref())
+        {
             WindowIcon::Catalog(icon.clone())
         } else if let Some(old) = previous.get(&id).filter(|old| {
             old.desktop == *desktop
@@ -347,8 +352,10 @@ impl RunningWindow {
                 && matches!(old.icon_png, WindowIcon::X11(_))
         }) {
             old.icon_png.clone()
+        } else if include_icons {
+            WindowIcon::X11(read_icon(window.window_id)?.map(|bytes| STANDARD.encode(bytes).into()))
         } else {
-            WindowIcon::X11(read_icon(window.window_id)?.map(|bytes| STANDARD.encode(bytes)))
+            WindowIcon::Unrequested
         };
         let name = matching.map(|a| a.name.clone()).unwrap_or_else(|| {
             if window.class.is_empty() {
@@ -391,9 +398,19 @@ impl RunningWindow {
             }),
         }
     }
-    pub fn public(&self, controlled: bool, session_id: Option<String>) -> Value {
+    pub fn public(
+        &self,
+        controlled: bool,
+        session_id: Option<String>,
+        include_icons: bool,
+    ) -> Value {
+        let icon = match &self.icon_png {
+            WindowIcon::Catalog(icon) if include_icons => Some(icon.as_str()),
+            WindowIcon::X11(icon) if include_icons => icon.as_deref(),
+            _ => None,
+        };
         json!({"id":self.id,"app_id":self.app_id,"window_id":self.window_id,"name":self.name,"title":self.title,
-            "icon_png":self.icon_png,"minimized":self.minimized,"focused":self.focused,
+            "icon_png":icon,"minimized":self.minimized,"focused":self.focused,
             "controlled":controlled,"session_id":session_id,
             "application_scene":false,"auto_connectable":true,
             "application_key":application_key(self.app_id.as_deref(), &self.identity.executable)})
@@ -404,6 +421,7 @@ pub fn running(
     apps: &[DesktopApp],
     excluded: &[u16],
     previous: &HashMap<String, RunningWindow>,
+    include_icons: bool,
 ) -> Result<(HashMap<String, RunningWindow>, bool)> {
     let mut values = HashMap::new();
     let mut connected = false;
@@ -420,11 +438,15 @@ pub fn running(
         for (window, identity, matching) in
             attribute_windows(apps, windows, |w| (w.process_id, &w.class))
         {
-            let Ok(value) =
-                RunningWindow::from_desktop(desktop, window, identity, matching, previous, |id| {
-                    icons.read(id)
-                })
-            else {
+            let Ok(value) = RunningWindow::from_desktop(
+                desktop,
+                window,
+                identity,
+                matching,
+                previous,
+                include_icons,
+                |id| icons.read(id),
+            ) else {
                 continue;
             };
             values.insert(value.id.clone(), value);
@@ -470,6 +492,7 @@ mod tests {
             app: Option<&DesktopApp>,
             started: u64,
             focused: bool,
+            include_icons: bool,
             read_icon: impl FnOnce(u32) -> Result<Option<Vec<u8>>>,
         ) -> Result<Value> {
             let desktop = Desktop {
@@ -490,37 +513,55 @@ mod tests {
                 focused,
                 icon_png: None,
             };
-            let running =
-                RunningWindow::from_desktop(&desktop, window, process, app, previous, read_icon)?;
-            let value = running.public(false, None);
+            let running = RunningWindow::from_desktop(
+                &desktop,
+                window,
+                process,
+                app,
+                previous,
+                include_icons,
+                read_icon,
+            )?;
+            let value = running.public(false, None, include_icons);
             *previous = HashMap::from([(running.id.clone(), running)]);
             Ok(value)
         }
 
         let mut previous = HashMap::new();
         let no_read = |_| panic!("unexpected _NET_WM_ICON read");
-        let matched = scan(&mut previous, Some(&app), 30, false, no_read)?;
+        let matched = scan(&mut previous, Some(&app), 30, false, true, no_read)?;
         assert_eq!(matched["icon_png"], "catalog");
+        let lite = scan(&mut previous, Some(&app), 30, false, false, no_read)?;
+        let mut without_icon = matched;
+        without_icon["icon_png"] = Value::Null;
+        assert_eq!(lite, without_icon);
 
         // Losing the catalog icon requires one read, even for a matched app.
         app.icon_png = None;
-        let fallback = scan(&mut previous, Some(&app), 30, false, |id| {
+        let lite = scan(&mut previous, Some(&app), 30, false, false, no_read)?;
+        assert_eq!(lite.get("icon_png"), Some(&Value::Null));
+        let fallback = scan(&mut previous, Some(&app), 30, false, true, |id| {
             assert_eq!(id, 42);
             Ok(Some(vec![1, 2, 3]))
         })?;
         assert_eq!(fallback["icon_png"], "AQID");
-        let reused = scan(&mut previous, None, 30, true, no_read)?;
+        let lite = scan(&mut previous, None, 30, true, false, no_read)?;
+        assert_eq!(lite.get("icon_png"), Some(&Value::Null));
+        let reused = scan(&mut previous, None, 30, true, true, no_read)?;
         assert_eq!(reused["icon_png"], "AQID");
         assert_eq!(reused["focused"], true);
         assert!(reused["app_id"].is_null());
 
         // A reused PID/XID belongs to a different process. Cache a missing
         // property too, but forget it as soon as the window leaves the scan.
-        let other = scan(&mut previous, None, 31, false, |_| Ok(None))?;
+        scan(&mut previous, None, 31, false, false, no_read)?;
+        let other = scan(&mut previous, None, 31, false, true, |_| Ok(None))?;
         assert!(other["icon_png"].is_null());
-        scan(&mut previous, None, 31, false, no_read)?;
+        scan(&mut previous, None, 31, false, true, no_read)?;
         previous.clear();
-        let remapped = scan(&mut previous, None, 31, false, |_| Ok(Some(vec![4, 5, 6])))?;
+        let remapped = scan(&mut previous, None, 31, false, true, |_| {
+            Ok(Some(vec![4, 5, 6]))
+        })?;
         assert_eq!(remapped["icon_png"], "BAUG");
         Ok(())
     }
