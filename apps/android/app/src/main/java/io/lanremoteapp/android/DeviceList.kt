@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -144,6 +145,7 @@ private fun PairedDevice(model: HomeModel, peer: Peer) {
             }
         }
         HorizontalDivider(color = colors.outlineVariant)
+        DisplayAutoAcceptSwitch(model, peer)
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             val padding = PaddingValues(horizontal = 5.dp)
             TextButton({ model.showTab(true, peer.id) }, contentPadding = padding) {
@@ -157,6 +159,24 @@ private fun PairedDevice(model: HomeModel, peer: Peer) {
                 ActionLabel(UiIcons.Unpair, "撤销")
             }
         }
+    }
+}
+
+@Composable
+internal fun DisplayAutoAcceptSwitch(model: HomeModel, peer: Peer, showHint: Boolean = true) {
+    val checked = peer.id in model.autoAcceptPeers
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+            value = checked, enabled = !model.saving, role = Role.Switch,
+            onValueChange = { model.setDisplayAutoAccept(peer, it) },
+        ),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("自动接受扩展屏", style = MaterialTheme.typography.titleSmall)
+            if (showHint) Muted("默认关闭。窗渡主界面在前台时，直接全屏显示这台电脑的扩展桌面。")
+        }
+        Switch(checked, onCheckedChange = null, enabled = !model.saving)
     }
 }
 

@@ -176,6 +176,7 @@ internal class Peer(data: JSONObject) {
     val id = data.getString("device_id")
     val name = data.getString("name")
     val address = data.getString("address")
+    val fingerprint = data.text("fingerprint").orEmpty()
     val connected = data.getBoolean("connected")
 }
 
@@ -243,12 +244,13 @@ internal class Overview(data: JSONObject) {
     private val listedSessions = windows.mapNotNullTo(mutableSetOf()) { it.session }
     val sessions = bySession.values.filterNot { it.session in listedSessions }
     val desktops = data.objects("desktops") { Entry(it) }
-    val offer = data.optJSONObject("extension")?.text("offer")
-    val allowInput = offer != null && data.optJSONObject("extension")?.opt("allow_input") == true
+    val invitation = DisplayInvitation.from(data)
+    val offer get() = invitation?.offer
+    val allowInput get() = invitation?.allowInput == true
 }
 
 internal sealed class Launch(val peerId: String) {
-    class Display(peer: String, private val offer: String, private val mode: DisplayExtensionMode) : Launch(peer) {
+    class Display(peer: String, val offer: String, private val mode: DisplayExtensionMode) : Launch(peer) {
         fun request() = JSONObject().put("offer", offer).put("width", mode.width)
             .put("height", mode.height).put("scale", mode.scale)
     }

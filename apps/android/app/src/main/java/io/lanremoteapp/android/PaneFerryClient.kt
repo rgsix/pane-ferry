@@ -59,6 +59,9 @@ internal object PaneFerryClient {
     suspend fun overview(context: Context, peer: String) =
         query(context, op("list_remote_overview").put("peer_id", peer), parse = ::Overview)
 
+    suspend fun displayInvitation(context: Context, peer: String) =
+        query(context, op("display_extension_status").put("peer_id", peer), parse = DisplayInvitation::from)
+
     suspend fun discoverLan(context: Context): List<DiscoveredDevice> =
         query(context, op("discover_lan"), multicast = true) { it.objects("devices", ::DiscoveredDevice) }
 

@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -35,11 +36,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -48,15 +53,32 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 
 // Intent and saved state must never contain a launch request, peer invitation or display offer.
-// Single-use, main thread only. Process recreation intentionally requires another user action.
+// Single-use, main thread only. Process recreation cannot replay a handoff.
 internal object Handoff {
     private var pending: Pair<String, Launch>? = null
+    val displayPolicy = DisplayAutoAcceptPolicy()
+    var busy = false
+        private set
 
-    fun start(activity: ComponentActivity, launch: Launch) {
+    fun start(activity: ComponentActivity, launch: Launch, open: (Intent) -> Unit) {
+        if (busy) return
+        if (launch is Launch.Display) displayPolicy.markHandled(launch.peerId, launch.offer)
         val key = UUID.randomUUID().toString()
         pending = key to launch
+        busy = true
         val screen = if (launch is Launch.Display) DisplayExtensionActivity::class.java else RemoteWindowActivity::class.java
-        activity.startActivity(Intent(activity, screen).putExtra("handoff", key))
+        try {
+            open(Intent(activity, screen).putExtra("handoff", key))
+        } catch (_: RuntimeException) {
+            complete()
+            Toast.makeText(activity, "无法打开接收窗口，请手动重试。", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // Keep ownership after take(), until the child Activity actually returns.
+    fun complete() {
+        pending = null
+        busy = false
     }
 
     fun take(intent: Intent): Launch? {
@@ -68,6 +90,15 @@ internal object Handoff {
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<HomeModel>()
+    private val receiver = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        Handoff.complete()
+    }
+    private val resumed get() = lifecycle.currentState == Lifecycle.State.RESUMED && !isFinishing && !isDestroyed
+
+    private fun launch(request: Launch) {
+        if (resumed) Handoff.start(this, request, receiver::launch)
+    }
+
     private val scan = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         when (result.resultCode) {
             RESULT_OK -> {
@@ -113,7 +144,19 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             PaneTheme {
-                Home(model, ::requestScan) { Handoff.start(this, it) }
+                Home(model, ::requestScan, ::launch)
+            }
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                model.observeDisplayInvitations({ resumed && !Handoff.busy }) { peer, invite ->
+                    val accepted = Handoff.displayPolicy.tryAutoAccept(
+                        peer.id, invite.offer, model.autoAcceptPeers,
+                        isForeground = resumed && hasWindowFocus(),
+                        isLaunchingOrBusy = Handoff.busy || model.saving || model.edit != null || model.loading,
+                    )
+                    if (accepted) launch(Launch.Display(peer.id, invite.offer, displayExtensionMode()))
+                }
             }
         }
     }
@@ -155,6 +198,7 @@ internal class WorkbenchRefresh(
 
 internal class HomeModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("controls", Context.MODE_PRIVATE)
+    private val displaySettings = DisplayAutoAcceptSettings(prefs)
     private var query: Job? = null
     private val remote = WorkbenchRefresh { peerId -> PaneFerryClient.overview(app, peerId) }
     private var initial = true
@@ -163,6 +207,10 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
     var nearbyWarning by mutableStateOf<String?>(null)
     var selected by mutableStateOf<Peer?>(null)
     var overview by mutableStateOf<Overview?>(null)
+    var invitation by mutableStateOf<DisplayInvitation?>(null)
+        private set
+    var autoAcceptPeers by mutableStateOf(emptySet<String>())
+        private set
     var workbench by mutableStateOf(false)
     var loading by mutableStateOf(false)
     var saving by mutableStateOf(false)
@@ -261,6 +309,45 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
         prefs.defaultAudioMode = mode
     }
 
+    private fun applyDevices(status: Devices) {
+        getApplication<Application>().systemAudio.keepPaired(status.peers.mapTo(mutableSetOf()) { it.id })
+        autoAcceptPeers = displaySettings.keepPaired(status.peers)
+        devices = status
+    }
+
+    fun setDisplayAutoAccept(peer: Peer, enabled: Boolean) {
+        if (!saving) autoAcceptPeers = displaySettings.set(peer, enabled)
+    }
+
+    // Owned by the resumed Activity. After a refresh or opt-in, confirm the
+    // current offer instead of launching from a cached workbench overview.
+    suspend fun observeDisplayInvitations(available: () -> Boolean, accept: (Peer, DisplayInvitation) -> Unit) {
+        val app = getApplication<Application>()
+        fun ready() = !loading && !saving && edit == null && available()
+        snapshotFlow { if (loading || saving || edit != null) emptySet() else autoAcceptPeers }.collectLatest { ids ->
+            if (ids.isEmpty()) return@collectLatest
+            while (true) {
+                val status = if (!ready()) null else try {
+                    PaneFerryClient.status(app)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (status != null && ready()) {
+                    applyDevices(status)
+                    pollDisplayInvitations(status.peers, autoAcceptPeers, ::ready,
+                        read = { PaneFerryClient.displayInvitation(app, it) },
+                    ) { peer, invite ->
+                        if (workbench && peer.id == selected?.id) invitation = invite
+                        if (invite != null) accept(peer, invite)
+                    }
+                }
+                delay(4000)
+            }
+        }
+    }
+
     fun showTab(work: Boolean, peerId: String? = selected?.id) {
         initial = false
         workbench = work
@@ -277,20 +364,26 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
         query?.cancel()
         loading = true
         error = null
-        if (!keepOverview || id != selected?.id) overview = null
+        if (!keepOverview || id != selected?.id) {
+            overview = null
+            invitation = null
+        }
         query = viewModelScope.launch {
             try {
                 val status = PaneFerryClient.status(getApplication())
-                getApplication<Application>().systemAudio.keepPaired(status.peers.mapTo(mutableSetOf()) { it.id })
-                devices = status
+                applyDevices(status)
                 val peer = status.peers.firstOrNull { it.id == id } ?: status.peers.firstOrNull()
-                if (peer?.id != selected?.id) overview = null
+                if (peer?.id != selected?.id) {
+                    overview = null
+                    invitation = null
+                }
                 selected = peer
                 if (initial) workbench = peer != null
                 initial = false
                 if (workbench && peer != null) {
                     overview = remote.read(peer.id)
-                    devices = PaneFerryClient.status(getApplication())
+                    invitation = overview?.invitation
+                    applyDevices(PaneFerryClient.status(getApplication()))
                 } else if (!workbench && edit == null) {
                     nearbyWarning = null
                     try {
@@ -306,6 +399,7 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
                 throw e
             } catch (e: Exception) {
                 overview = null
+                invitation = null
                 error = messageFor(e.message)
             } finally {
                 if (query == coroutineContext[Job]) loading = false
@@ -328,7 +422,10 @@ internal class HomeModel(app: Application) : AndroidViewModel(app) {
                         app, fields.invitation, fields.address, fields.addresses,
                     ).id
                     is Edit.Address -> PaneFerryClient.edit(app, change.peer.id, fields.address)
-                    is Edit.Revoke -> PaneFerryClient.revoke(app, change.peer.id)
+                    is Edit.Revoke -> {
+                        PaneFerryClient.revoke(app, change.peer.id)
+                        autoAcceptPeers = displaySettings.revoke(change.peer.id)
+                    }
                 }
                 edit = null
                 saving = false
@@ -494,18 +591,18 @@ private fun Home(model: HomeModel, scan: () -> Unit, launch: (Launch) -> Unit) {
                         }
                         IconButton(model::refresh, enabled = canRefresh) { Icon(UiIcons.Refresh, "刷新") }
                     }
-                    val invitation = model.overview?.takeIf { work && it.offer != null }
+                    val invitation = model.invitation?.takeIf { work }
                     val banners = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                         .heightIn(max = if (compact) 56.dp else 112.dp)
                     if (compact && this@BoxWithConstraints.maxWidth >= 640.dp && invitation != null && peer != null) {
                         // Share a row in landscape so both pinned controls leave room for the catalog.
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             AudioBanners(Modifier.weight(1f).then(banners))
-                            Box(Modifier.weight(1f)) { DisplayInvite(invitation, peer, compact, launch) }
+                            Box(Modifier.weight(1f)) { DisplayInvite(model, invitation, peer, compact, launch) }
                         }
                     } else {
                         AudioBanners(banners)
-                        if (invitation != null && peer != null) DisplayInvite(invitation, peer, compact, launch)
+                        if (invitation != null && peer != null) DisplayInvite(model, invitation, peer, compact, launch)
                     }
                 }
                 PullToRefreshBox(

@@ -26,7 +26,7 @@ import androidx.compose.ui.unit.dp
 import org.json.JSONObject
 
 @Suppress("DEPRECATION") // getRealMetrics includes the system bars before API 30.
-private fun Context.displayExtensionMode(): DisplayExtensionMode {
+internal fun Context.displayExtensionMode(): DisplayExtensionMode {
     val manager = getSystemService(WindowManager::class.java)
     val metrics = resources.displayMetrics
     if (manager != null && Build.VERSION.SDK_INT >= 30) {
@@ -115,25 +115,25 @@ private fun Preferences(model: HomeModel, peer: Peer, dismiss: () -> Unit) {
 }
 
 @Composable
-internal fun DisplayInvite(overview: Overview, peer: Peer, compact: Boolean, launch: (Launch) -> Unit) {
-    val offer = overview.offer ?: return
+internal fun DisplayInvite(model: HomeModel, invite: DisplayInvitation, peer: Peer, compact: Boolean, launch: (Launch) -> Unit) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp),
         shape = RoundedCornerShape(18.dp), color = colors.primaryContainer, border = colors.cardBorder) {
-        Row(Modifier.padding(horizontal = 12.dp, vertical = if (compact) 3.dp else 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-            Icon(UiIcons.Cast, null, tint = colors.primary)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("无线副屏邀请", style = MaterialTheme.typography.titleSmall)
-                Surface(color = colors.surface, shape = CircleShape) {
-                    Text(if (overview.allowInput) "含触控" else "纯显", Modifier.padding(8.dp, 2.dp),
-                        color = colors.primary, style = MaterialTheme.typography.labelMedium)
+        Column(Modifier.padding(horizontal = 12.dp, vertical = if (compact) 3.dp else 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                Icon(UiIcons.Cast, null, tint = colors.primary)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("无线副屏邀请", style = MaterialTheme.typography.titleSmall)
+                    Surface(color = colors.surface, shape = CircleShape) {
+                        Text(if (invite.allowInput) "含触控" else "纯显", Modifier.padding(8.dp, 2.dp),
+                            color = colors.primary, style = MaterialTheme.typography.labelMedium)
+                    }
                 }
+                Button({ launch(Launch.Display(peer.id, invite.offer, context.displayExtensionMode())) },
+                    contentPadding = PaddingValues(horizontal = 14.dp)) { Text("接受并全屏") }
             }
-            Button({ launch(Launch.Display(peer.id, offer, context.displayExtensionMode())) },
-                contentPadding = PaddingValues(horizontal = 14.dp)) { Text("接受并全屏") }
+            if (!compact) DisplayAutoAcceptSwitch(model, peer, showHint = false)
         }
     }
 }
@@ -228,7 +228,7 @@ internal fun Workbench(model: HomeModel, peer: Peer, imeVisible: Boolean, compac
                 if (overview.desktops.isNotEmpty()) {
                     catalog("整桌面", overview.desktops, "查看桌面", UiIcons.Monitor) { open(it.monitor()) }
                 }
-                if (overview.offer == null) item {
+                if (model.invitation == null) item {
                     Row(Modifier.padding(vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(7.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Icon(UiIcons.Cast, null, Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
