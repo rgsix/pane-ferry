@@ -365,21 +365,16 @@ fn sanitize_list(mut reply: Value, request: &str, caps: &Capabilities) -> Result
     })
 }
 
-pub(crate) async fn overview(service: &Arc<Service>, peer: &str) -> Result<RemoteOverview> {
-    let (apps, windows, desktops, sessions, status) = tokio::try_join!(
-        list(service, peer, "app.list"),
-        list(service, peer, "window.list"),
-        list(service, peer, "desktop.list"),
-        list(service, peer, "session.list"),
-        async {
-            query(
-                &Link::hello(service, peer).await?,
-                "display.extension.query",
-            )
-            .await
-        }
-    )?;
-    let extension = status.map(|s| {
+pub(crate) async fn extension(
+    service: &Arc<Service>,
+    peer: &str,
+) -> Result<Option<ExtensionStatus>> {
+    let status = query(
+        &Link::hello(service, peer).await?,
+        "display.extension.query",
+    )
+    .await?;
+    Ok(status.map(|s| {
         let offer = s["offer"]
             .as_str()
             .filter(|id| identifier(id))
@@ -389,7 +384,17 @@ pub(crate) async fn overview(service: &Arc<Service>, peer: &str) -> Result<Remot
             offer,
             pending_ms: s["pending_ms"].as_u64().filter(|n| *n <= 120_000),
         }
-    });
+    }))
+}
+
+pub(crate) async fn overview(service: &Arc<Service>, peer: &str) -> Result<RemoteOverview> {
+    let (apps, windows, desktops, sessions, extension) = tokio::try_join!(
+        list(service, peer, "app.list"),
+        list(service, peer, "window.list"),
+        list(service, peer, "desktop.list"),
+        list(service, peer, "session.list"),
+        extension(service, peer)
+    )?;
     Ok(RemoteOverview {
         apps: apps.items,
         system_audio: apps.system_audio,

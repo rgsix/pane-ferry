@@ -179,6 +179,12 @@ impl MobileClient {
         self.run(wire::overview(&self.service, &peer_id))
     }
 
+    /// Invitation polling must not fetch catalogs or depend on app sharing.
+    pub fn display_extension_status(&self, peer_id: &str) -> Result<Option<ExtensionStatus>> {
+        check_peer(peer_id)?;
+        self.run(wire::extension(&self.service, peer_id))
+    }
+
     pub fn open_window_session(
         &self,
         request: OpenWindowRequest,

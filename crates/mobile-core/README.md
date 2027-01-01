@@ -52,9 +52,10 @@ object NativeBridge {
 | `pair` | 必填 `invitation`，可选 `address` 和 `addresses` | 单个已配对设备 |
 | `update_peer_address` | `peer_id, address` | 保存新地址，保留原证书绑定 |
 | `revoke_peer` | `peer_id` | 撤销信任并断开现有连接 |
+| `display_extension_status` | `peer_id` | `extension`，仅查询副屏邀请，无需读取应用、窗口、桌面或会话目录 |
 | `list_remote_overview`（兼容 `list_remote`） | `peer_id` | `apps[], system_audio, audio_takeover, windows[], concurrent_window, desktops[], sessions[], extension` |
 
-已配对设备条目含 `device_id, name, address, fingerprint, connected`，其中 `fingerprint` 是完整证书的 SHA-256 十六进制指纹。每项只读目录查询分别握手。缺失的目录返回空数组。目录保留 UI 文本、ID 和必要属性，省略图标、可执行路径与参数。副屏不支持时 `extension` 为 null，支持时含可空的 `offer`、`pending_ms` 和布尔值 `allow_input`。无邀请或旧源端省略授权时按 false 处理。邀请状态仅用于提示，只在用户确认接受后用该设备的邀请打开副屏。
+已配对设备条目含 `device_id, name, address, fingerprint, connected`，其中 `fingerprint` 是完整证书的 SHA-256 十六进制指纹。每项只读目录查询分别握手。缺失的目录返回空数组。目录保留 UI 文本、ID 和必要属性，省略图标、可执行路径与参数。副屏不支持时 `extension` 为 null，支持时含可空的 `offer`、`pending_ms` 和布尔值 `allow_input`。无邀请或旧源端省略授权时按 false 处理。用户可手动接受邀请。Android 接收端也可在前台按本机已保存的逐设备偏好自动接受，每次邀请最多自动尝试一次。
 
 `concurrent_window` 取自查询窗口清单时的 `hello`，仅当源端声明 `window.concurrent.v1` 时为 true。每个 `sessions[]` 条目也有该次握手的 `concurrent_window` 和实际 `launch_mode`（`desktop` 或 `isolated`）。用 `session_id` 关联窗口和会话。应用的 `launch_modes` 需协商 `app.launch_mode`，仅凭它不能判断是否可移动已有窗口。
 

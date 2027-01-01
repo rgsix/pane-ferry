@@ -173,6 +173,9 @@ async fn serve(socket: LocalStream, caps: &[&str], tx: mpsc::Sender<Publisher>) 
     loop {
         let request = framing::line(&mut read).await?;
         let mut answer = match request["type"].as_str() {
+            Some("app.list") if caps.contains(&"display-only") => {
+                json!({"type":"error","code":"sharing_disabled"})
+            }
             Some("app.list") => {
                 json!({"type":"app.list","apps":[{"id":"editor","name":"Editor","launch_modes":["desktop","isolated"],"argv":["unused"],"icon_png":"invalid"},{"id":"../bad"}]})
             }
@@ -509,6 +512,24 @@ fn desktop_queries_receive_only_phone_over_the_paired_quic_connection() -> Resul
     })?;
     assert!(f.client.status().peers[0].connected);
     assert!(f.client.list_remote_overview(f.peer())?.concurrent_window);
+    Ok(())
+}
+
+#[test]
+fn display_invitation_poll_needs_a_paired_source_but_no_app_catalog() -> Result<()> {
+    let f = Fixture::new(&["display-only", "display.extension.source.v1"])?;
+    assert!(f.client.list_remote_overview(f.peer()).is_err());
+    let invite = f.client.display_extension_status(&f.peer())?.unwrap();
+    assert_eq!(invite.offer.as_deref(), Some("display-1"));
+    assert_eq!(invite.pending_ms, Some(51000));
+    assert!(!invite.allow_input);
+    f.client.revoke_peer(f.peer())?;
+    assert!(f.client.display_extension_status(&f.peer()).is_err());
+    let legacy = Fixture::new(&["legacy"])?;
+    assert!(legacy
+        .client
+        .display_extension_status(&legacy.peer())?
+        .is_none());
     Ok(())
 }
 

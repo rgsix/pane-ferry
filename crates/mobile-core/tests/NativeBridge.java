@@ -128,6 +128,11 @@ public final class NativeBridge {
         String catalog = "{\"op\":\"list_remote_overview\",\"peer_id\":\"" + args[2] + "\"}";
         if (!b.nativeClient(client, catalog).contains("\"concurrent_window\":true"))
             throw new AssertionError("concurrent window catalog");
+        String poll = catalog.replace("list_remote_overview", "display_extension_status");
+        String invite = b.nativeClient(client, poll);
+        if (!invite.contains("\"offer\":\"display-1\"") || invite.contains("\"apps\"")
+                || !b.nativeClient(client, poll.replace(args[2], args[3])).equals("{\"extension\":null}"))
+            throw new AssertionError("display status without catalog");
         String audioCatalog = catalog.replace("list_remote_overview", "list_remote");
         String modern = b.nativeClient(client, audioCatalog);
         String old = b.nativeClient(client, audioCatalog.replace(args[2], args[3]));

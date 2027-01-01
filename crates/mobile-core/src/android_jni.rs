@@ -201,6 +201,9 @@ enum ClientRequest {
     ListRemoteOverview {
         peer_id: String,
     },
+    DisplayExtensionStatus {
+        peer_id: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -374,6 +377,9 @@ pub extern "system" fn Java_io_lanremoteapp_android_nativebridge_NativeBridge_na
                 json!({})
             }
             ListRemoteOverview { peer_id } => json!(client.list_remote_overview(peer_id)?),
+            DisplayExtensionStatus { peer_id } => {
+                json!({"extension":client.display_extension_status(&peer_id)?})
+            }
         };
         output(env, result)
     })
