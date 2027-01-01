@@ -303,15 +303,6 @@ pub async fn display_extension_status(app: AppHandle, endpoint: Device) -> Resul
     .await
     .ok()
     .and_then(Result::ok);
-    #[cfg(windows)]
-    let remote = if let Some(mut remote) = remote {
-        app.state::<Service>()
-            .slot()?
-            .filter_offer(&endpoint.peer_id, &mut remote);
-        Some(remote)
-    } else {
-        None
-    };
     Ok(json!({"local":local, "remote":remote, "receiving":null}))
 }
 
@@ -322,8 +313,12 @@ pub async fn display_extension_action(
     action: Action,
     offer: Option<String>,
     allow_input: Option<bool>,
+    automatic: Option<bool>,
 ) -> Result<(), String> {
     endpoint.validate().map_err(|e| e.to_string())?;
+    if automatic == Some(true) && !matches!(action, Action::Accept) {
+        return Err("只有接收扩展屏可自动执行。".into());
+    }
     if allow_input.is_some() && !matches!(action, Action::Offer | Action::SetInput) {
         return Err("此操作不能更改副屏触控权限。".into());
     }
@@ -340,6 +335,11 @@ pub async fn display_extension_action(
         #[cfg(any(target_os = "linux", windows))]
         Action::Accept => {
             let id = offer_id(offer.as_deref())?.to_owned();
+            app.state::<crate::display_auto_accept::Service>().claim(
+                &endpoint.peer_id,
+                &id,
+                automatic == Some(true),
+            )?;
             let target = resolve_target(&app, &endpoint)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -351,24 +351,34 @@ pub async fn display_extension_action(
             #[cfg(windows)]
             let query = app.state::<Service>().slot()?.while_open(query);
             let remote = query.await?;
-            if !remote.source || remote.offer.as_deref() != Some(id.as_str()) {
+            if !remote.source
+                || remote.offer.as_deref() != Some(id.as_str())
+                || remote
+                    .pending_ms
+                    .is_some_and(|ms| !(1..=120_000).contains(&ms))
+            {
                 return Err("对方已结束这次扩展邀请。".into());
             }
-            #[cfg(windows)]
             return blocking(move || {
-                app.state::<Service>()
-                    .accept(&app, &endpoint.peer_id, &id, target.socket)
-            })
-            .await;
-            #[cfg(target_os = "linux")]
-            return blocking(move || {
-                let installation = crate::linux::runtime::installation(&app)?;
-                let script = installation.receiver.with_file_name("screen_extension.py");
-                if !script.is_file() || std::env::var_os("DISPLAY").is_none() {
-                    return Err("接收副屏需要本机图形桌面和 X11 或 XWayland。".into());
+                if automatic == Some(true) {
+                    let status = crate::network::manage(&app, json!({"op":"status"}))?;
+                    app.state::<crate::display_auto_accept::Service>()
+                        .check_enabled(&endpoint.peer_id, &status)?;
                 }
-                app.state::<Service>()
-                    .accept(&script, &endpoint.peer_id, &id)
+                #[cfg(windows)]
+                return app
+                    .state::<Service>()
+                    .accept(&app, &endpoint.peer_id, &id, target.socket);
+                #[cfg(target_os = "linux")]
+                {
+                    let installation = crate::linux::runtime::installation(&app)?;
+                    let script = installation.receiver.with_file_name("screen_extension.py");
+                    if !script.is_file() || std::env::var_os("DISPLAY").is_none() {
+                        return Err("接收副屏需要本机图形桌面和 X11 或 XWayland。".into());
+                    }
+                    app.state::<Service>()
+                        .accept(&script, &endpoint.peer_id, &id)
+                }
             })
             .await;
         }

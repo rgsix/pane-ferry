@@ -632,3 +632,138 @@ test("Windows only offers virtual outputs and keeps receiving available without 
     } finally { card.close(); }
   }
 });
+
+test("only opted-in senders launch, once even across a failed attach and peer rediscovery", async t => {
+  const advance = fakeClock(t);
+  const actions = [];
+  let offer = "same";
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_status") return remoteStatus(offer, 120000);
+    assert.equal(command, "display_extension_action");
+    actions.push(args);
+    throw "副屏连接失败";
+  };
+  const view = mount({ endpoint: { peerId: "" }, peers: [peerA, peerB], canProvide: false,
+    canReceive: true, showCard: false, autoAcceptIds: new Set([peerB.id]) });
+  try {
+    await settle();
+    assert.deepEqual(actions, [{ endpoint: { peerId: peerB.id }, action: "accept", offer: "same", automatic: true }]);
+    assert.match(view.text(), /副屏连接失败/);
+    await advance(4000);
+    view.state.peers = [peerA]; await settle();
+    view.state.peers = [peerA, peerB]; await settle();
+    assert.equal(actions.length, 1);
+    offer = "fresh";
+    await advance(4000);
+    assert.equal(actions.length, 2);
+    assert.equal(actions[1].offer, "fresh");
+    offer = "same";
+    await advance(4000);
+    assert.equal(actions.length, 2, "an older offer must stay handled");
+    view.state.autoAcceptIds = new Set([peerA.id, peerB.id]); await settle();
+    assert.equal(actions.length, 3);
+    assert.equal(actions[2].endpoint.peerId, peerA.id, "the same ID from another sender is independent");
+  } finally { view.close(); }
+});
+
+test("enabling a waiting offer accepts it once, explicit detach and native exit allow only manual retries", async t => {
+  const advance = fakeClock(t);
+  const actions = [];
+  let attached = false, offer = "first";
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_status") return attached
+      ? { receiving: offer, receiver_state: "active", remote: null, local: null }
+      : remoteStatus(offer, 60000);
+    actions.push(args);
+    attached = args.action === "accept";
+  };
+  const view = mount({ endpoint: { peerId: peerA.id }, peers: [peerA], canProvide: false, canReceive: true });
+  try {
+    await settle();
+    assert.deepEqual(actions, []);
+    view.state.autoAcceptIds = new Set([peerA.id]); await settle();
+    assert.ok(view.button("退出副屏"));
+    await view.button("退出副屏").props.onClick(); await settle();
+    await advance(4000);
+    view.state.autoAcceptIds = new Set(); await settle();
+    view.state.autoAcceptIds = new Set([peerA.id]); await settle();
+    assert.deepEqual(actions.map(a => a.action), ["accept", "detach"]);
+    await view.button("接受并用本机显示").props.onClick(); await settle();
+    assert.deepEqual(actions[2], { endpoint: { peerId: peerA.id }, action: "accept", offer });
+    attached = false;
+    await advance(500);
+    await advance(4000);
+    assert.equal(actions.length, 3);
+    offer = "second";
+    await advance(4000);
+    assert.equal(actions.length, 4);
+    assert.equal(actions[3].offer, offer);
+    assert.equal(actions[3].automatic, true);
+  } finally { view.close(); }
+});
+
+test("a manual attach consumes its offer and blocks other auto-accepts until the receiver exits", async t => {
+  const advance = fakeClock(t);
+  const actions = [], first = Promise.withResolvers();
+  let phase = "connecting";
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_status") {
+      if (actions.length && args.endpoint.peerId === peerA.id && phase) {
+        return { local: null, remote: null, receiving: "manual", receiver_state: phase };
+      }
+      return remoteStatus(args.endpoint.peerId === peerA.id ? "manual" : "other");
+    }
+    actions.push(args);
+    if (actions.length === 1) return first.promise;
+  };
+  const view = mount({ endpoint: { peerId: peerA.id }, peers: [peerA, peerB], canProvide: false, canReceive: true });
+  try {
+    await settle();
+    const pending = view.button("接受并用本机显示").props.onClick();
+    view.state.autoAcceptIds = new Set([peerA.id, peerB.id]); await settle();
+    assert.equal(actions.length, 1);
+    first.resolve(); await pending; await settle();
+    for (phase of ["connecting", "active", "reconnecting"]) {
+      await advance(500);
+      assert.ok(view.button("退出副屏"));
+      assert.equal(actions.length, 1);
+    }
+    phase = null;
+    await advance(500);
+    assert.deepEqual(actions.map(a => a.offer), ["manual", "other"]);
+  } finally { view.close(); }
+});
+
+test("hidden workbench only polls opted-in peers at idle cadence, including when enabled while hidden", async t => {
+  const advance = fakeClock(t), hide = visibility(t);
+  hide(true);
+  const reads = [], actions = [];
+  globalThis.extensionTestInvoke = async (command, args) => {
+    if (command === "display_extension_status") {
+      reads.push(args.endpoint.peerId);
+      return remoteStatus(reads.length === 2 ? "expired" : reads.length > 2 ? "fresh" : null,
+        reads.length === 2 ? 0 : 30000);
+    }
+    actions.push(args);
+    throw "未能连接";
+  };
+  const view = mount({ endpoint: { peerId: "" }, peers: [peerA, peerB], canProvide: false,
+    canReceive: true, autoAcceptIds: new Set([peerB.id]) });
+  try {
+    await settle();
+    await advance(3999);
+    assert.deepEqual(reads, [peerB.id]);
+    await advance(1);
+    assert.deepEqual(reads, [peerB.id, peerB.id]);
+    assert.deepEqual(actions, []);
+    view.state.autoAcceptIds = new Set(); await settle();
+    await advance(8000);
+    assert.equal(reads.length, 2);
+    view.state.autoAcceptIds = new Set([peerA.id]); await settle();
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].endpoint.peerId, peerA.id);
+    await advance(4000);
+    assert.ok(reads.slice(2).every(id => id === peerA.id));
+    assert.equal(actions.length, 1);
+  } finally { view.close(); }
+});

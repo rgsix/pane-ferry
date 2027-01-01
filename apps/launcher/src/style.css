@@ -308,6 +308,7 @@ footer { display: flex; justify-content: space-between; gap: 16px; margin-top: 2
 .extension-header h2 { font-size: 15px; }
 .extension-invite p { margin: 10px 0 0; }
 .extension-invite .hint { margin-top: 4px; }
+.extension-auto-accept { margin-top: 12px; font-size: 13px; }
 .extension-buttons { justify-content: flex-end; margin-top: 16px; }
 .extension-expand { width: 100%; white-space: normal; }
 .icon-action { padding: 3px 7px; font-size: 20px; border-color: transparent; background: transparent; }

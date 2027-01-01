@@ -452,7 +452,7 @@ async fn exit_while_retrying_releases_even_when_no_snapshot_arrived() {
 }
 
 #[tokio::test]
-async fn offline_exit_frees_window_but_retries_the_same_attachment_and_filters_old_offers() {
+async fn offline_exit_frees_window_but_retries_releasing_the_same_attachment() {
     let dir = tempfile::tempdir().unwrap();
     paneferry_platform::storage::private_directory(dir.path()).unwrap();
     let route = dir.path().join("s");
@@ -482,19 +482,6 @@ async fn offline_exit_frees_window_but_retries_the_same_attachment_and_filters_o
     assert!(slot.status("a").unwrap().is_none());
     assert!(slot.window(&display.label).is_err());
 
-    let mut remote = paneferry_transport::DisplayExtensionPeer {
-        receive: true,
-        source: true,
-        offer: Some(OFFER.into()),
-        pending_ms: Some(8000),
-        allow_input: Some(true),
-    };
-    slot.filter_offer("b", &mut remote);
-    assert_eq!(remote.offer.as_deref(), Some(OFFER));
-    slot.filter_offer("a", &mut remote);
-    assert!(remote.offer.is_none() && remote.pending_ms.is_none() && remote.allow_input.is_none());
-    assert!(remote.source && remote.receive);
-    assert!(slot.reserve("a", OFFER, route.clone()).is_err());
     let (other, _) = slot.reserve("b", OFFER, route.clone()).unwrap().unwrap();
     assert!(slot.finish(&other.label, Stopped::default()).is_none());
 
@@ -517,15 +504,12 @@ async fn offline_exit_frees_window_but_retries_the_same_attachment_and_filters_o
         .unwrap()
         .unwrap();
     let new_offer = uuid::Uuid::new_v4().to_string();
-    remote.offer = Some(new_offer.clone());
-    slot.filter_offer("a", &mut remote);
-    assert_eq!(remote.offer.as_deref(), Some(new_offer.as_str()));
     assert!(slot.reserve("a", &new_offer, route).unwrap().is_some());
 }
 
 #[tokio::test]
-async fn forgetting_or_replacing_a_peer_cancels_outstanding_release() {
-    for forget in [false, true] {
+async fn forgetting_replacing_or_manually_retrying_an_offer_cancels_outstanding_release() {
+    for retry in [None, Some("new"), Some(OFFER)] {
         let dir = tempfile::tempdir().unwrap();
         paneferry_platform::storage::private_directory(dir.path()).unwrap();
         let route = dir.path().join("s");
@@ -537,10 +521,10 @@ async fn forgetting_or_replacing_a_peer_cancels_outstanding_release() {
         let cleanup = tokio::spawn(slot.finish(&display.label, driver.run().await).unwrap());
         let mut control = Source::accept(&listener, CAPS).await;
         assert_eq!(control.read().await["type"], "display.extension.release");
-        if forget {
-            slot.forget("a");
+        if let Some(offer) = retry {
+            assert!(slot.reserve("a", offer, route).unwrap().is_some());
         } else {
-            assert!(slot.reserve("a", "new", route).unwrap().is_some());
+            slot.forget("a");
         }
         timeout(Duration::from_secs(1), cleanup)
             .await

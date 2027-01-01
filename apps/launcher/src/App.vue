@@ -153,6 +153,45 @@ function peerLabel(peer: NativePeer): string {
 const displayPeers = computed(() => nativePeers.value.map(peer => ({
   id: peer.device_id, name: peerLabel(peer), address: peer.address, connected: peer.connected,
 })));
+const canReceiveExtension = computed(() => localNode.value?.display_extension_receive === true &&
+  localNode.value.platform !== "macos");
+const autoAcceptIds = ref(new Set<string>());
+const autoAcceptBusy = ref(false);
+const autoAcceptError = ref<{ id: string; message: string }>();
+let autoAcceptRevision = 0;
+async function updateAutoAccept(change?: { peerId: string; enabled: boolean }) {
+  const revision = ++autoAcceptRevision;
+  autoAcceptBusy.value = true;
+  autoAcceptError.value = undefined;
+  try {
+    const ids = change
+      ? await invoke<string[]>("set_display_extension_auto_accept", change)
+      : await invoke<string[]>("display_extension_auto_accept_peers");
+    if (!disposed && revision === autoAcceptRevision) autoAcceptIds.value = new Set(ids);
+  } catch (error) {
+    if (!disposed && revision === autoAcceptRevision) {
+      autoAcceptError.value = { id: change?.peerId ?? "",
+        message: typeof error === "string" ? error : "无法更新扩展屏设置，请重试。" };
+    }
+  } finally {
+    if (revision === autoAcceptRevision) autoAcceptBusy.value = false;
+  }
+}
+function setAutoAccept(peerId: string, event: Event) {
+  const input = event.target as HTMLInputElement;
+  const enabled = input.checked;
+  input.checked = autoAcceptIds.value.has(peerId);
+  if (!canReceiveExtension.value || pairing.value || autoAcceptBusy.value || !peersById.value.has(peerId)) return;
+  void updateAutoAccept({ peerId, enabled });
+}
+// A change of pairing or certificate invalidates cached consent. Connection
+// changes alone don't require another settings lookup.
+watch(() => canReceiveExtension.value && nativePeers.value.map(p => p.device_id + ":" + p.fingerprint).join(","), key => {
+  ++autoAcceptRevision;
+  autoAcceptIds.value = new Set();
+  autoAcceptBusy.value = false;
+  if (key) void updateAutoAccept();
+});
 async function requestDisplayAttention() {
   if (document.hasFocus()) return;
   try {
@@ -375,13 +414,14 @@ function useNearby(peer: DiscoveredPeer) {
   pairCodeInput.value?.focus();
 }
 async function readNetwork() {
-  void readAudio();
+  if (!document.hidden) void readAudio();
   if (switchingConnection.value) return;
   const revision = ++networkRevision;
   const nearbyAtStart = nearbyRevision;
   try { const status=await networkAction({op:"status"});
     if (disposed || revision !== networkRevision) return;
     nativePeers.value=status.peers; networkReady.value = true;
+    if (canReceiveExtension.value && autoAcceptError.value?.id === "" && !autoAcceptBusy.value) void updateAutoAccept();
     if (nearbyAtStart === nearbyRevision) nearbyPeers.value = status.discovered ?? [];
     for(const peer of nativePeers.value) {
       const saved = savedByPeer.value.get(peer.device_id);
@@ -501,7 +541,9 @@ async function updatePeerAddress(peer:NativePeer) {
 }
 async function revokePeer(peer:NativePeer) {
   pairing.value=true;
-  try { await networkAction({op:"revoke",device_id:peer.device_id}); nearbyRevision++; await readNetwork();
+  try { await networkAction({op:"revoke",device_id:peer.device_id});
+    nativePeers.value = nativePeers.value.filter(p => p.device_id !== peer.device_id);
+    nearbyRevision++; await readNetwork();
     if(endpoint.value.peerId===peer.device_id) endpoint.value={peerId:""};
   } catch {nativeWarning.value="撤销未完成，请重试。";} finally {pairing.value=false;}
 }
@@ -1068,6 +1110,14 @@ watch(catalogView, () => { catalogExpanded.value = false; });
 watch(activePage, () => window.scrollTo?.(0, 0), { flush: "post" });
 watch(activePage, page => { if (page === "devices") void refreshNearby(); });
 let initialized = false;
+const launcherHidden = ref(document.hidden);
+// The normal hidden-window pause must not strand an opted-in peer that
+// comes online after minimization. Only read the local paired-device list.
+watch(() => launcherHidden.value && autoAcceptIds.value.size > 0, (poll, _, cleanup) => {
+  if (!poll) return;
+  const timer = setInterval(() => void readNetwork(), 5000);
+  cleanup(() => clearInterval(timer));
+});
 function pollLocalStatus() {
   if (disposed || document.hidden) return;
   void readLocal();
@@ -1076,6 +1126,7 @@ function pollLocalStatus() {
 }
 function syncVisibility() {
   if (disposed) return;
+  launcherHidden.value = document.hidden;
   expireInvite();
   if (document.hidden) {
     clearInterval(localTimer);
@@ -1201,9 +1252,11 @@ onUnmounted(() => {
         <div v-if="error" class="alert error" role="alert">{{ error }}</div>
         <div v-if="notice" class="alert notice" role="status">{{ notice }}</div>
       </div>
-      <ScreenExtension v-if="localNode?.display_extension_source || localNode?.display_extension_receive"
+      <ScreenExtension v-if="localNode && (localNode.display_extension_source || canReceiveExtension)"
         :endpoint="endpoint" :peers="displayPeers" :show-card="activePage === 'apps' && valid"
-        :source-hint="localNode.display_extension_hint" :can-provide="!!localNode.display_extension_source" :can-receive="!!localNode.display_extension_receive"
+        :source-hint="localNode.display_extension_hint" :can-provide="!!localNode.display_extension_source" :can-receive="canReceiveExtension"
+        :auto-accept-ids="autoAcceptIds" :auto-accept-busy="autoAcceptBusy || pairing" :auto-accept-error="autoAcceptError"
+        @set-auto-accept="setAutoAccept"
         @receiver-capability="displayReceiver = $event" @attention="requestDisplayAttention" />
       <section v-if="activePage === 'apps' && sharingDisabled" class="panel">
         <div class="section-title">
@@ -1368,6 +1421,7 @@ onUnmounted(() => {
         <p v-if="nativeWarning" class="alert error" role="alert">{{ nativeWarning }}</p>
         <section class="panel">
           <div class="section-title"><h2>已配对设备 <span class="count">{{ nativePeers.length }}</span></h2></div>
+          <p v-if="autoAcceptError?.id === ''" class="hint" role="alert">{{ autoAcceptError.message }}</p>
           <p v-if="!nativePeers.length" class="hint">还没有配对设备。在下方添加设备，或生成邀请让另一台设备连接本机。</p>
           <article v-for="peer in nativePeers" :key="peer.device_id" class="peer-card">
             <div class="peer-heading">
@@ -1384,6 +1438,15 @@ onUnmounted(() => {
             </div>
             <p class="hint">每台设备保存一项；再次保存会更新名称和地址。点击“切换连接”时使用保存的地址，已打开的远端窗口继续保留。</p>
             <p class="fingerprint" :title="peer.fingerprint">设备指纹 <code>{{ peer.fingerprint }}</code></p>
+            <div v-if="canReceiveExtension" class="setting-row">
+              <div>
+                <label :for="'auto-accept-' + peer.device_id">自动接受此设备的扩展屏申请</label>
+                <p class="hint">默认关闭。开启后，即使工作台已最小化，也会直接全屏显示这台设备的扩展桌面。</p>
+                <p v-if="autoAcceptError?.id === peer.device_id" class="hint" role="alert">{{ autoAcceptError.message }}</p>
+              </div>
+              <input :id="'auto-accept-' + peer.device_id" type="checkbox" :checked="autoAcceptIds.has(peer.device_id)"
+                :disabled="autoAcceptBusy || pairing" @change="setAutoAccept(peer.device_id, $event)" />
+            </div>
             <div v-if="localNode?.platform === 'macos' || localNode?.platform === 'windows' || localNode?.platform === 'linux'" class="setting-row">
               <div>
                 <label :for="'audio-' + peer.device_id">接收这台设备的系统声音</label>

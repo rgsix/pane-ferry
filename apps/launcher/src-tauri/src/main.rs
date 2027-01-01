@@ -8,6 +8,7 @@ use runtime::{blocking, resolve_target};
 use std::{path::PathBuf, process::Command};
 use tauri::Manager;
 mod audio;
+mod display_auto_accept;
 mod display_settings;
 mod lan;
 mod legacy_settings;
@@ -123,6 +124,7 @@ async fn network_action(
             .then(|| body["device_id"].as_str().unwrap_or_default().to_string());
         let result = network::manage(&app, body)?;
         if let Some(peer) = revoked {
+            app.state::<display_auto_accept::Service>().forget(&peer);
             app.state::<auto_connect::Service>().forget(&peer);
             app.state::<audio::Service>().forget(&peer);
             screen_extension::forget(&app, &peer);
@@ -847,6 +849,11 @@ fn main() {
         .setup(|app| {
             app.manage(updater::Service::new(app.path().app_cache_dir().ok()));
             app.manage(screen_extension::Service::default());
+            app.manage(display_auto_accept::Service::open(
+                app.path()
+                    .app_data_dir()?
+                    .join("display-extension-auto-accept.json"),
+            ));
             #[cfg(target_os = "linux")]
             if let Ok(home) = app.path().home_dir() {
                 if linux::migration::migrate(
@@ -896,6 +903,8 @@ fn main() {
             if matches!(
                 invoke.message.command(),
                 "reclaim_audio"
+                    | "display_extension_auto_accept_peers"
+                    | "set_display_extension_auto_accept"
                     | "set_device_audio"
                     | "set_audio_mode"
                     | "app_version"
@@ -949,6 +958,8 @@ fn main() {
                 updater::open_release_page,
                 screen_extension::display_extension_status,
                 screen_extension::display_extension_action,
+                display_auto_accept::display_extension_auto_accept_peers,
+                display_auto_accept::set_display_extension_auto_accept,
                 audio::device_audio_status,
                 audio::set_device_audio,
                 audio::set_audio_mode,

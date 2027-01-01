@@ -6,8 +6,11 @@ import type { Endpoint } from "./launcher-types";
 type Peer = { id: string; name: string; address: string; connected: boolean };
 const props = withDefaults(defineProps<{
   endpoint: Endpoint; canProvide: boolean; canReceive: boolean; sourceHint?: string; peers?: Peer[]; showCard?: boolean;
-}>(), { peers: () => [], showCard: true });
-const emit = defineEmits<{ attention: []; receiverCapability: [peerId: string] }>();
+  autoAcceptIds?: ReadonlySet<string>; autoAcceptBusy?: boolean; autoAcceptError?: { id: string; message: string };
+}>(), { peers: () => [], showCard: true, autoAcceptIds: () => new Set<string>() });
+const emit = defineEmits<{
+  attention: []; receiverCapability: [peerId: string]; setAutoAccept: [peerId: string, event: Event];
+}>();
 type Offer = { offer: string | null; pending_ms?: number; allow_input?: boolean };
 type Mode = { width?: number; height?: number; scale?: 1 | 2; logical_width?: number; logical_height?: number };
 type Status = {
@@ -33,6 +36,9 @@ const working = computed(() => !!acting.value);
 const hidden = ref(globalThis.document?.hidden ?? false);
 // The local receiver can keep reconnecting after its peer goes offline.
 const receiver = shallowRef<{ entry: Entry; name: string; offer: string }>();
+// Entries are discarded when a peer disconnects. Keep attempts separately
+// so even a failed attach or an exit during reconnect consumes this offer.
+const handled = new Set<string>();
 // The invitation and the selected device card may both disappear before
 // the receiver starts. Keep failures visible until dismissed or retried.
 const receiverError = ref<{ name: string; message: string }>();
@@ -61,11 +67,21 @@ const invitations = computed(() => {
     const entry = entries.get(p.id);
     const remote = entry?.status?.remote;
     if (!p.connected || !entry || !remote?.source || !remote.offer ||
+        (remote.pending_ms != null && entry.remoteUntil == null) ||
         (entry.remoteUntil != null && entry.remoteUntil <= now.value)) return [];
     return [{ peer: p, entry, offer: remote.offer }];
   });
 });
-watch(invitations, list => {
+watch([invitations, working, () => props.autoAcceptIds, () => props.autoAcceptBusy], ([list, busy, ids, saving]) => {
+  if (receiver.value || busy || saving) return;
+  for (const { peer, entry, offer } of list) {
+    const key = peer.id + ":" + offer;
+    if (!ids.has(peer.id) || handled.has(key) ||
+        (entry.remoteUntil != null && entry.remoteUntil <= performance.now())) continue;
+    handled.add(key);
+    void act(entry, "accept", offer, undefined, true);
+    return;
+  }
   let notify = false;
   for (const { entry, offer } of list) {
     if (entry.noticed !== offer) { entry.noticed = offer; notify = true; }
@@ -151,6 +167,8 @@ function cancelPoll(entry: Entry) {
   queue.delete(entry);
 }
 function bindReceiver(entry: Entry, offer: string) {
+  // Manual acceptance and receivers discovered by status count as well.
+  handled.add(entry.id + ":" + offer);
   const name = props.peers.find(p => p.id === entry.id)?.name ?? "对方设备";
   receiver.value = { entry, name, offer };
   // Discard both cached and in-flight invitations, but remember which
@@ -169,8 +187,15 @@ function releaseReceiver(entry: Entry) {
 function canPoll(entry: Entry) {
   if (acting.value === entry || entries.get(entry.id) !== entry) return false;
   if (receiver.value) return receiver.value.entry === entry || !!entry.sending;
-  return !hidden.value || entry.sending;
+  return !hidden.value || entry.sending || (props.canReceive && props.autoAcceptIds.has(entry.id));
 }
+watch(() => props.autoAcceptIds, (ids, previous) => {
+  if (!hidden.value || !props.canReceive) return;
+  for (const entry of entries.values()) {
+    if (ids.has(entry.id) && !previous.has(entry.id)) enqueue(entry);
+    else if (!canPoll(entry)) cancelPoll(entry);
+  }
+});
 function enqueue(entry: Entry) {
   if (!canPoll(entry)) return;
   clearTimeout(entry.timer);
@@ -272,7 +297,7 @@ function changeTouch(entry: Entry, event: Event) {
   entry.actionError = "";
 }
 
-async function act(entry: Entry, action: Action, offer?: string | null, allowInput?: boolean) {
+async function act(entry: Entry, action: Action, offer?: string | null, allowInput?: boolean, automatic = false) {
   if (working.value || entries.get(entry.id) !== entry) return;
   const local = entry.status?.local;
   if (action === "offer") {
@@ -295,6 +320,7 @@ async function act(entry: Entry, action: Action, offer?: string | null, allowInp
   try {
     await invoke("display_extension_action", {
       endpoint: { peerId: entry.id }, action, offer: offer ?? null,
+      ...(automatic ? { automatic: true } : {}),
       ...(allowInput == null ? {} : { allowInput }),
     });
     if (action === "offer") {
@@ -355,6 +381,12 @@ async function act(entry: Entry, action: Action, offer?: string | null, allowInp
         </div>
         <p role="status"><strong>{{ from.name }}</strong> 想用这块屏幕显示扩展桌面。</p>
         <p class="hint">{{ from.address }} · 接受后将全屏显示，可随时退出。</p>
+        <label class="extension-touch extension-auto-accept">
+          <input type="checkbox" :checked="autoAcceptIds.has(from.id)" :disabled="autoAcceptBusy || working"
+            @change="emit('setAutoAccept', from.id, $event)" />
+          自动接受此设备的扩展屏申请
+        </label>
+        <p v-if="autoAcceptError?.id === from.id" role="alert">{{ autoAcceptError.message }}</p>
         <div class="extension-buttons">
           <button :disabled="working" @click="entry.collapsed = offer">收起</button>
           <button class="primary-action" :disabled="working" @click="act(entry, 'accept', offer)">接受并用本机显示</button>
