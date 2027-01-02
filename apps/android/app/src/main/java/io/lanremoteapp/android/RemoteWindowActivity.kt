@@ -129,7 +129,7 @@ internal class RemoteWindowActivity : SessionActivity() {
                 }
                 // Keep the draggable control above the keyboard and clear of audio banners.
                 Box(Modifier.fillMaxSize().imePadding().padding(bottom = if (audio.isEmpty()) 0.dp else 62.dp)) {
-                    FloatingHandle(state, source, zoomed, toggle, resetZoom)
+                    FloatingHandle(state, zoomed, toggle, resetZoom)
                 }
             } else {
                 val dismiss = { expanded = false }

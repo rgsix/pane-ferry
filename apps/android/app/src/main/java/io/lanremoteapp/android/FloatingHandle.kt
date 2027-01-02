@@ -29,7 +29,6 @@ import kotlin.math.roundToInt
 @Composable
 internal fun FloatingHandle(
     state: RemoteState,
-    audio: AudioSource?,
     zoomed: Boolean,
     open: () -> Unit,
     resetZoom: () -> Unit,
@@ -61,7 +60,6 @@ internal fun FloatingHandle(
     } ?: dock.fraction
     val edgeX by animateFloatAsState(targetX, if (drag == null) tween(200) else snap(), label = "手柄贴边X")
     val edgeY by animateFloatAsState(targetY, if (drag == null) tween(200) else snap(), label = "手柄贴边Y")
-    val compactIconOnly = !zoomed && audio == null && state.isolationBadge == null
 
     Layout(
         modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(10.dp),
@@ -92,30 +90,22 @@ internal fun FloatingHandle(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
-                        Modifier.clickable(role = Role.Button, onClickLabel = "打开操控面板", onClick = open)
+                        Modifier.size(48.dp)
+                            .clickable(role = Role.Button, onClickLabel = "打开操控面板", onClick = open)
                             .semantics {
                                 contentDescription = "打开操控面板"
                                 customActions = listOf(CustomAccessibilityAction(if (dock.left) "移到右边" else "移到左边") {
                                     save(dock.copy(left = !dock.left))
                                     true
                                 })
-                            }
-                            .then(
-                                if (compactIconOnly) Modifier.size(48.dp)
-                                else Modifier.heightIn(min = 48.dp).padding(horizontal = 12.dp)
-                            ),
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) {
-                                Icon(UiIcons.Tune, null, Modifier.size(21.dp), tint = PaneDark.onSurface)
-                                Box(Modifier.align(Alignment.TopEnd)) {
-                                    StatusDot(state.connected, pending = !state.canInput)
-                                }
+                        Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) {
+                            Icon(UiIcons.Tune, null, Modifier.size(21.dp), tint = PaneDark.onSurface)
+                            Box(Modifier.align(Alignment.TopEnd)) {
+                                StatusDot(state.connected, pending = !state.canInput)
                             }
-                            state.isolationBadge?.let { Icon(UiIcons.Layers, it, Modifier.size(16.dp), tint = PaneDark.primary) }
-                            if (audio != null) Icon(UiIcons.VolumeUp, audio.label, Modifier.size(16.dp),
-                                tint = if (audio.phase == AudioPhase.PLAYING) PaneDark.primary else PaneDark.warning)
                         }
                     }
                     if (zoomed) ZoomReset(resetZoom)
