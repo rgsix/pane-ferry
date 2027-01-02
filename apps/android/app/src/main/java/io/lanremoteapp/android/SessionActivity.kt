@@ -61,11 +61,13 @@ internal fun VideoStage(
     state: RemoteState,
     modifier: Modifier,
     transform: ZoomState = ZoomState(),
+    imeInset: Int = 0,
+    imeFocusY: Float? = null,
     overlay: @Composable BoxScope.(Dimensions, Viewport?) -> Unit,
 ) {
     var host by remember { mutableStateOf(Dimensions(1, 1)) }
-    val viewport = remember(state.video, host, transform) {
-        state.video?.let { Viewport(it.size, host, transform.zoom, transform.panX, transform.panY) }
+    val viewport = remember(state.video, host, transform, imeInset, imeFocusY) {
+        state.video?.let { Viewport(it.size, host, transform.zoom, transform.panX, transform.panY, imeInset, imeFocusY) }
     }
     Box(modifier.clipToBounds().background(Color.Black).onSizeChanged {
         if (it.width > 0 && it.height > 0) host = Dimensions(it.width, it.height)

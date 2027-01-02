@@ -105,4 +105,26 @@ class ViewportTest {
         assertEquals(listOf(ZoomState(2f), ZoomState(4f), ZoomState(), ZoomState()), states)
         assertFalse(pinch.rightClick)
     }
+
+    @Test fun imeKeepsVideoFullSizeAndShiftsFocusedBottomInputAboveKeyboard() {
+        // Landscape 2297x1080 host with a 635px soft keyboard covering y=445..1080.
+        val land = Dimensions(2297, 1080)
+        val normal = Viewport(source, land)
+        val imeBottom = Viewport(source, land, imeInset = 635, imeFocusY = 1650f)
+        // Video size MUST NOT shrink when the keyboard opens.
+        assertEquals(normal.width, imeBottom.width)
+        assertEquals(normal.height, imeBottom.height)
+        assertTrue(imeBottom.top < normal.top)
+        // Focused input near the bottom of the remote window is lifted above y=445.
+        val screenFocus = imeBottom.screenAt(Pixel(1440f, 1650f))
+        assertTrue("expected focus above keyboard: ${screenFocus.y}", screenFocus.y < 445f)
+        // Touch projection remains exact after the shift.
+        assertEquals(Pixel(1440f, 1650f), imeBottom.sourceAt(screenFocus.x, screenFocus.y))
+        // Focus already above the keyboard does not shift unnecessarily.
+        val imeTop = Viewport(source, land, imeInset = 635, imeFocusY = 200f)
+        assertEquals(normal.top, imeTop.top)
+        // Never shifts so far up that the bottom of the video rises above the keyboard edge.
+        val imeExtreme = Viewport(source, land, imeInset = 635, imeFocusY = 1799f)
+        assertTrue(imeExtreme.top + imeExtreme.height >= 1080 - 635)
+    }
 }

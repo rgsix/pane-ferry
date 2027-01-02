@@ -30,14 +30,19 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
     private val held = mutableSetOf<Int>()
     var sticky by mutableStateOf(emptySet<Int>())
         private set
+    var lastPointerY by mutableStateOf<Float?>(null)
+        private set
     private var tap: Pixel? = null
     private var tappedAt = 0L
     private val pointer = PointerController(this, session::stopScroll) { point, button, pressed ->
         owner?.let {
             if (pressed && button in 1..3) {
+                lastPointerY = point.y
                 tap = point
                 tappedAt = SystemClock.uptimeMillis()
                 postInvalidateOnAnimation()
+            } else if (button == 0) {
+                lastPointerY = point.y
             }
             session.input(it, op("send_pointer").put("x", point.x.roundToInt()).put("y", point.y.roundToInt())
                 .put("button", button).put("pressed", pressed))
@@ -73,6 +78,7 @@ internal class RemoteInputView(context: Context, private val session: RemoteSess
             next?.presentation != owner?.presentation || next?.current?.lifetime !== owner?.current?.lifetime
         if (reset) {
             releaseInput()
+            lastPointerY = null
             owner = next
             if (hasFocus()) ime?.restartInput(this)
         }

@@ -33,6 +33,8 @@ internal class Viewport(
     zoom: Float = 1f,
     panX: Float = 0f,
     panY: Float = 0f,
+    val imeInset: Int = 0,
+    val imeFocusY: Float? = null,
 ) {
     val zoom = zoom.coerceIn(1f, 4f)
     private val scale = min(host.width.toDouble() / source.width, host.height.toDouble() / source.height) * this.zoom
@@ -40,22 +42,37 @@ internal class Viewport(
     val height = (source.height * scale).roundToInt().coerceAtLeast(1)
     val panX = boundedPan(panX, width - host.width)
     val panY = boundedPan(panY, height - host.height)
+    private val baseTop = (host.height - height) / 2f + this.panY
+    val imeShiftY = computeImeShift()
     val left = ((host.width - width) / 2f + this.panX).roundToInt()
-    val top = ((host.height - height) / 2f + this.panY).roundToInt()
+    val top = (baseTop + imeShiftY).roundToInt()
     val paddedWidth = (width.toDouble() * source.encodedWidth / source.width).roundToInt()
     val paddedHeight = (height.toDouble() * source.encodedHeight / source.height).roundToInt()
     val transform get() = ZoomState(zoom, panX, panY)
+
+    private fun computeImeShift(): Float {
+        if (imeInset <= 0 || imeFocusY == null) return 0f
+        val visibleBottom = (host.height - imeInset).coerceAtLeast(1).toFloat()
+        val videoBottom = baseTop + height
+        if (videoBottom <= visibleBottom) return 0f
+        val minShift = (visibleBottom - videoBottom).coerceAtMost(0f)
+        val cursorScreenY = baseTop + (imeFocusY.coerceIn(0f, source.height - 1f) + 0.5f) * height / source.height
+        val margin = (visibleBottom * 0.2f).coerceIn(32f, 96f)
+        val desired = ((visibleBottom - margin) - cursorScreenY).coerceAtMost(0f)
+        return desired.coerceIn(minShift, 0f)
+    }
 
     private fun boundedPan(pan: Float, overflow: Int) =
         if (zoom <= 1.001f || overflow <= 0) 0f else pan.coerceIn(-overflow / 2f, overflow / 2f)
 
     // Preserve the continuous position under the fingers, without quantizing to a source pixel.
     fun zoomAt(zoom: Float, focus: Pixel, movedTo: Pixel = focus): Viewport {
-        val next = Viewport(source, host, zoom)
+        val next = Viewport(source, host, zoom, imeInset = imeInset, imeFocusY = imeFocusY)
         val x = movedTo.x - (focus.x - left) * next.width / width
         val y = movedTo.y - (focus.y - top) * next.height / height
         return Viewport(source, host, next.zoom,
-            x - (host.width - next.width) / 2f, y - (host.height - next.height) / 2f)
+            x - (host.width - next.width) / 2f, y - (host.height - next.height) / 2f - next.imeShiftY,
+            imeInset = imeInset, imeFocusY = imeFocusY)
     }
 
     fun visibleCursor(point: Pixel): Pixel {

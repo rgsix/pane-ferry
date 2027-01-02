@@ -106,9 +106,13 @@ internal class RemoteWindowActivity : SessionActivity() {
                 session.adapt(state, viewport, action)
             }
         }
+        val imeBottom = ime.getBottom(density)
+        // Keep the remote video at full size when the soft keyboard opens; Viewport shifts
+        // the focused input region above the keyboard instead of shrinking the whole picture.
         VideoStage(session, state, Modifier.fillMaxSize().displayCutoutPadding()
-            .onSizeChanged { host = stableHost(host, Dimensions(it.width, it.height), ime.getBottom(density) > 0) }
-            .imePadding().onPreviewKeyEvent { controls.hardware(it.nativeKeyEvent) }, transform) { _, area ->
+            .onSizeChanged { host = stableHost(host, Dimensions(it.width, it.height), imeBottom > 0) }
+            .onPreviewKeyEvent { controls.hardware(it.nativeKeyEvent) }, transform,
+            imeInset = imeBottom, imeFocusY = controls.lastPointerY) { _, area ->
             AndroidView(factory = { controls }, modifier = Modifier.fillMaxSize()) { view ->
                 view.bind(state, area, gesture, rate, toggle) { transform = it }
             }
@@ -118,32 +122,34 @@ internal class RemoteWindowActivity : SessionActivity() {
             val zoomed = transform.zoom > 1.05f
             val resetZoom = { transform = ZoomState() }
             if (!expanded) {
-                Column(Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(8.dp).widthIn(max = 480.dp),
+                Column(Modifier.align(Alignment.BottomCenter).imePadding().safeDrawingPadding().padding(8.dp).widthIn(max = 480.dp),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (id != null) key(state.current?.lifetime) { AdaptiveHint(state.adaptive.states[id], ready, change) }
                     AudioBanners(Modifier.heightIn(max = 56.dp))
                 }
-                // Keep the draggable control clear of both audio actions at either edge.
-                Box(Modifier.fillMaxSize().padding(bottom = if (audio.isEmpty()) 0.dp else 62.dp)) {
+                // Keep the draggable control above the keyboard and clear of audio banners.
+                Box(Modifier.fillMaxSize().imePadding().padding(bottom = if (audio.isEmpty()) 0.dp else 62.dp)) {
                     FloatingHandle(state, source, zoomed, toggle, resetZoom)
                 }
             } else {
                 val dismiss = { expanded = false }
-                ControlSheet(state, zoomed, resetZoom, dismiss,
-                    activate = { session.activate(state); dismiss() }, disconnect = ::leave) {
-                    AudioBanners(exceptPeer = peer?.id?.takeIf { state.systemAudio })
-                    ControlActions(
-                        state, source, gesture, rate,
-                        selectGesture = {
-                            controls.releaseInput()
-                            gesture = it
-                            session.gestureMode = it
-                        },
-                        sensitivity = { rate = it },
-                        keyboardVisible = ime.getBottom(density) > 0,
-                        ready = ready && viewport != null,
-                        change = change, dismiss = dismiss,
-                    )
+                Box(Modifier.fillMaxSize().imePadding()) {
+                    ControlSheet(state, zoomed, resetZoom, dismiss,
+                        activate = { session.activate(state); dismiss() }, disconnect = ::leave) {
+                        AudioBanners(exceptPeer = peer?.id?.takeIf { state.systemAudio })
+                        ControlActions(
+                            state, source, gesture, rate,
+                            selectGesture = {
+                                controls.releaseInput()
+                                gesture = it
+                                session.gestureMode = it
+                            },
+                            sensitivity = { rate = it },
+                            keyboardVisible = imeBottom > 0,
+                            ready = ready && viewport != null,
+                            change = change, dismiss = dismiss,
+                        )
+                    }
                 }
             }
         }
