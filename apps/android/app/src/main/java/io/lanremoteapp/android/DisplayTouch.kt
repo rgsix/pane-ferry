@@ -27,7 +27,7 @@ internal class DisplayTouch(
     private val scrollStep: Float,
     private val send: (RemoteState, DisplayPointer) -> Unit,
 ) {
-    private enum class Gesture { IDLE, CONTROLS, SINGLE, DRAG, PAIR, PAIR_END }
+    private enum class Gesture { IDLE, CONTROLS, SINGLE, DRAG, PAIR, PAIR_END, THREE_TAP }
 
     private var owner = RemoteState()
     private var area: Viewport? = null
@@ -40,6 +40,9 @@ internal class DisplayTouch(
     private var moved = false
     private var wheelX = 0f
     private var wheelY = 0f
+    private var threeFingers: List<Pixel> = emptyList()
+
+    val isThreeTap get() = gesture == Gesture.THREE_TAP
 
     fun bind(state: RemoteState, viewport: Viewport?, localTouchLocked: Boolean) {
         val active = state.canTouchDisplay && !localTouchLocked && viewport != null
@@ -66,6 +69,7 @@ internal class DisplayTouch(
     fun cancel() {
         if (gesture == Gesture.DRAG) emit(1, false)
         gesture = Gesture.IDLE
+        threeFingers = emptyList()
     }
 
     // Return true only when a timer could start a drag.
@@ -105,7 +109,7 @@ internal class DisplayTouch(
 
     fun move(a: Pixel, b: Pixel? = null) {
         when (gesture) {
-            Gesture.IDLE -> Unit
+            Gesture.IDLE, Gesture.THREE_TAP -> Unit
             Gesture.CONTROLS, Gesture.SINGLE, Gesture.PAIR_END -> if (a.farFrom(start)) cancel()
             Gesture.DRAG -> {
                 val next = a.project(clamp = true) ?: return cancel()
@@ -141,10 +145,40 @@ internal class DisplayTouch(
         start = remaining
     }
 
+    fun thirdDown(points: List<Pixel>) {
+        if (points.size != 3) return cancel()
+        val eligible = when (gesture) {
+            Gesture.PAIR -> !moved && !points[0].farFrom(start) && !points[1].farFrom(second)
+            Gesture.CONTROLS -> !points[0].farFrom(start)
+            else -> false
+        }
+        if (!eligible) return cancel()
+        gesture = Gesture.THREE_TAP
+        threeFingers = points
+    }
+
+    fun threeMove(points: List<Pixel>) {
+        if (gesture != Gesture.THREE_TAP) return
+        if (points.size != threeFingers.size || points.indices.any { points[it].farFrom(threeFingers[it]) }) {
+            cancel()
+        }
+    }
+
+    fun threeUp(points: List<Pixel>, lifted: Int) {
+        if (gesture != Gesture.THREE_TAP) return
+        threeMove(points)
+        if (gesture != Gesture.THREE_TAP) return
+        threeFingers = points.filterIndexed { i, _ -> i != lifted }
+    }
+
     fun up(point: Pixel, shortTap: Boolean): ToolbarTap? {
         var toolbar: ToolbarTap? = null
         if (gesture == Gesture.DRAG) {
             cursor = point.project(clamp = true) ?: cursor
+        } else if (gesture == Gesture.THREE_TAP) {
+            if (shortTap && threeFingers.size == 1 && !point.farFrom(threeFingers[0])) {
+                toolbar = ToolbarTap.TOGGLE
+            }
         } else if (shortTap && !point.farFrom(start)) {
             when (gesture) {
                 Gesture.CONTROLS -> toolbar = if (enabled) ToolbarTap.SHOW else ToolbarTap.TOGGLE

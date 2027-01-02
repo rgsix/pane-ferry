@@ -158,4 +158,46 @@ class DisplayTouchTest {
         assertTrue(sent.all { it.pressed })
         assertEquals(Pixel(1280f, 880f), sent.first().pixel)
     }
+
+    @Test fun threeFingerTapTogglesControlsWithoutSendingPointerEvents() {
+        val a = Pixel(700f, 400f)
+        val b = Pixel(800f, 400f)
+        val c = Pixel(900f, 400f)
+        touch.bind(live, area, false)
+        touch.down(a)
+        touch.secondDown(a, b)
+        touch.thirdDown(listOf(a, b, c))
+        assertTrue(touch.isThreeTap)
+        // Lift the first finger first, then the second, then the last.
+        touch.threeUp(listOf(a, b, c), 0)
+        touch.threeUp(listOf(b, c), 0)
+        assertEquals(ToolbarTap.TOGGLE, touch.up(c, true))
+        assertFalse(touch.isThreeTap)
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test fun threeFingerSwipeAndThirdFingerDuringDragCancelCleanly() {
+        val a = Pixel(700f, 400f)
+        val b = Pixel(800f, 400f)
+        val c = Pixel(900f, 400f)
+        touch.bind(live, area, false)
+        touch.down(a)
+        touch.secondDown(a, b)
+        touch.thirdDown(listOf(a, b, c))
+        touch.threeMove(listOf(a, b.copy(y = 440f), c))
+        assertFalse(touch.isThreeTap)
+        assertNull(touch.up(c, true))
+        assertTrue(sent.isEmpty())
+
+        // A third finger during an active drag must lift the held button and not toggle controls.
+        touch.down(center)
+        touch.longPress()
+        touch.thirdDown(listOf(center, b, c))
+        assertFalse(touch.isThreeTap)
+        assertNull(touch.up(c, true))
+        assertEquals(listOf(
+            DisplayPointer(sourceCenter, 1, true),
+            DisplayPointer(sourceCenter, 1, false),
+        ), sent)
+    }
 }

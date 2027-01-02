@@ -44,13 +44,30 @@ internal class DisplayTouchView(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         fun point(i: Int) = Pixel(event.getX(i), event.getY(i))
+        fun points() = List(event.pointerCount) { point(it) }
         val timeout = ViewConfiguration.getLongPressTimeout().toLong()
         if (event.actionMasked != MotionEvent.ACTION_MOVE) removeCallbacks(longPress)
         when {
-            event.actionMasked == MotionEvent.ACTION_CANCEL || event.pointerCount > 2 -> cancel()
+            event.actionMasked == MotionEvent.ACTION_CANCEL || event.pointerCount > 3 -> cancel()
             event.actionMasked == MotionEvent.ACTION_DOWN -> {
                 firstId = event.getPointerId(0)
                 if (touch.down(point(0))) postDelayed(longPress, timeout)
+            }
+            touch.isThreeTap -> when (event.actionMasked) {
+                MotionEvent.ACTION_POINTER_DOWN -> cancel()
+                MotionEvent.ACTION_MOVE -> touch.threeMove(points())
+                MotionEvent.ACTION_POINTER_UP -> touch.threeUp(points(), event.actionIndex)
+                MotionEvent.ACTION_UP -> {
+                    when (touch.up(point(0), event.eventTime - event.downTime < timeout)) {
+                        ToolbarTap.TOGGLE -> performClick()
+                        ToolbarTap.SHOW -> controls(true)
+                        null -> Unit
+                    }
+                }
+            }
+            event.pointerCount == 3 -> when (event.actionMasked) {
+                MotionEvent.ACTION_POINTER_DOWN -> touch.thirdDown(points())
+                else -> cancel()
             }
             event.pointerCount == 2 -> {
                 val index = event.findPointerIndex(firstId)

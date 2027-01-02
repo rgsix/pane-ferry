@@ -5,9 +5,11 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -15,6 +17,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -81,14 +85,36 @@ internal class DisplayExtensionActivity : SessionActivity() {
             val notice = state.notice != null || state.message != null
             // Stack a single scrollable audio row below the grab handle, never over it.
             Column(Modifier.align(Alignment.TopCenter).safeDrawingPadding().widthIn(max = 460.dp)
-                .padding(horizontal = 8.dp).padding(top = if (notice) 56.dp else 4.dp),
+                .padding(horizontal = 8.dp).padding(top = if (notice) 56.dp else 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 if (state.canTouchDisplay && !locked) {
-                    Box(Modifier.size(64.dp, 36.dp).clickable(role = Role.Button, onClickLabel = "显示或隐藏副屏控制栏") {
-                        toggle()
-                    }, contentAlignment = Alignment.Center) {
-                        Box(Modifier.size(38.dp, 6.dp).background(Color(0xBFFFFFFF), CircleShape)
-                            .border(1.dp, Color(0x66000000), CircleShape))
+                    val pullThreshold = with(LocalDensity.current) { 14.dp.toPx() }
+                    Box(Modifier.size(128.dp, 52.dp).systemGestureExclusion()
+                        .pointerInput(pullThreshold) {
+                            var dragged = 0f
+                            var revealed = false
+                            detectVerticalDragGestures(
+                                onDragStart = { dragged = 0f; revealed = false },
+                                onDragCancel = { dragged = 0f; revealed = false },
+                                onDragEnd = { dragged = 0f; revealed = false },
+                            ) { change, dragAmount ->
+                                change.consume()
+                                dragged += dragAmount
+                                if (!revealed && dragged >= pullThreshold) {
+                                    revealed = true
+                                    toggle(showOnly = true)
+                                }
+                            }
+                        }
+                        .clickable(role = Role.Button, onClickLabel = "显示或隐藏副屏控制栏") {
+                            toggle()
+                        }, contentAlignment = Alignment.TopCenter) {
+                        Box(Modifier.padding(top = 6.dp).size(68.dp, 18.dp)
+                            .background(FloatingNavy.copy(alpha = 0.62f), CircleShape)
+                            .border(1.dp, Color(0x4DFFFFFF), CircleShape),
+                            contentAlignment = Alignment.Center) {
+                            Box(Modifier.size(40.dp, 4.dp).background(Color(0xE6FFFFFF), CircleShape))
+                        }
                     }
                 }
                 AudioBanners(Modifier.heightIn(max = 56.dp))
